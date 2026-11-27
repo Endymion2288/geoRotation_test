@@ -363,6 +363,7 @@ void writeSourceJson(std::ostream& os, const SignalResult& sr) {
 int main(int argc, char** argv) {
     std::string master_dev_dir = "/eos/experiment/faser/data0/sim/mc24/foresee/110038/phy/master_dev";
     std::string latest_dir;
+    std::string stage09_dir;
     std::string out_json = "signal_110038.json";
     std::string out_csv_dir;
     int threads = 16;
@@ -370,7 +371,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--master-dev" && i + 1 < argc) master_dev_dir = argv[++i];
-        else if (arg == "--latest-georot" && i + 1 < argc) latest_dir = argv[++i];
+        else if ((arg == "--latest-georot" || arg == "--stage08-prefix") && i + 1 < argc) latest_dir = argv[++i];
+        else if (arg == "--stage09-tuned" && i + 1 < argc) stage09_dir = argv[++i];
         else if (arg == "--out-json" && i + 1 < argc) out_json = argv[++i];
         else if (arg == "--out-csv-dir" && i + 1 < argc) out_csv_dir = argv[++i];
         else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
@@ -388,11 +390,18 @@ int main(int argc, char** argv) {
         writeSignalCsv(out_csv_dir, "latest_georot", latest_res);
     }
 
+    bool has_stage09 = !stage09_dir.empty();
+    SignalResult stage09_res;
+    if (has_stage09) {
+        stage09_res = processSignalDir(stage09_dir);
+        writeSignalCsv(out_csv_dir, "stage09_tuned", stage09_res);
+    }
+
     fs::path out_p(out_json);
     if (out_p.has_parent_path()) fs::create_directories(out_p.parent_path());
     std::ofstream os(out_json);
     os << "{\n"
-       << "  \"schema_version\": \"1.0\",\n"
+       << "  \"schema_version\": \"" << (has_stage09 ? "1.1" : "1.0") << "\",\n"
        << "  \"sample_label\": \"A' MC (m = 100 MeV, eps = 1e-5)\",\n"
        << "  \"dsid\": 110038,\n"
        << "  \"sources\": {\n"
@@ -401,6 +410,14 @@ int main(int argc, char** argv) {
     os << ",\n    \"latest_georot\": ";
     if (has_latest) { os << "\n"; writeSourceJson(os, latest_res); os << "\n"; }
     else os << "null\n";
+    if (has_stage09) {
+        os << ",\n    \"stage08_prefix\": ";
+        if (has_latest) { os << "\n"; writeSourceJson(os, latest_res); os << "\n"; }
+        else os << "null\n";
+        os << ",\n    \"stage09_tuned\": \n";
+        writeSourceJson(os, stage09_res);
+        os << "\n";
+    }
     os << "  }\n}\n";
     os.close();
 

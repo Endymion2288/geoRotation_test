@@ -15,12 +15,13 @@ trap cleanup EXIT
 
 # Parse frozen task metadata using system python3 before Athena setup
 read -r TASK_ID DATASET POS_BIN NEG_BIN IS_MC INPUT_RDO OUT_DIR COND_TAG GEOM GEOM_ROT \
-        MATERIAL_MAP CALYPSO_SRC CALYPSO_RUN CALYPSO_COMMIT RECO_SCRIPT CONV_BIN NEVENTS SEED_COV_PHI < <(
+        MATERIAL_MAP CALYPSO_SRC CALYPSO_RUN CALYPSO_COMMIT RECO_SCRIPT CONV_BIN NEVENTS SEED_COV_PHI SEED_COV_THETA < <(
 python3 - "$TASKS_JSON" "$TASK_INDEX" <<'PY'
 import json, sys
 tasks = json.loads(open(sys.argv[1]).read())
 t = tasks[int(sys.argv[2])]
 scp = t.get("seed_cov_phi")
+sct = t.get("seed_cov_theta")
 fields = [
     t["task_id"],
     t["dataset"],
@@ -40,6 +41,7 @@ fields = [
     t["acts_to_faser_bin"],
     str(t.get("nevents", -1)),
     "NONE" if scp is None else repr(float(scp)),
+    "NONE" if sct is None else repr(float(sct)),
 ]
 print("\t".join(fields))
 PY
@@ -131,6 +133,9 @@ fi
 if [[ "$SEED_COV_PHI" != "NONE" ]]; then
     RECO_CMD+=(--seed-cov-phi "$SEED_COV_PHI")
 fi
+if [[ "$SEED_COV_THETA" != "NONE" ]]; then
+    RECO_CMD+=(--seed-cov-theta "$SEED_COV_THETA")
+fi
 
 T0=$(date +%s)
 set +e
@@ -194,7 +199,7 @@ mv -f "${FINAL_NTP}.tmp" "$FINAL_NTP"
 python3 - "$SUMMARY_JSON" "$TASK_ID" "$DATASET" "$POS_BIN" "$NEG_BIN" "$IS_MC" "$INPUT_RDO" \
           "$FINAL_NTP" "$COND_TAG" "$GEOM" "$GEOM_ROT" "$MATERIAL_MAP" "$CALYPSO_COMMIT" \
           "$RECO_WALL" "$CONV_WALL" "$NTP_BYTES" "$WORK_ROOT/reco.log" "$WORK_ROOT/reco.time" \
-          "$CONV_STATS" "$SEED_COV_PHI" <<'PY'
+          "$CONV_STATS" "$SEED_COV_PHI" "$SEED_COV_THETA" <<'PY'
 import datetime, json, os, re, socket, sys
 from pathlib import Path
 
@@ -202,8 +207,8 @@ from pathlib import Path
     summary_path, task_id, dataset, pos_bin, neg_bin, is_mc, input_rdo,
     final_ntp, cond_tag, geom, geom_rot, material_map, calypso_commit,
     reco_wall, conv_wall, ntp_bytes, reco_log_p, reco_time_p, conv_stats_p,
-    seed_cov_phi_s,
-) = sys.argv[1:21]
+    seed_cov_phi_s, seed_cov_theta_s,
+) = sys.argv[1:22]
 
 reco_txt = Path(reco_log_p).read_text(errors="replace")
 time_txt = Path(reco_time_p).read_text(errors="replace")
@@ -229,6 +234,7 @@ summary = {
     "frame": "FASER",
     "geometry_rotation": geom_rot == "1",
     "seed_cov_phi": None if seed_cov_phi_s == "NONE" else float(seed_cov_phi_s),
+    "seed_cov_theta": None if seed_cov_theta_s == "NONE" else float(seed_cov_theta_s),
     "seed_cov_log_line": m_cov.group(0).strip() if m_cov else None,
     "geom": geom,
     "cond_tag_requested": cond_tag,

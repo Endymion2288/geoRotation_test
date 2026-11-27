@@ -1,0 +1,57 @@
+From d0143aff8c181ed580536886b2636e392b833dca Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Fri, 27 Nov 2026 12:04:10 +0100
+Subject: [PATCH] fix(kalman): set rotated CKF2 seed sigma_phi to 1.0e-4 rad
+
+In the rotated ACTS frame (x_A = z_F, y_A = y_F, z_A = -x_F), sin(theta_A) ~= 1
+and phi_A ~= dy_F/dz_F is the fine vertical bending slope rather than the
+unrotated azimuth around the beam axis.
+
+Stage 09 seed-residual analysis (580k MC24 events, 399k truth-matched seeds)
+and 7-point operating-point scan (938/946 MC24 shards + 470,667 paired diagonal
+overlay events) lock sigma_phi_rotated = 1.0e-4 rad (covPhi = 1.0e-6 rad^2)
+and confirm sigma_theta = 2.9e-4 rad (covTheta = 8.41e-6 rad^2) as the
+zero-regression Pareto optimum, while preserving legacy sigma_phi = 3.3e-2 rad
+(covPhi = 0.1089 rad^2) when legacySwappedCovLoc=True.
+---
+ .../Acts/FaserActsKalmanFilter/python/CKF2Config.py  | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index ea101c7d..8ec0ee85 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -49,7 +49,13 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+ 
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
++    sigma_phi_legacy = 3.3e-2
++    # In rotated ACTS coordinates (x_A = z_F, y_A = y_F, z_A = -x_F), sin(theta_A) ~= 1
++    # and phi_A ~= dy_F/dz_F is the fine vertical bending slope (free of the unrotated
++    # 1/sin(theta_F) singularity). Stage 09 seed-residual & stress-test optimization
++    # locks sigma_phi_rotated = 1.0e-4 rad (covPhi = 1.0e-6 rad^2) and retains
++    # sigma_theta = 2.9e-4 rad (covTheta = 8.41e-6 rad^2).
++    sigma_phi_rotated = 1.0e-4
+     sigma_theta = 2.9e-4
+     p = 1000
+     sigma_p = 0.1 * p
+@@ -58,13 +64,15 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     if legacy_swapped_cov_loc:
+         default_cov_loc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
+         default_cov_loc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
++        default_cov_phi = initial_variance_inflation[2] * sigma_phi_legacy * sigma_phi_legacy
+     else:
+         default_cov_loc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
+         default_cov_loc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
++        default_cov_phi = initial_variance_inflation[2] * sigma_phi_rotated * sigma_phi_rotated
+ 
+     seed_tool_kwargs.setdefault("covLoc0", default_cov_loc0)
+     seed_tool_kwargs.setdefault("covLoc1", default_cov_loc1)
+-    seed_tool_kwargs.setdefault("covPhi", initial_variance_inflation[2] * sigma_phi * sigma_phi)
++    seed_tool_kwargs.setdefault("covPhi", default_cov_phi)
+     seed_tool_kwargs.setdefault("covTheta", initial_variance_inflation[3] * sigma_theta * sigma_theta)
+     seed_tool_kwargs.setdefault("covQOverP", initial_variance_inflation[4] * sigma_qop * sigma_qop)
+     seed_tool_kwargs.setdefault("std_cluster", 0.0231)
+-- 
+2.52.0

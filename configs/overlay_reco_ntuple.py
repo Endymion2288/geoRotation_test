@@ -91,6 +91,12 @@ def main() -> int:
         default=None,
         help="Optional override for CircleFitTrackSeedTool.covPhi [rad^2] (default: None -> unmodified CKF2Cfg default)",
     )
+    parser.add_argument(
+        "--seed-cov-theta",
+        type=float,
+        default=None,
+        help="Optional override for CircleFitTrackSeedTool.covTheta [rad^2] (default: None -> unmodified CKF2Cfg default)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable VERBOSE Athena output")
     args = parser.parse_args()
 
@@ -104,7 +110,7 @@ def main() -> int:
         f"Starting inline overlay reco+ntuple of {filepath.name} "
         f"(geom={args.geom} -> {faser_version}, cond={args.cond}, isMC={args.isMC}, "
         f"geometryRotation={args.geometry_rotation}, keepBackward={args.keep_backward}, "
-        f"seedCovPhi={args.seed_cov_phi})"
+        f"seedCovPhi={args.seed_cov_phi}, seedCovTheta={args.seed_cov_theta})"
     )
     if args.nevents > 0:
         print(f"Reconstructing {args.nevents} events by command-line option")
@@ -195,8 +201,13 @@ def main() -> int:
     ckf_extra = {}
     if not args.geometry_rotation:
         ckf_extra["legacySwappedCovLoc"] = True
+    seed_tool_kwargs = {}
     if args.seed_cov_phi is not None:
-        ckf_extra["seedToolKwargs"] = {"covPhi": float(args.seed_cov_phi)}
+        seed_tool_kwargs["covPhi"] = float(args.seed_cov_phi)
+    if args.seed_cov_theta is not None:
+        seed_tool_kwargs["covTheta"] = float(args.seed_cov_theta)
+    if seed_tool_kwargs:
+        ckf_extra["seedToolKwargs"] = seed_tool_kwargs
 
     acc.merge(
         CKF2Cfg(
