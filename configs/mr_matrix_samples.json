@@ -1,0 +1,591 @@
+{
+  "schema_version": 1,
+  "description": "Frozen verified input samples, entry ranges, geometry/conditions/alignment tags, and 3-station vs 4-station IFT specs for Stage 10 MR refactor validation.",
+  "material_maps": {
+    "unrotated": {
+      "path": "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json",
+      "frame": "unrotated",
+      "source_flag": "Input"
+    },
+    "rotated": {
+      "path": "/eos/home-x/xcheng/FASER/geoRotation_test_results/calypso_master_sync_v1/material/material-maps-alma9-rotated-rowmajor.json",
+      "package_gz": "Tracking/Acts/FaserActsGeometry/data/material-maps-alma9-rotated-rowmajor.json.gz",
+      "frame": "rotated_rowmajor",
+      "source_flag": "RotatedInput"
+    }
+  },
+  "tracking_modes": {
+    "3station_forward": {
+      "masked_layers": [0, 1, 2, 3, 4, 5],
+      "backward_propagation": false,
+      "use_ift": false,
+      "ckf_collection_default": "CKFTrackCollectionWithoutIFT",
+      "faser_reco_flags": ["--noIFT", "--noBackward"]
+    },
+    "4station_ift_forward": {
+      "masked_layers": [],
+      "backward_propagation": false,
+      "use_ift": true,
+      "ckf_collection_default": "CKFTrackCollection",
+      "faser_reco_flags": ["--noBackward"]
+    },
+    "4station_ift_merge": {
+      "masked_layers": [],
+      "backward_propagation": true,
+      "use_ift": true,
+      "ckf_collection_default": "CKFTrackCollectionMerge",
+      "faser_reco_flags": [],
+      "ntuple_flags": ["--useIFT", "--CKFTrackType", "merge"]
+    }
+  },
+  "muon_mc": [
+    {
+      "dataset_id": "100116",
+      "species": "mu+ 2D FLUKA (charge ID)",
+      "is_mc": true,
+      "abs_pdg_signal": 13,
+      "truth_class": "B",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "22.0.49",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "matrix_events_per_file": 10000,
+      "matrix_total_events": 50000,
+      "full_total_events": 500000,
+      "condor_flavour": "longlunch",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 8,
+      "files": [
+        {
+          "file_id": "100116_f00",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100116/rdo/s0012/FaserMC-MC24_PG_mupl_fasernu_2D_fluka-100116-00000-00009-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 908669082
+        },
+        {
+          "file_id": "100116_f01",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100116/rdo/s0012/FaserMC-MC24_PG_mupl_fasernu_2D_fluka-100116-00010-00019-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 925898036
+        },
+        {
+          "file_id": "100116_f02",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100116/rdo/s0012/FaserMC-MC24_PG_mupl_fasernu_2D_fluka-100116-00020-00029-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 924065710
+        },
+        {
+          "file_id": "100116_f03",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100116/rdo/s0012/FaserMC-MC24_PG_mupl_fasernu_2D_fluka-100116-00030-00039-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 916232940
+        },
+        {
+          "file_id": "100116_f04",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100116/rdo/s0012/FaserMC-MC24_PG_mupl_fasernu_2D_fluka-100116-00040-00049-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 918530901
+        }
+      ]
+    },
+    {
+      "dataset_id": "100117",
+      "species": "mu- 2D FLUKA (charge ID)",
+      "is_mc": true,
+      "abs_pdg_signal": 13,
+      "truth_class": "B",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "22.0.49",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "matrix_events_per_file": 10000,
+      "matrix_total_events": 50000,
+      "full_total_events": 500000,
+      "condor_flavour": "longlunch",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 8,
+      "files": [
+        {
+          "file_id": "100117_f00",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100117/rdo/s0012/FaserMC-MC24_PG_mumi_fasernu_2D_fluka-100117-00000-00009-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 941685238
+        },
+        {
+          "file_id": "100117_f01",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100117/rdo/s0012/FaserMC-MC24_PG_mumi_fasernu_2D_fluka-100117-00010-00019-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 934254011
+        },
+        {
+          "file_id": "100117_f02",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100117/rdo/s0012/FaserMC-MC24_PG_mumi_fasernu_2D_fluka-100117-00020-00029-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 949355808
+        },
+        {
+          "file_id": "100117_f03",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100117/rdo/s0012/FaserMC-MC24_PG_mumi_fasernu_2D_fluka-100117-00030-00039-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 939394849
+        },
+        {
+          "file_id": "100117_f04",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100117/rdo/s0012/FaserMC-MC24_PG_mumi_fasernu_2D_fluka-100117-00040-00049-s0012-RDO.root",
+          "entries": 100000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 944701458
+        }
+      ]
+    },
+    {
+      "dataset_id": "100044",
+      "species": "mu+ 5 mrad FLUKA-E (angles)",
+      "is_mc": true,
+      "abs_pdg_signal": 13,
+      "truth_class": "B",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "22.0.49",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "matrix_events_per_file": 10000,
+      "matrix_total_events": 50000,
+      "full_total_events": 5000000,
+      "condor_flavour": "longlunch",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 8,
+      "files": [
+        {
+          "file_id": "100044_f00_s0",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00000-00099-s0013-RDO.root",
+          "entries": 500000,
+          "matrix_skip": 0,
+          "matrix_nevents": 10000,
+          "size_bytes": 8104170404
+        },
+        {
+          "file_id": "100044_f00_s1",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00000-00099-s0013-RDO.root",
+          "entries": 500000,
+          "matrix_skip": 10000,
+          "matrix_nevents": 10000,
+          "size_bytes": 8104170404
+        },
+        {
+          "file_id": "100044_f00_s2",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00000-00099-s0013-RDO.root",
+          "entries": 500000,
+          "matrix_skip": 20000,
+          "matrix_nevents": 10000,
+          "size_bytes": 8104170404
+        },
+        {
+          "file_id": "100044_f00_s3",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00000-00099-s0013-RDO.root",
+          "entries": 500000,
+          "matrix_skip": 30000,
+          "matrix_nevents": 10000,
+          "size_bytes": 8104170404
+        },
+        {
+          "file_id": "100044_f00_s4",
+          "path": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00000-00099-s0013-RDO.root",
+          "entries": 500000,
+          "matrix_skip": 40000,
+          "matrix_nevents": 10000,
+          "size_bytes": 8104170404
+        }
+      ],
+      "extended_files": [
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00100-00199-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00200-00299-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00300-00399-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00400-00499-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00500-00599-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00600-00699-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00700-00799-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00800-00899-s0013-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/particle_gun/100044/rdo/s0013/FaserMC-MC24_PG_mupl_fasernu_5mrad_flukaE-100044-00900-00999-s0013-RDO.root"
+      ]
+    }
+  ],
+  "dark_photon_mc": [
+    {
+      "dataset_id": "110051",
+      "species": "A'->e+e- (10 MeV, eps=1e-4)",
+      "is_mc": true,
+      "abs_pdg_signal": 11,
+      "truth_class": "A",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "24.0.41",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "pixel_preshower_ntuple_check": {
+        "enabled": true,
+        "geom_preset": "TI12MC05",
+        "geometry": "FASERNU-05",
+        "conditions": "OFLCOND-FASER-06",
+        "note": "Reconstructed 110051 xAOD passed to faser_ntuple_maker.py --geom TI12MC05 --cond OFLCOND-FASER-06 to validate FASERNU-05 PixelLayer0..5 rotated extrapolation."
+      },
+      "matrix_total_events": 20000,
+      "full_total_events": 20000,
+      "condor_flavour": "longlunch",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 8,
+      "files": [
+        {"file_id": "110051_f00", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00000-00009-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 837216619},
+        {"file_id": "110051_f01", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00010-00019-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 841496251},
+        {"file_id": "110051_f02", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00020-00029-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 850131815},
+        {"file_id": "110051_f03", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00030-00039-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 847791304},
+        {"file_id": "110051_f04", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00040-00049-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 852070987},
+        {"file_id": "110051_f05", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00050-00059-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 825249483},
+        {"file_id": "110051_f06", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00060-00069-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 842044560},
+        {"file_id": "110051_f07", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00070-00079-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 849476192},
+        {"file_id": "110051_f08", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00080-00089-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 836221061},
+        {"file_id": "110051_f09", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00090-00099-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 828729133},
+        {"file_id": "110051_f10", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00100-00109-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 826007673},
+        {"file_id": "110051_f11", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00110-00119-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 829405497},
+        {"file_id": "110051_f12", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00120-00129-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 844541510},
+        {"file_id": "110051_f13", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00130-00139-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 864605414},
+        {"file_id": "110051_f14", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00140-00149-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 848492114},
+        {"file_id": "110051_f15", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00150-00159-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 857480959},
+        {"file_id": "110051_f16", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00160-00169-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 856995756},
+        {"file_id": "110051_f17", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00170-00179-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 839238557},
+        {"file_id": "110051_f18", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00180-00189-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 843356014},
+        {"file_id": "110051_f19", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110051/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em4-110051-00190-00199-master_dev-RDO.root", "entries": 1000, "matrix_skip": 0, "matrix_nevents": 1000, "size_bytes": 830648790}
+      ]
+    },
+    {
+      "dataset_id": "110033",
+      "species": "A'->e+e- (10 MeV, eps=1e-5)",
+      "is_mc": true,
+      "abs_pdg_signal": 11,
+      "truth_class": "A",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "24.0.41",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "matrix_total_events": 10000,
+      "full_total_events": 20000,
+      "condor_flavour": "longlunch",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 8,
+      "files": [
+        {"file_id": "110033_f00", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00000-00001-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 281804822},
+        {"file_id": "110033_f01", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00002-00003-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 294787552},
+        {"file_id": "110033_f02", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00004-00005-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 275797195},
+        {"file_id": "110033_f03", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00006-00007-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 291262090},
+        {"file_id": "110033_f04", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00008-00009-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 276054522}
+      ],
+      "extended_files": [
+        "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00010-00011-master_dev-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00012-00013-master_dev-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00014-00015-master_dev-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00016-00017-master_dev-RDO.root",
+        "/eos/experiment/faser/data0/sim/mc24/foresee/110033/rdo/master_dev/FaserMC-MC24_FS_Aee_010MeV_1Em5-110033-00018-00019-master_dev-RDO.root"
+      ]
+    },
+    {
+      "dataset_id": "110038",
+      "species": "A'->e+e- (100 MeV, eps=1e-5, high-multiplicity vertexing)",
+      "is_mc": true,
+      "abs_pdg_signal": 11,
+      "truth_class": "A",
+      "database_instance": "OFLP200",
+      "project_name": "mc24",
+      "geometry": "FASERNU-04",
+      "geom_preset": "TI12MC04",
+      "conditions": "OFLCOND-FASER-05",
+      "alignment_tag": "TRACKER-ALIGN-02",
+      "production_conditions": "OFLCOND-FASER-04",
+      "production_athena": "24.0.41",
+      "supported_tracking_modes": ["3station_forward", "4station_ift_forward"],
+      "key_arms_default": ["U0_baseline", "R0_rot_only", "U7_all_mr2", "R7_all_stage09"],
+      "matrix_total_events": 20000,
+      "full_total_events": 20000,
+      "condor_flavour": "workday",
+      "request_memory_mb": 3500,
+      "request_disk_gb": 12,
+      "files": [
+        {"file_id": "110038_f00", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00000-00003-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1923336763},
+        {"file_id": "110038_f01", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00004-00007-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1887616065},
+        {"file_id": "110038_f02", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00008-00011-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1891857481},
+        {"file_id": "110038_f03", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00012-00015-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1950544922},
+        {"file_id": "110038_f04", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00016-00019-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1913522775},
+        {"file_id": "110038_f05", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00020-00023-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1915482665},
+        {"file_id": "110038_f06", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00024-00027-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1960878588},
+        {"file_id": "110038_f07", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00028-00031-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1938412247},
+        {"file_id": "110038_f08", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00032-00035-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1929977271},
+        {"file_id": "110038_f09", "path": "/eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00036-00039-master_dev-RDO.root", "entries": 2000, "matrix_skip": 0, "matrix_nevents": 2000, "size_bytes": 1926401172}
+      ]
+    }
+  ],
+  "overlay": {
+    "root_dir": "/eos/experiment/faser/data0/overlay",
+    "rdo_pattern": "{root_dir}/{dataset}/OverlaidRDOs/myOverlay_PosBin{pos_bin}_NegBin{neg_bin}-RDO.pool.root",
+    "baseline_jul8_pattern": "{root_dir}/{dataset}/OverlaidNTPs/myOverlay_PosBin{pos_bin}_NegBin{neg_bin}-RDO.pool-ntuple.root",
+    "baseline_may30_pattern": "{root_dir}/{dataset}/OverlaidNTPs_bug/myOverlay_PosBin{pos_bin}_NegBin{neg_bin}-RDO.pool-ntuple.root",
+    "supported_tracking_modes": ["3station_forward"],
+    "geometry": "FASERNU-04",
+    "geom_preset": "TI12MC04",
+    "conditions": "OFLCOND-FASER-05",
+    "condor_flavour": "longlunch",
+    "request_memory_mb": 3500,
+    "request_disk_gb": 8,
+    "datasets": [
+      {
+        "dataset_id": "10004X",
+        "label": "Overlay MC (100047/100048)",
+        "is_mc": true,
+        "database_instance": "OFLP200",
+        "alignment_tag": "TRACKER-ALIGN-02",
+        "rdo_shards": 80,
+        "common_baseline_shards": 80,
+        "missing_rdo_pairs": [[2, 7]],
+        "excluded_non_common_pairs": [],
+        "total_events_common": 2852041
+      },
+      {
+        "dataset_id": "008749",
+        "label": "Overlay Data (2022 Run 008749)",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "alignment_tag": "TRACKER-ALIGN-05",
+        "rdo_shards": 81,
+        "common_baseline_shards": 81,
+        "missing_rdo_pairs": [],
+        "excluded_non_common_pairs": [],
+        "total_events_common": 1160000
+      },
+      {
+        "dataset_id": "010698",
+        "label": "Overlay Data (2023 Run 010698)",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "alignment_tag": "TRACKER-ALIGN-05",
+        "rdo_shards": 81,
+        "common_baseline_shards": 80,
+        "missing_rdo_pairs": [],
+        "excluded_non_common_pairs": [[2, 3]],
+        "total_events_common": 1160000
+      },
+      {
+        "dataset_id": "Pos_008749-Neg_010698",
+        "label": "Overlay Data (Cross-run 008749 Pos + 010698 Neg)",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "alignment_tag": "TRACKER-ALIGN-05",
+        "rdo_shards": 81,
+        "common_baseline_shards": 81,
+        "missing_rdo_pairs": [],
+        "excluded_non_common_pairs": [],
+        "total_events_common": 1167558
+      }
+    ],
+    "subsets": {
+      "tier2_36": {
+        "description": "36 Tier-2 shards (18 pairs x {008749, 10004X}, 908,731 events) for full 16-arm matrix scan, covering all 9 diagonal bins plus 9 crater/small-dR1 high-sensitivity off-diagonal bins.",
+        "expected_shards": 36,
+        "expected_events": 908731,
+        "datasets": ["008749", "10004X"],
+        "pairs": [
+          [0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6], [7, 7], [8, 8],
+          [0, 3], [1, 2], [5, 6], [7, 8], [0, 8], [1, 7], [2, 8], [3, 7], [4, 7]
+        ]
+      },
+      "common_322": {
+        "description": "Full 322 common-baseline shards (6,339,599 events) across all 4 overlay datasets, excluding missing (10004X, 2, 7) and non-common (010698, 2, 3), for key arms U0/R0/U7/R7.",
+        "expected_shards": 322,
+        "expected_events": 6339599,
+        "key_arms": ["U0_baseline", "R0_rot_only", "U7_all_mr2", "R7_all_stage09"],
+        "datasets": ["10004X", "008749", "010698", "Pos_008749-Neg_010698"],
+        "grid_bins": [0, 1, 2, 3, 4, 5, 6, 7, 8]
+      }
+    }
+  },
+  "real_data": {
+    "full_segment_rule": "Always process full ByteStream .raw segments with -n -1 (never --skip on RAW ByteStream).",
+    "condor_flavour": "workday",
+    "request_memory_mb": 3500,
+    "request_disk_gb": 12,
+    "periods": [
+      {
+        "dataset_id": "data_2022_007961",
+        "period": "2022",
+        "run_number": 7961,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-04",
+        "geom_preset": "TI12Data04",
+        "conditions": "OFLCOND-FASER-04",
+        "timing_preset": "data_default",
+        "supported_tracking_modes": ["3station_forward"],
+        "raw_path": "/eos/experiment/faser/raw/2022/007961/Faser-Physics-007961-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2022/r0021/008090/Faser-Physics-008090-00010-xAOD.root",
+        "xaod_run_number": 8090,
+        "ben_ref_dir": "/eos/user/b/bewilson/El9CalypsoForWaveForm/waveforms-2022/007961"
+      },
+      {
+        "dataset_id": "data_2023_011523",
+        "period": "2023",
+        "run_number": 11523,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-04",
+        "geom_preset": "TI12Data04",
+        "conditions": "OFLCOND-FASER-04",
+        "timing_preset": "data_default",
+        "supported_tracking_modes": ["3station_forward"],
+        "raw_path": "/eos/experiment/faser/staged/raw/2023/011523/Faser-Physics-011523-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2023/r0021/011703/Faser-Physics-011703-00010-xAOD.root",
+        "xaod_run_number": 11703,
+        "ben_ref_dir": "/eos/user/b/bewilson/El9CalypsoForWaveForm/Waveforms-2023/011523"
+      },
+      {
+        "dataset_id": "data_2024_pre_015387",
+        "period": "2024_preCaloNu",
+        "run_number": 15387,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-04",
+        "geom_preset": "TI12Data04",
+        "conditions": "OFLCOND-FASER-05",
+        "timing_preset": "data_default",
+        "supported_tracking_modes": ["3station_forward"],
+        "raw_path": "/eos/experiment/faser/raw/2024/015387/Faser-Physics-015387-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2024/r0022/015387/Faser-Physics-015387-00010-r0022-xAOD.root",
+        "ben_ref_dir": "/eos/user/b/bewilson/El9CalypsoForWaveForm/waveforms-5FilesPerChunk/015387"
+      },
+      {
+        "dataset_id": "data_2024_caloNu_015849",
+        "period": "2024_duringCaloNu",
+        "run_number": 15849,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-04",
+        "geom_preset": "TI12Data04",
+        "conditions": "OFLCOND-FASER-05",
+        "calonu_conditions": "OFLCOND-FASER-CALONU",
+        "alignment_tag": "TRACKER-ALIGN-06",
+        "timing_preset": "data_caloNu",
+        "supported_tracking_modes": ["3station_forward", "4station_ift_forward", "4station_ift_merge"],
+        "raw_path": "/eos/experiment/faser/raw/2024/015849/Faser-Physics-015849-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2024/r0022/015849/Faser-Physics-015849-00010-r0022-xAOD.root",
+        "expected_xaod_entries": 118520,
+        "ben_ref_dir": "/eos/user/b/bewilson/El9CalypsoForWaveForm/WaveformsCaloNuPeriod/015849"
+      },
+      {
+        "dataset_id": "data_2024_post_016963",
+        "period": "2024_postCaloNu",
+        "run_number": 16963,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-04",
+        "geom_preset": "TI12Data04",
+        "conditions": "OFLCOND-FASER-05",
+        "timing_preset": "data_default",
+        "supported_tracking_modes": ["3station_forward"],
+        "raw_path": "/eos/experiment/faser/raw/2024/016963/Faser-Physics-016963-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2024/r0022/016929/Faser-Physics-016929-00010-r0022-xAOD.root",
+        "xaod_run_number": 16929,
+        "ben_ref_dir": "/eos/user/b/bewilson/El9CalypsoForWaveForm/waveforms_postCaloNu/016963"
+      },
+      {
+        "dataset_id": "data_2025_020012",
+        "period": "2025_4PMT_PS",
+        "run_number": 20012,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-05",
+        "geom_preset": "TI12Data05",
+        "conditions": "OFLCOND-FASER-06",
+        "alignment_tag": "TRACKER-ALIGN-06",
+        "timing_preset": "data_2025",
+        "supported_tracking_modes": ["3station_forward", "4station_ift_forward", "4station_ift_merge"],
+        "raw_path": "/eos/experiment/faser/raw/2025/020012/Faser-Physics-020012-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2025/r0023/020012/Faser-Physics-020012-00010-r0023-xAOD.root",
+        "expected_xaod_entries": 65171,
+        "ben_ref_dir": null
+      },
+      {
+        "dataset_id": "data_2026_022404",
+        "period": "2026_4PMT_PS",
+        "run_number": 22404,
+        "segment_id": "00010",
+        "is_mc": false,
+        "database_instance": "CONDBR3",
+        "geometry": "FASERNU-05",
+        "geom_preset": "TI12Data05",
+        "conditions": "OFLCOND-FASER-06",
+        "alignment_tag": "TRACKER-ALIGN-06",
+        "timing_preset": "data_2026",
+        "supported_tracking_modes": ["3station_forward"],
+        "raw_path": "/eos/experiment/faser/raw/2026/022404/Faser-Physics-022404-00010.raw",
+        "xaod_path": "/eos/experiment/faser/rec/2026/p0015/022404/Faser-Physics-022404-00010-p0015-xAOD.root",
+        "expected_xaod_entries": 64232,
+        "ben_ref_dir": null
+      }
+    ],
+    "mc24_genie_runs": [
+      {"dataset_id": "genie_200082", "run_number": 200082, "period": "MC24_Genie_22_23", "flux": "epos_pi", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200082/rec/s0014/FaserMC-MC24_Genie_epos_pi-200082-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200083", "run_number": 200083, "period": "MC24_Genie_22_23", "flux": "epos_k", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200083/rec/s0014/FaserMC-MC24_Genie_epos_k-200083-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200089", "run_number": 200089, "period": "MC24_Genie_22_23", "flux": "charm_central", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200089/rec/s0014/FaserMC-MC24_Genie_powheg_pythia_charm_central-200089-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200093", "run_number": 200093, "period": "MC24_Genie_24_FaserNu", "flux": "epos_pi", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200093/rec/s0014/FaserMC-MC24_Genie_24_xing_angle_wo_caloNu_epos_pi-200093-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200094", "run_number": 200094, "period": "MC24_Genie_24_FaserNu", "flux": "epos_k", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200094/rec/s0014/FaserMC-MC24_Genie_24_xing_angle_wo_caloNu_epos_k-200094-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200100", "run_number": 200100, "period": "MC24_Genie_24_FaserNu", "flux": "charm_central", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-04", "geom_preset": "TI12MC04", "conditions": "OFLCOND-FASER-05", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200100/rec/s0014/FaserMC-MC24_Genie_24_xing_angle_wo_caloNu_powheg_pythia_charm_central-200100-00000-00009-s0014-xAOD.root"},
+      {"dataset_id": "genie_200139", "run_number": 200139, "period": "MC24_Genie_24_CaloNu", "flux": "epos_pi", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-CALONU", "geom_preset": "TI12MCCaloNu", "conditions": "OFLCOND-FASER-CALONU", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200139/rec/s0015/FaserMC-MC24_Genie_24_xing_angle_caloNu_epos_pi-200139-00000-00009-s0015-xAOD.root"},
+      {"dataset_id": "genie_200140", "run_number": 200140, "period": "MC24_Genie_24_CaloNu", "flux": "epos_k", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-CALONU", "geom_preset": "TI12MCCaloNu", "conditions": "OFLCOND-FASER-CALONU", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200140/rec/s0015/FaserMC-MC24_Genie_24_xing_angle_caloNu_epos_k-200140-00000-00009-s0015-xAOD.root"},
+      {"dataset_id": "genie_200146", "run_number": 200146, "period": "MC24_Genie_24_CaloNu", "flux": "charm_central", "is_mc": true, "database_instance": "OFLP200", "geometry": "FASERNU-CALONU", "geom_preset": "TI12MCCaloNu", "conditions": "OFLCOND-FASER-CALONU", "timing_preset": "mc", "xaod_path": "/eos/experiment/fasernu-data0/faser/sim/mc24/genie/200146/rec/s0015/FaserMC-MC24_Genie_24_xing_angle_caloNu_powheg_pythia_charm_central-200146-00000-00009-s0015-xAOD.root"}
+    ]
+  }
+}
