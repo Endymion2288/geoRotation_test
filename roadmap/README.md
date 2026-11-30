@@ -66,6 +66,7 @@ S05成因定位及A1–A5交付已完成，见[最终结论](../workbook/2026-11
 | [03 角度研究](03_slope_structure.md) | 物理方向恢复、峰的量化、条件分布与数值稳定性检查 |
 | [04 电荷研究](04_charge_misidentification.md) | Alma 9 复现、配对比较、谱匹配、符号首次翻转与对称性实验 |
 | [05 参考图与汇报产物](05_reference_figures.md) | 参考PDF页码到各阶段图清单、共同绘图规范、PNG/PDF与阶段完成标准 |
+| [07 物理与重建深度验证蓝图](07_physics_investigations_plan.md) | Stage 11 六项深度物理调查（Tasks 1–4, 7–8）共享数据架构、统计门控与实施方案 |
 
 ## 目前证据决定的优先级
 
@@ -97,6 +98,8 @@ S05成因定位及A1–A5交付已完成，见[最终结论](../workbook/2026-11
 | S07 修复与独立验收 | S04–S06 各分支形成可检验解释 | 每次一个修改；保留未调参文件作验证；覆盖μ±、A′两样本、forward/backward、3/4 station；补齐实际Calypso内T5统计closure | 物理指标、效率、失败率与资源回归；中文最终报告、配置、最小patch、测试和各阶段commits |
 | S08 双径迹 Overlay 与旋转种子验证 | 最新旋转版 (`218813c2`) 复现 Pawan 双径迹报告并对比未旋转基线 | 全量 323 overlay 文件（6.35M 事件）+ 20k `110038` `A'` 单步零 xAOD 重建，Tier-2 四路 36 shards（908,731 事件）归因对照 | 坐标系闭合、`CKF2Config.py` `covPhi` 最小修复补丁、22 页英文图集与中文报告，见[S08报告](../workbook/2026-11-25_stage08_overlay_2track.md)；全量 323 shards 与单径迹 MC24 回归转入 S09 验收 |
 | S09 旋转种子角不确定度与全量 Overlay 重验 | S08 定位 `covPhi` 缺陷后的第一性原理实测、参数锁定与零覆写全量生产验收 | Phase 1–2 (`580k` MC24 9 样本非高斯残差)、Phase 3 (7 点扫描 `938/946` MC + `470,667` overlay)、Phase 4 (`d0143aff` 洁净重编 `4/4` CTest + 200-evt 闭合)、Phase 5 (零覆写 `323/323` overlay `6.35M` + `10/10` `110038` `20k` 四路对比) | 锁定 `sigma_phi=1.0e-4, sigma_theta=2.9e-4`、[stage09_ckf2_rotated_seed_sigmas.patch](../patches/stage09_ckf2_rotated_seed_sigmas.patch)、`25/25` 全面胜出、`110038` `63.06%`、26 页统一汇报 PDF 与[S09报告](../workbook/2026-11-27_stage09_seed_sigma_and_full_overlay.md) |
+| S10 MR 重构与 Wave 4 全量回归 | 官方 `master (9efc808c)` 上拆分 7 个功能 MR、集成 `mr/integration (e74961b0caf0)` 与全量 Data/MC 验证 | 7 个原子 MR、Gate C0 0-ULP、Wave 4 16 臂全量 Data/MC/Overlay 矩阵与 8 核 HTCondor 归约 | [S10蓝图](06_mr_refactor_blueprint.md)、`faser-mpl-style` 11 页图集与[S10报告](../workbook/2026-11-27_stage10_mr_refactor_and_validation.md) |
+| S11 六项深度物理与重建验证（Tasks 1–4, 7–8） | 基于只读 `mr/integration (e74961b0caf0)` 回应合作组关于有效磁场、切线与电荷识别、μ子能损、12 臂因子消融及 S2 偏置/电荷对称性的 6 项核心问题 | 共享紧凑 tuple `S11-B0/B1/B2`（`816` shards）、`S11-B4` 本地真值 μ± G4（`6k`）、`S11-B3` `[DIAGNOSTIC-ONLY]` Oracle（`30k`）与多核 HTCondor 10k bootstrap / `faser-mpl-style` 出图 | [S11蓝图](07_physics_investigations_plan.md)、27 张 `faser-mpl-style` 英文主图 + 6 份多页 PDF 报告、38/38 单元测试与[S11总报告](../workbook/2026-11-28_stage11_physics_investigations.md) |
 
 S04、S05、S06 在公共定义与诊断闭合后可以独立推进，结果互相反馈。某一分支暂未找到原因时，记录具体未解类别并继续其他分支；少量离群事件不足以否定整条研究路线。
 

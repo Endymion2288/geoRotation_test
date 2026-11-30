@@ -1,0 +1,234 @@
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+index fbada24d..c950275b 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+@@ -20,6 +20,8 @@
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ #include "TrackSelection.h"
+ #include <algorithm>
++#include <map>
++#include <vector>
+ 
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
+ #include "FaserActsGeometry/FaserActsFrameTransforms.h"
+@@ -38,6 +40,37 @@
+ 
+ size_t CKF2::TrackInfo::nClusters {0};
+ 
++namespace {
++
++inline int canonicalOracleBarcode(int rawBarcode) {
++  return (rawBarcode <= 0) ? 0 : (rawBarcode % 1000000);
++}
++
++std::vector<int> extractClusterCanonicalBarcodes(
++    const TrackerSimDataCollection& simData,
++    const Tracker::FaserSCT_Cluster* cluster) {
++  std::vector<int> out;
++  if (!cluster) {
++    return out;
++  }
++  for (const Identifier& rdoId : cluster->rdoList()) {
++    const auto it = simData.find(rdoId);
++    if (it == simData.end()) {
++      continue;
++    }
++    for (const TrackerSimData::Deposit& dep : it->second.getdeposits()) {
++      const int cbc = canonicalOracleBarcode(dep.first.barcode());
++      if (cbc > 0 && std::find(out.begin(), out.end(), cbc) == out.end()) {
++        out.push_back(cbc);
++      }
++    }
++  }
++  std::sort(out.begin(), out.end());
++  return out;
++}
++
++}  // namespace
++
+ 
+ CKF2::CKF2(const std::string& name, ISvcLocator* pSvcLocator) :
+     AthAlgorithm(name, pSvcLocator) {}
+@@ -74,6 +107,20 @@ StatusCode CKF2::initialize() {
+     ATH_MSG_ERROR("Unsupported AbsPdgHypothesis=" << m_absPdgHypothesis.value());
+     return StatusCode::FAILURE;
+   }
++  const int oracleMode = m_diagnosticOracleHitMode.value();
++  if (oracleMode < 0 || oracleMode > 3) {
++    ATH_MSG_ERROR("Unsupported DiagnosticOracleHitMode=" << oracleMode
++                  << " (expected 0=OFF, 1=AllStation, 2=Station2Only, 3=PureSeed+AllStation)");
++    return StatusCode::FAILURE;
++  }
++  ATH_CHECK(m_simDataCollectionKey.initialize(oracleMode > 0));
++  if (oracleMode > 0) {
++    ATH_MSG_WARNING(
++        "[DIAGNOSTIC-ONLY ORACLE HIT ASSOCIATION] CKF2 DiagnosticOracleHitMode="
++        << oracleMode << " (PureSeedMinPurity="
++        << m_diagnosticOraclePureSeedMinPurity.value()
++        << "). Results are strictly [DIAGNOSTIC-ONLY] and MUST NOT be used as production reconstruction.");
++  }
+ 
+   // FIXME fix Acts logging level
+   if (m_actsLogging == "VERBOSE") {
+@@ -151,8 +198,9 @@ StatusCode CKF2::execute() {
+ 
+ 
+   CircleFitTrackSeedTool* Tool = dynamic_cast<CircleFitTrackSeedTool*>(m_trackSeedTool.get());
++  std::shared_ptr<std::vector<CircleFitTrackSeedTool::Seed>> selectedseeds;
+   if(Tool){
+-    std::shared_ptr<std::vector<CircleFitTrackSeedTool::Seed>> selectedseeds = Tool->seeds();
++    selectedseeds = Tool->seeds();
+     std::shared_ptr<std::vector<const Tracker::FaserSCT_Cluster*>> used_clusters = Tool->used_clusters();
+     double seedTargetZPosition = Tool->targetZPosition();
+     Acts::BoundSquareMatrix seedCov = Tool->covBound();
+@@ -223,6 +271,25 @@ StatusCode CKF2::execute() {
+   m_numberOfTrackSeeds += initialParameters->size();
+   ATH_MSG_DEBUG("Invoke track finding with " << initialParameters->size() << " seeds.");
+ 
++  const int oracleMode = m_diagnosticOracleHitMode.value();
++  const TrackerSimDataCollection* oracleSimData = nullptr;
++  std::vector<std::vector<int>> sourceLinkCanonicalBarcodes;
++  if (oracleMode > 0) {
++    if (!m_isMC) {
++      ATH_MSG_ERROR("[DIAGNOSTIC-ONLY ORACLE HIT ASSOCIATION] DiagnosticOracleHitMode="
++                    << oracleMode << " requires isMC=True (SCT_SDO_Map).");
++      return StatusCode::FAILURE;
++    }
++    SG::ReadHandle<TrackerSimDataCollection> simDataHandle{m_simDataCollectionKey, ctx};
++    ATH_CHECK(simDataHandle.isValid());
++    oracleSimData = simDataHandle.cptr();
++    sourceLinkCanonicalBarcodes.resize(sourceLinks->size());
++    for (std::size_t isl = 0; isl < sourceLinks->size(); ++isl) {
++      sourceLinkCanonicalBarcodes[isl] =
++          extractClusterCanonicalBarcodes(*oracleSimData, (*sourceLinks)[isl].hit());
++    }
++  }
++
+   for (std::size_t iseed = 0; iseed < (*initialParameters).size(); ++iseed) {
+     ATH_MSG_DEBUG("  position: " << (*initialParameters)[iseed].position(gctx).transpose());
+     ATH_MSG_DEBUG("  momentum: " << (*initialParameters)[iseed].momentum().transpose());
+@@ -230,7 +297,64 @@ StatusCode CKF2::execute() {
+     // Clear trackContainerTemp and trackStateContainerTemp
+     tracksTemp.clear();
+ 
+-    auto result = (*m_finder)((*initialParameters).at(iseed), options, calibrator, slAccessor, Acts::MeasurementSelector(measurementSelectorCfg), tracksTemp);
++    IndexSourceLinkContainer oracleFilteredContainer;
++    IndexSourceLinkAccessor seedSlAccessor = slAccessor;
++    if (oracleMode > 0) {
++      ++m_diagOracleSeedsProcessed;
++      int seedMajBarcode = 0;
++      double seedPurity = 0.0;
++      if (selectedseeds && iseed < selectedseeds->size()) {
++        const auto& seedClus = (*selectedseeds)[iseed].clusters;
++        std::map<int, std::size_t> barcodeCounts;
++        for (const Tracker::FaserSCT_Cluster* cl : seedClus) {
++          for (int cbc : extractClusterCanonicalBarcodes(*oracleSimData, cl)) {
++            ++barcodeCounts[cbc];
++          }
++        }
++        std::size_t bestCount = 0;
++        for (const auto& [cbc, cnt] : barcodeCounts) {
++          if (cnt > bestCount) {
++            bestCount = cnt;
++            seedMajBarcode = cbc;
++          }
++        }
++        if (!seedClus.empty() && bestCount > 0) {
++          seedPurity = static_cast<double>(bestCount) / static_cast<double>(seedClus.size());
++        }
++      }
++      if (seedMajBarcode <= 0) {
++        ++m_diagOracleSeedsNoTruth;
++      }
++      if (oracleMode == 3 &&
++          (seedMajBarcode <= 0 || seedPurity < m_diagnosticOraclePureSeedMinPurity.value())) {
++        ++m_diagOracleSeedsSkippedImpure;
++        ATH_MSG_DEBUG("[DIAGNOSTIC-ONLY ORACLE] Skipping impure seed " << iseed
++                      << " maj_bc=" << seedMajBarcode << " purity=" << seedPurity);
++        continue;
++      }
++      m_diagOracleSourceLinksTotal += sourceLinks->size();
++      for (std::size_t isl = 0; isl < sourceLinks->size(); ++isl) {
++        const auto& sl = (*sourceLinks)[isl];
++        const bool isStation2 =
++            (sl.geometryId().volume() == 27) ||
++            (m_idHelper != nullptr && sl.hit() != nullptr &&
++             m_idHelper->station(sl.hit()->identify()) == 2);
++        bool keep = false;
++        if (oracleMode == 2 && !isStation2) {
++          keep = true;
++        } else if (seedMajBarcode > 0) {
++          const auto& bcs = sourceLinkCanonicalBarcodes[isl];
++          keep = std::binary_search(bcs.begin(), bcs.end(), seedMajBarcode);
++        }
++        if (keep) {
++          oracleFilteredContainer.emplace_hint(oracleFilteredContainer.end(), sl);
++        }
++      }
++      m_diagOracleSourceLinksRetained += oracleFilteredContainer.size();
++      seedSlAccessor.container = &oracleFilteredContainer;
++    }
++
++    auto result = (*m_finder)((*initialParameters).at(iseed), options, calibrator, seedSlAccessor, Acts::MeasurementSelector(measurementSelectorCfg), tracksTemp);
+ 
+     if (!result.ok()) {
+       ATH_MSG_WARNING("Track finding failed for seed " << iseed << " with error " << result.error());
+@@ -351,6 +475,15 @@ StatusCode CKF2::finalize() {
+   ATH_MSG_INFO(m_numberOfTrackSeeds << " seeds.");
+   ATH_MSG_INFO(m_numberOfFittedTracks << " fitted tracks.");
+   ATH_MSG_INFO(m_numberOfSelectedTracks << " selected and re-fitted tracks.");
++  if (m_diagnosticOracleHitMode.value() > 0) {
++    ATH_MSG_WARNING("[DIAGNOSTIC-ONLY ORACLE HIT ASSOCIATION] Finalize summary: mode="
++                    << m_diagnosticOracleHitMode.value()
++                    << " seeds_processed=" << m_diagOracleSeedsProcessed
++                    << " seeds_no_truth=" << m_diagOracleSeedsNoTruth
++                    << " seeds_skipped_impure=" << m_diagOracleSeedsSkippedImpure
++                    << " source_links_retained=" << m_diagOracleSourceLinksRetained
++                    << "/" << m_diagOracleSourceLinksTotal);
++  }
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+index 4ef3fbad..ac98e701 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+@@ -24,6 +24,7 @@
+ #include "KalmanFitterTool.h"
+ #include <boost/dynamic_bitset.hpp>
+ #include "CreateTrkTrackTool.h"
++#include "TrackerSimData/TrackerSimDataCollection.h"
+ #include "xAODEventInfo/EventInfo.h"
+ 
+ 
+@@ -83,6 +84,11 @@ private:
+   size_t m_numberOfTrackSeeds {0};
+   size_t m_numberOfFittedTracks {0};
+   size_t m_numberOfSelectedTracks {0};
++  size_t m_diagOracleSeedsProcessed {0};
++  size_t m_diagOracleSeedsNoTruth {0};
++  size_t m_diagOracleSeedsSkippedImpure {0};
++  size_t m_diagOracleSourceLinksTotal {0};
++  size_t m_diagOracleSourceLinksRetained {0};
+ 
+   void computeSharedHits(std::vector<IndexSourceLink>* sourceLinks, FaserActsTrackContainer& tracks) const;
+   std::shared_ptr<TrackFinderFunction> m_finder;
+@@ -124,6 +130,18 @@ private:
+   ToolHandle<KalmanFitterTool> m_kalmanFitterTool1 {this, "KalmanFitterTool1", "KalmanFitterTool"};
+   ToolHandle<CreateTrkTrackTool> m_createTrkTrackTool {this, "CreateTrkTrackTool", "CreateTrkTrackTool"};
+   Gaudi::Property<bool> m_isMC {this, "isMC", false};
++  Gaudi::Property<int> m_diagnosticOracleHitMode {
++      this, "DiagnosticOracleHitMode", 0,
++      "[DIAGNOSTIC-ONLY] Per-seed SDO oracle hit association mode: "
++      "0=OFF (nominal), 1=All-station per-seed truth hits, "
++      "2=Station-2-only per-seed truth hits, "
++      "3=Pure-seed (purity>=DiagnosticOraclePureSeedMinPurity) + all-station truth hits"};
++  Gaudi::Property<double> m_diagnosticOraclePureSeedMinPurity {
++      this, "DiagnosticOraclePureSeedMinPurity", 0.85,
++      "[DIAGNOSTIC-ONLY] Minimum SDO majority cluster purity for seeds in DiagnosticOracleHitMode==3"};
++  SG::ReadHandleKey<TrackerSimDataCollection> m_simDataCollectionKey {
++      this, "TrackerSimDataCollection", "SCT_SDO_Map",
++      "TrackerSimDataCollection key (used only when DiagnosticOracleHitMode > 0)"};
+   SG::WriteHandleKey<TrackCollection> m_trackCollection { this, "OutputCollection", "CKFTrackCollection", "Output track collection name" };
+   // SG::WriteHandleKey<TrackCollection> m_allTrackCollection { this, "AllTrackCollection", "CKFAllTrackCollection", "Output all track collection name" };
+   SG::WriteDecorHandleKey<xAOD::EventInfo> m_eventInfoKey{this, "EventInfoKey", "EventInfo"};

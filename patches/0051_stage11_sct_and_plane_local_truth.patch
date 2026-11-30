@@ -1,0 +1,548 @@
+diff --git a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.cxx b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.cxx
+index 6e7c6fee..d2e44805 100644
+--- a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.cxx
++++ b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.cxx
+@@ -4,10 +4,32 @@
+ 
+ #include "CalypsoTrackingAction.h"
+ 
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <iomanip>
+ #include <iostream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
+ 
++#include "G4Element.hh"
+ #include "G4Event.hh"
+ #include "G4EventManager.hh"
++#include "G4IonisParamMat.hh"
++#include "G4LogicalVolume.hh"
++#include "G4Material.hh"
++#include "G4Navigator.hh"
++#include "G4Step.hh"
++#include "G4SystemOfUnits.hh"
++#include "G4Track.hh"
++#include "G4TransportationManager.hh"
++#include "G4VPhysicalVolume.hh"
++#include "geomdefs.hh"
++#include "GaudiKernel/ThreadLocalContext.h"
+ 
+ #include "FaserMCTruth/FaserG4EventUserInfo.h"
+ #include "FaserMCTruth/FaserPrimaryParticleInformation.h"
+@@ -18,6 +40,225 @@
+ 
+ namespace G4UA
+ {
++  namespace
++  {
++    // Exact Stage 11 Task 4 reference z_F planes [mm] in physical FASER frame:
++    //   0: -3163.0  (exit TrenchAndWall Concrete / pre-VetoNu)
++    //   1: -3112.0  (VetoNu center / pre-FASERnu)
++    //   2: -1970.0  (exit FASERnu W/Emulsion target)
++    //   3: -1860.0  (IFT Station 0 center)
++    //   4: -1600.0  (post-Veto 100 mm Pb radiator)
++    //   5:   +47.4  (Tracker Station 1 center)
++    //   6: +1237.4  (Tracker Station 2 center)
++    //   7: +2427.4  (Tracker Station 3 center)
++    constexpr std::array<double, 8> kTask4PlaneZmm = {
++      -3163.0, -3112.0, -1970.0, -1860.0, -1600.0, 47.4, 1237.4, 2427.4
++    };
++
++    std::string jsonEscape(const std::string& s) {
++      std::ostringstream oss;
++      for (char c : s) {
++        switch (c) {
++          case '"': oss << "\\\""; break;
++          case '\\': oss << "\\\\"; break;
++          case '\n': oss << "\\n"; break;
++          default: oss << c; break;
++        }
++      }
++      return oss.str();
++    }
++
++    void runTask4MaterialProbe(const char* outPath) {
++      auto* world = G4TransportationManager::GetTransportationManager()
++                        ->GetNavigatorForTracking()
++                        ->GetWorldVolume();
++      if (!world) return;
++
++      struct IvDef { const char* id; const char* label; double zmin; double zmax; };
++      struct MatAcc { double len = 0.0; double mass = 0.0; double x0 = 0.0; double lam = 0.0; };
++      struct AxisSeg { double z0; double z1; std::string vol; std::string mat; double rho; double mass; double x0; };
++
++      const std::vector<IvDef> intervals = {
++        {"I0", "TrenchAndWall Concrete", -3990.0, -3162.0},
++        {"I1", "VetoNu + FASERnu front steel", -3162.0, -3027.0},
++        {"I2", "FASERnu W/Emulsion/Polystyrene + back steel", -3027.0, -1950.0},
++        {"I3", "IFT Station 0", -1950.0, -1800.0},
++        {"I4", "Veto scint + 100 mm Pb", -1800.0, -1580.0},
++        {"I5", "Decay volume + Trigger + air", -1580.0, 5.0},
++        {"I6", "Station 1", 5.0, 120.0},
++        {"I7", "Central Dipole air + Station 2", 120.0, 1320.0},
++        {"I8", "Downstream Dipole air + Station 3", 1320.0, 2500.0},
++        {"I9", "Post-S3 / Preshower", 2500.0, 2650.0}
++      };
++
++      std::vector<std::pair<double, double>> grid;
++      grid.emplace_back(0.0, 0.0);
++      for (auto p : std::vector<std::pair<double, double>>{{25,0},{-25,0},{0,25},{0,-25}}) grid.push_back(p);
++      for (int k = 0; k < 8; ++k) {
++        double ang = k * (M_PI / 4.0);
++        grid.emplace_back(50.0 * std::cos(ang), 50.0 * std::sin(ang));
++      }
++      for (auto p : std::vector<std::pair<double, double>>{{75,0},{-75,0},{0,75},{0,-75}}) grid.push_back(p);
++      for (int k = 0; k < 8; ++k) {
++        double ang = k * (M_PI / 4.0);
++        grid.emplace_back(95.0 * std::cos(ang), 95.0 * std::sin(ang));
++      }
++
++      std::map<std::string, const G4Material*> seenMats;
++      std::vector<AxisSeg> axisProfile;
++      std::ofstream out(outPath);
++      if (!out.is_open()) return;
++
++      out << std::setprecision(12);
++      out << "{\n  \"geometry\": \"FASERNU-04\",\n  \"conditions\": \"OFLCOND-FASER-05\",\n";
++      out << "  \"frame\": \"Physical FASER frame F (x_F, y_F, z_F) [mm]\",\n";
++      out << "  \"z_range_mm\": [-3990.0, 2650.0],\n  \"n_rays\": " << grid.size() << ",\n";
++      out << "  \"intervals_definition\": [\n";
++      for (std::size_t i = 0; i < intervals.size(); ++i) {
++        out << "    {\"id\": \"" << intervals[i].id << "\", \"label\": \"" << jsonEscape(intervals[i].label)
++            << "\", \"z_min_mm\": " << intervals[i].zmin << ", \"z_max_mm\": " << intervals[i].zmax << "}"
++            << (i + 1 < intervals.size() ? "," : "") << "\n";
++      }
++      out << "  ],\n  \"rays\": [\n";
++
++      for (std::size_t iray = 0; iray < grid.size(); ++iray) {
++        const double xmm = grid[iray].first;
++        const double ymm = grid[iray].second;
++        const double rmm = std::hypot(xmm, ymm);
++        const bool recAxis = (iray == 0);
++
++        G4Navigator nav;
++        nav.SetWorldVolume(world);
++        const G4ThreeVector dir(0.0, 0.0, 1.0);
++
++        std::vector<std::map<std::string, MatAcc>> ivMats(intervals.size());
++        std::vector<double> ivLen(intervals.size(), 0.0), ivMass(intervals.size(), 0.0),
++                            ivX0(intervals.size(), 0.0), ivLam(intervals.size(), 0.0);
++        int totSteps = 0;
++
++        for (std::size_t iiv = 0; iiv < intervals.size(); ++iiv) {
++          double z = intervals[iiv].zmin;
++          const double zEnd = intervals[iiv].zmax;
++          int guard = 0;
++          while (z < zEnd - 1e-9 && guard < 100000) {
++            ++guard;
++            G4ThreeVector pos(xmm, ymm, z);
++            auto* vol = nav.LocateGlobalPointAndSetup(pos, &dir, false);
++            if (!vol) break;
++            const double rem = zEnd - z;
++            double safety = 0.0;
++            double step = nav.ComputeStep(pos, dir, rem, safety);
++            if (!std::isfinite(step) || step == kInfinity || step > rem) step = rem;
++            if (step <= 1e-9) {
++              const double eps = std::min(1e-6, rem);
++              G4ThreeVector p2(xmm, ymm, z + eps);
++              vol = nav.LocateGlobalPointAndSetup(p2, &dir, false);
++              if (!vol) break;
++              const double rem2 = zEnd - (z + eps);
++              double s2 = (rem2 > 0.0) ? nav.ComputeStep(p2, dir, rem2, safety) : 0.0;
++              if (!std::isfinite(s2) || s2 == kInfinity || s2 > rem2) s2 = rem2;
++              step = eps + std::max(0.0, s2);
++            }
++            if (step > rem) step = rem;
++
++            const auto* lv = vol->GetLogicalVolume();
++            const auto* mat = lv->GetMaterial();
++            const std::string mname = mat->GetName();
++            seenMats[mname] = mat;
++
++            const double rho = mat->GetDensity() / (CLHEP::g / CLHEP::cm3);
++            const double radmm = mat->GetRadlen() / CLHEP::mm;
++            const double nucmm = mat->GetNuclearInterLength() / CLHEP::mm;
++            const double dm = (step * 0.1) * rho;
++            const double dx0 = (radmm > 0.0 && std::isfinite(radmm)) ? (step / radmm) : 0.0;
++            const double dlam = (nucmm > 0.0 && std::isfinite(nucmm)) ? (step / nucmm) : 0.0;
++
++            auto& acc = ivMats[iiv][mname];
++            acc.len += step; acc.mass += dm; acc.x0 += dx0; acc.lam += dlam;
++            ivLen[iiv] += step; ivMass[iiv] += dm; ivX0[iiv] += dx0; ivLam[iiv] += dlam;
++
++            if (recAxis) {
++              const std::string vname = lv->GetName();
++              if (!axisProfile.empty() && axisProfile.back().vol == vname &&
++                  axisProfile.back().mat == mname && std::abs(axisProfile.back().z1 - z) < 1e-6) {
++                axisProfile.back().z1 = z + step;
++                axisProfile.back().mass += dm;
++                axisProfile.back().x0 += dx0;
++              } else {
++                axisProfile.push_back({z, z + step, vname, mname, rho, dm, dx0});
++              }
++            }
++            z += step;
++            ++totSteps;
++          }
++        }
++
++        double totLen = 0.0, totMass = 0.0, totX0 = 0.0, upMass = 0.0, upX0 = 0.0, s13Mass = 0.0, s13X0 = 0.0;
++        for (std::size_t iiv = 0; iiv < intervals.size(); ++iiv) {
++          totLen += ivLen[iiv]; totMass += ivMass[iiv]; totX0 += ivX0[iiv];
++          if (iiv <= 5) { upMass += ivMass[iiv]; upX0 += ivX0[iiv]; }
++          else if (iiv <= 8) { s13Mass += ivMass[iiv]; s13X0 += ivX0[iiv]; }
++        }
++        out << "    {\"ray_idx\": " << iray << ", \"x_F_mm\": " << xmm << ", \"y_F_mm\": " << ymm
++            << ", \"r_F_mm\": " << rmm << ", \"total_steps\": " << totSteps
++            << ", \"total_length_mm\": " << totLen
++            << ", \"upstream_S1_mass_g_cm2\": " << upMass << ", \"upstream_S1_X0\": " << upX0
++            << ", \"S1_to_S3_mass_g_cm2\": " << s13Mass << ", \"S1_to_S3_X0\": " << s13X0
++            << ", \"total_mass_g_cm2\": " << totMass << ", \"total_X0\": " << totX0
++            << ", \"intervals\": {\n";
++        for (std::size_t iiv = 0; iiv < intervals.size(); ++iiv) {
++          out << "      \"" << intervals[iiv].id << "\": {\"length_mm\": " << ivLen[iiv]
++              << ", \"mass_g_cm2\": " << ivMass[iiv] << ", \"X0\": " << ivX0[iiv]
++              << ", \"lambda_I\": " << ivLam[iiv] << ", \"materials\": {";
++          std::size_t midx = 0;
++          for (const auto& kv : ivMats[iiv]) {
++            out << "\"" << jsonEscape(kv.first) << "\": {\"length_mm\": " << kv.second.len
++                << ", \"mass_g_cm2\": " << kv.second.mass << ", \"X0\": " << kv.second.x0
++                << ", \"lambda_I\": " << kv.second.lam << "}"
++                << (++midx < ivMats[iiv].size() ? ", " : "");
++          }
++          out << "}}" << (iiv + 1 < intervals.size() ? "," : "") << "\n";
++        }
++        out << "    }}" << (iray + 1 < grid.size() ? "," : "") << "\n";
++      }
++      out << "  ],\n  \"materials_catalog\": {\n";
++      std::size_t cidx = 0;
++      for (const auto& kv : seenMats) {
++        const auto* mat = kv.second;
++        const double rho = mat->GetDensity() / (CLHEP::g / CLHEP::cm3);
++        const double radmm = mat->GetRadlen() / CLHEP::mm;
++        const double x0g = (radmm * 0.1) * rho;
++        const double nucmm = mat->GetNuclearInterLength() / CLHEP::mm;
++        const double meanI = mat->GetIonisation()->GetMeanExcitationEnergy() / CLHEP::eV;
++        out << "    \"" << jsonEscape(kv.first) << "\": {\"density_g_cm3\": " << rho
++            << ", \"radlen_mm\": " << radmm << ", \"X0_g_cm2\": " << x0g
++            << ", \"nuc_inter_len_mm\": " << nucmm << ", \"mean_excitation_eV\": " << meanI
++            << ", \"elements\": [";
++        const std::size_t nEl = mat->GetNumberOfElements();
++        const auto* elVec = mat->GetElementVector();
++        const auto* fracVec = mat->GetFractionVector();
++        for (std::size_t e = 0; e < nEl; ++e) {
++          const auto* el = (*elVec)[e];
++          out << "{\"symbol\": \"" << jsonEscape(el->GetSymbol()) << "\", \"Z\": " << el->GetZ()
++              << ", \"A_g_mol\": " << (el->GetA() / (CLHEP::g / CLHEP::mole))
++              << ", \"mass_fraction\": " << fracVec[e] << "}" << (e + 1 < nEl ? ", " : "");
++        }
++        out << "]}" << (++cidx < seenMats.size() ? "," : "") << "\n";
++      }
++      out << "  },\n  \"axis_z_profile\": [\n";
++      double cm = 0.0, cx = 0.0;
++      for (std::size_t i = 0; i < axisProfile.size(); ++i) {
++        const auto& s = axisProfile[i];
++        cm += s.mass; cx += s.x0;
++        out << "    {\"z0_mm\": " << s.z0 << ", \"z1_mm\": " << s.z1 << ", \"dz_mm\": " << (s.z1 - s.z0)
++            << ", \"volume\": \"" << jsonEscape(s.vol) << "\", \"material\": \"" << jsonEscape(s.mat)
++            << "\", \"density_g_cm3\": " << s.rho << ", \"mass_g_cm2\": " << s.mass << ", \"X0\": " << s.x0
++            << ", \"cum_mass_g_cm2\": " << cm << ", \"cum_X0\": " << cx << "}"
++            << (i + 1 < axisProfile.size() ? "," : "") << "\n";
++      }
++      out << "  ]\n}\n";
++    }
++  }
+ 
+   //---------------------------------------------------------------------------
+   // Constructor
+@@ -29,6 +270,14 @@ namespace G4UA
+     , m_subDetVolLevel(subDetVolLevel)
+   {
+     setLevel(lvl);
++    const char* planePath = std::getenv("FASER_PLANE_LOCAL_TRUTH_FILE");
++    if (planePath && planePath[0] != '\0') {
++      m_planeLogStream.open(planePath);
++      if (m_planeLogStream.is_open()) {
++        m_planeLogEnabled = true;
++        m_planeLogStream << std::setprecision(15);
++      }
++    }
+   }
+ 
+   //---------------------------------------------------------------------------
+@@ -38,6 +287,41 @@ namespace G4UA
+   {
+     ATH_MSG_DEBUG("Starting to track a new particle");
+ 
++    if (!m_materialProbeDone) {
++      const char* probePath = std::getenv("FASER_G4_MATERIAL_PROBE_OUT");
++      if (probePath && probePath[0] != '\0') {
++        m_materialProbeDone = true;
++        runTask4MaterialProbe(probePath);
++      } else {
++        m_materialProbeDone = true;
++      }
++    }
++
++    if (m_planeLogEnabled && track->GetParentID() == 0) {
++      m_crossedPlaneMask = 0;
++      if (!m_planeHeaderWritten) {
++        m_planeLogStream
++          << "event,source_entry,track,parent,barcode,pdg,plane_idx,plane_z_mm,"
++          << "x_mm,y_mm,z_mm,px_MeV,py_MeV,pz_MeV,p_MeV\n";
++        m_planeHeaderWritten = true;
++      }
++      const auto& eventContext = Gaudi::Hive::currentContext();
++      FaserTrackHelper th(track);
++      const auto pos = track->GetPosition();
++      const auto mom = track->GetMomentum();
++      m_planeLogStream
++        << eventContext.eventID().event_number() << ','
++        << eventContext.evt() << ','
++        << track->GetTrackID() << ','
++        << track->GetParentID() << ','
++        << th.GetParticleLink().barcode() << ','
++        << track->GetDefinition()->GetPDGEncoding() << ','
++        << -1 << ',' << (pos.z() / CLHEP::mm) << ','
++        << (pos.x() / CLHEP::mm) << ',' << (pos.y() / CLHEP::mm) << ',' << (pos.z() / CLHEP::mm) << ','
++        << (mom.x() / CLHEP::MeV) << ',' << (mom.y() / CLHEP::MeV) << ',' << (mom.z() / CLHEP::MeV) << ','
++        << (mom.mag() / CLHEP::MeV) << '\n';
++    }
++
+     // Use the TrackHelper code to identify the kind of particle.
+     FaserTrackHelper trackHelper(track);
+ 
+@@ -87,4 +371,54 @@ namespace G4UA
+       SetStoreTrajectory(false);
+   }
+ 
++  //---------------------------------------------------------------------------
++  // Optional diagnostic plane-crossing logger (primary particles only).
++  //---------------------------------------------------------------------------
++  void CalypsoTrackingAction::UserSteppingAction(const G4Step* aStep)
++  {
++    if (!m_planeLogEnabled) return;
++    const G4Track* track = aStep->GetTrack();
++    if (track->GetParentID() != 0) return;
++
++    const auto* pre = aStep->GetPreStepPoint();
++    const auto* post = aStep->GetPostStepPoint();
++    const double z0 = pre->GetPosition().z() / CLHEP::mm;
++    const double z1 = post->GetPosition().z() / CLHEP::mm;
++    if (z1 <= z0) return;
++
++    const auto& eventContext = Gaudi::Hive::currentContext();
++    FaserTrackHelper th(track);
++    const int barcode = th.GetParticleLink().barcode();
++    const int pdg = track->GetDefinition()->GetPDGEncoding();
++    const int trackId = track->GetTrackID();
++    const int parentId = track->GetParentID();
++    const auto pos0 = pre->GetPosition();
++    const auto pos1 = post->GetPosition();
++    const auto mom0 = pre->GetMomentum();
++    const auto mom1 = post->GetMomentum();
++    const double dz = z1 - z0;
++
++    for (std::size_t ip = 0; ip < kTask4PlaneZmm.size(); ++ip) {
++      if (m_crossedPlaneMask & (1u << ip)) continue;
++      const double zp = kTask4PlaneZmm[ip];
++      if (z0 < zp && z1 >= zp) {
++        m_crossedPlaneMask |= (1u << ip);
++        const double frac = (zp - z0) / dz;
++        const auto pos = pos0 + frac * (pos1 - pos0);
++        const auto mom = mom0 + frac * (mom1 - mom0);
++        m_planeLogStream
++          << eventContext.eventID().event_number() << ','
++          << eventContext.evt() << ','
++          << trackId << ','
++          << parentId << ','
++          << barcode << ','
++          << pdg << ','
++          << ip << ',' << zp << ','
++          << (pos.x() / CLHEP::mm) << ',' << (pos.y() / CLHEP::mm) << ',' << (pos.z() / CLHEP::mm) << ','
++          << (mom.x() / CLHEP::MeV) << ',' << (mom.y() / CLHEP::MeV) << ',' << (mom.z() / CLHEP::MeV) << ','
++          << (mom.mag() / CLHEP::MeV) << '\n';
++      }
++    }
++  }
++
+ } // namespace G4UA
+diff --git a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.h b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.h
+index 6efe0fb5..54df4dd5 100644
+--- a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.h
++++ b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingAction.h
+@@ -8,6 +8,10 @@
+ #include "AthenaBaseComps/AthMessaging.h"
+ 
+ #include "G4UserTrackingAction.hh"
++#include "G4UserSteppingAction.hh"
++
++#include <cstdint>
++#include <fstream>
+ 
+ namespace G4UA
+ {
+@@ -15,7 +19,9 @@ namespace G4UA
+   /// @class CalypsoTrackingAction
+   /// @brief User action for pre/post tracking truth handling.
+   ///
+-  class CalypsoTrackingAction : public G4UserTrackingAction, public AthMessaging
++  class CalypsoTrackingAction : public G4UserTrackingAction,
++                                public G4UserSteppingAction,
++                                public AthMessaging
+   {
+ 
+     public:
+@@ -35,12 +41,23 @@ namespace G4UA
+       /// Here we reset the AtlasTrajectory if it was created.
+       virtual void PostUserTrackingAction(const G4Track*) override final;
+ 
++      /// @brief Optional diagnostic plane-crossing truth logger (active only
++      /// when FASER_PLANE_LOCAL_TRUTH_FILE is set).
++      virtual void UserSteppingAction(const G4Step*) override final;
++
+     private:
+ 
+       /// The saving level for secondaries.
+       int m_secondarySavingLevel;
+       /// The level in the G4 volume hierarchy at which can we find the sub-detector name
+       int m_subDetVolLevel;
++      /// Optional Stage 11 Task 4 diagnostic plane-crossing local-truth CSV logger
++      bool m_planeLogEnabled{false};
++      bool m_planeHeaderWritten{false};
++      std::ofstream m_planeLogStream;
++      std::uint32_t m_crossedPlaneMask{0};
++      /// Optional Stage 11 Task 4 one-shot live G4Navigator material ray-trace
++      bool m_materialProbeDone{false};
+ 
+   }; // class CalypsoTrackingAction
+ 
+diff --git a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingActionTool.cxx b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingActionTool.cxx
+index a6191589..63a56f62 100644
+--- a/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingActionTool.cxx
++++ b/Simulation/G4Utilities/G4FaserUserActions/src/CalypsoTrackingActionTool.cxx
+@@ -4,6 +4,8 @@
+ 
+ #include "CalypsoTrackingActionTool.h"
+ 
++#include <cstdlib>
++
+ namespace G4UA
+ {
+ 
+@@ -43,6 +45,10 @@ namespace G4UA
+     auto action = std::make_unique<CalypsoTrackingAction>(
+         msg().level(), m_secondarySavingLevel, m_subDetVolLevel );
+     actionLists.trackingActions.push_back( action.get() );
++    const char* planePath = std::getenv("FASER_PLANE_LOCAL_TRUTH_FILE");
++    if (planePath && planePath[0] != '\0') {
++      actionLists.steppingActions.push_back( action.get() );
++    }
+     return action;
+   }
+ 
+diff --git a/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.cxx b/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.cxx
+index 7202f476..3525f776 100644
+--- a/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.cxx
++++ b/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.cxx
+@@ -13,6 +13,7 @@
+ 
+ // athena includes
+ #include "FaserMCTruth/FaserTrackHelper.h"
++#include "GaudiKernel/ThreadLocalContext.h"
+ 
+ // Geant4 includes
+ #include "G4Step.hh"
+@@ -20,10 +21,14 @@
+ #include "G4SDManager.hh"
+ #include "G4Geantino.hh"
+ #include "G4ChargedGeantino.hh"
++#include "G4RunManager.hh"
++#include "G4Event.hh"
+ 
+ // CLHEP transform
+ #include "CLHEP/Geometry/Transform3D.h"
+ 
++#include <cstdlib>
++#include <iomanip>
+ #include <memory> // For make unique
+ 
+ //....oooOO0OOooo........oooOO0OOooo........oooOO0OOooo........oooOO0OOooo......
+@@ -32,6 +37,14 @@ FaserSctSensorSD::FaserSctSensorSD( const std::string& name, const std::string&
+   : G4VSensitiveDetector( name )
+   , m_HitColl( hitCollectionName )
+ {
++  const char* truthPath = std::getenv("FASER_SCT_LOCAL_TRUTH_FILE");
++  if (truthPath && truthPath[0] != '\0') {
++    m_truthLogStream.open(truthPath);
++    if (m_truthLogStream.is_open()) {
++      m_truthLogEnabled = true;
++      m_truthLogStream << std::setprecision(15);
++    }
++  }
+ }
+ 
+ //....oooOO0OOooo........oooOO0OOooo........oooOO0OOooo........oooOO0OOooo......
+@@ -105,6 +118,33 @@ G4bool FaserSctSensorSD::ProcessHits(G4Step* aStep, G4TouchableHistory* /*ROhist
+   this->indexMethod(myTouch, station, plane, row, module, sensor);
+   // get the HepMcParticleLink from the TrackHelper
+   FaserTrackHelper trHelp(aStep->GetTrack());
++  // Optional Stage 11 Task 4 diagnostic sidecar: true G4 momentum at each SCT sensor step.
++  // Inactive unless FASER_SCT_LOCAL_TRUTH_FILE is set; does not alter FaserSiHit.
++  if (m_truthLogEnabled) {
++    if (!m_truthHeaderWritten) {
++      m_truthLogStream
++        << "event,source_entry,g4_event,track,parent,barcode,pdg,"
++        << "station,layer,row,module,sensor,x_mm,y_mm,z_mm,"
++        << "px_MeV,py_MeV,pz_MeV,post_px_MeV,post_py_MeV,post_pz_MeV\n";
++      m_truthHeaderWritten = true;
++    }
++    const auto pos = aStep->GetPreStepPoint()->GetPosition();
++    const auto p = aStep->GetPreStepPoint()->GetMomentum();
++    const auto post = aStep->GetPostStepPoint()->GetMomentum();
++    const auto& eventContext = Gaudi::Hive::currentContext();
++    m_truthLogStream
++      << eventContext.eventID().event_number() << ','
++      << eventContext.evt() << ','
++      << G4RunManager::GetRunManager()->GetCurrentEvent()->GetEventID() << ','
++      << aStep->GetTrack()->GetTrackID() << ','
++      << aStep->GetTrack()->GetParentID() << ','
++      << trHelp.GetParticleLink().barcode() << ','
++      << aStep->GetTrack()->GetDefinition()->GetPDGEncoding() << ','
++      << station << ',' << plane << ',' << row << ',' << module << ',' << sensor << ','
++      << (pos.x() / CLHEP::mm) << ',' << (pos.y() / CLHEP::mm) << ',' << (pos.z() / CLHEP::mm) << ','
++      << (p.x() / CLHEP::MeV) << ',' << (p.y() / CLHEP::MeV) << ',' << (p.z() / CLHEP::MeV) << ','
++      << (post.x() / CLHEP::MeV) << ',' << (post.y() / CLHEP::MeV) << ',' << (post.z() / CLHEP::MeV) << '\n';
++  }
+   m_HitColl->Emplace(lP1,
+                      lP2,
+                      edep,
+diff --git a/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.h b/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.h
+index cf9010c6..122461c2 100644
+--- a/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.h
++++ b/Tracker/TrackerG4/FaserSCT_G4_SD/src/FaserSctSensorSD.h
+@@ -16,6 +16,8 @@
+ #include "TrackerSimEvent/FaserSiHitCollection.h"
+ #include "StoreGate/WriteHandle.h"
+ 
++#include <fstream>
++
+ // G4 needed classes
+ class G4Step;
+ class G4TouchableHistory;
+@@ -42,6 +44,9 @@ public:
+ 
+ private:
+   void indexMethod(const G4TouchableHistory *myTouch, int &station, int &plane, int &row, int &module, int &sensor);
++  bool m_truthLogEnabled{false};
++  bool m_truthHeaderWritten{false};
++  std::ofstream m_truthLogStream;
+ protected:
+   // The hits collection
+   SG::WriteHandle<FaserSiHitCollection> m_HitColl;
