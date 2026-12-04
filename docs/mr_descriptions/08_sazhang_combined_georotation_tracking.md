@@ -139,6 +139,41 @@ Additional physics checks:
 
 *\*Note on `110051` coverage*: 19 individual dense EM-shower events (`0.095%` of 20,000) exceeded the `1200 s` per-shard combinatorial tracking timeout during 4-collection + backward reconstruction and were excluded from the batch merge while recovering all 76 clean neighboring events (`19,981 / 20,000 = 99.905%` coverage).
 
+### 6.4 Incremental Comparison: Pure Geometry Rotation Baseline vs Combined Tracking Improvements
+
+To separate the impact of **pure geometry rotation** (the foundation from `sazhang/geometryRotation-beforeXingMerge`) from the **tracking improvements added in this MR**, we compare against two explicit rotated baselines:
+1. **Rotated + Legacy `5d881eb6` `sigma_phi = 3.3e-2 rad`** (`covPhi = 0.1089 rad²`, keeping the unrotated angular covariance from `5d881eb6` `CKF2Config.py` once rotation is wired).
+2. **Pure Geometry Rotation (`R0`)**: rotated geometry + row-major rotated material map + symmetric `sigma_phi = sigma_theta = 2.9e-4 rad`, **without** the six tracking fixes (`SeedBFieldTesla = 0.55 T`, `UseLocalTangent = False`, swapped `covLoc0/1`, `FixGetYNaN = False`, `IsolateCandidateSmoothing = False`).
+
+#### A. Traditional Reconstruction Metrics (`Pure Rotation R0` vs `Rotation + Tracking Improvements`)
+
+*(Every row compares exact matched samples and identical particle hypotheses.)*
+
+| Sample & Metric | Pure Geometry Rotation (`R0`) | **+ Tracking Improvements (This MR)** | Incremental Gain (`Δ`) |
+| --- | ---: | ---: | ---: |
+| Muon MC `100116` $\mu^+$ 3-st fwd Efficiency (`50,000` evts) | `78.467%` | **`78.661%`** | **`+0.194 pp`** |
+| Muon MC `100116` $\mu^+$ 3-st fwd Median Track $\chi^2/\text{NDF}$ | `0.807` | **`0.699`** | **`-13.4%`** |
+| Muon MC `100117` $\mu^-$ 3-st fwd Efficiency (`50,000` evts) | `78.531%` | **`78.708%`** | **`+0.177 pp`** |
+| Muon MC `100117` $\mu^-$ 3-st fwd Median Track $\chi^2/\text{NDF}$ | `0.793` | **`0.693`** | **`-12.6%`** |
+| Dark Photon `110051` 3-st fwd 2-Track OS Eff (`pair_eff_c2r_os`, matched hyp.) | `61.664%` | **`62.128%`** | **`+0.464 pp`** ($\chi^2/\text{NDF}$ `0.918 -> 0.891`) |
+| Dark Photon `110033` 3-st fwd Efficiency / 2-Track OS Eff (matched hyp., `10k`) | `68.010%` / `63.678%` | **`68.301%` / `64.099%`** | **`+0.291 pp` / `+0.421 pp`** ($\chi^2/\text{NDF}$ `0.924 -> 0.817`, `-11.6%`) |
+| Overlay Tier-2 Global 2-Track C2R (`36` shards, `908,731` evts) | `92.983%` | **`93.198%`** | **`+0.215 pp`** (`+1,954` pairs) |
+| Overlay Small Vertical Separation $|\Delta y_0| < 8\text{ mm}$ (`155,257` evts) | `91.563%` | **`92.407%`** | **`+0.844 pp`** |
+| Overlay Close-Pair Multi-Track Split Rate (`lt >= 3`, $\Delta r_1 < 5\text{ mm}$) | `4.725%` | **`4.463%`** | **`-0.262 pp`** |
+| Real Data `015849` (2024 `FASERNU-04`) 3-st fwd / 4-st IFT fwd Tracks | `19,326` / `19,094` | **`19,486` / `19,240`** | **`+160` (`+0.83%`) / `+146` (`+0.76%`)** |
+| Real Data `020012` (2025 `FASERNU-05`) 3-st fwd / 4-st IFT fwd Tracks | `10,600` / `7,889` | **`11,166` / `8,243`** | **`+566` (`+5.34%`) / `+354` (`+4.49%`)** |
+
+#### B. Targeted Necessity Metrics (Why Each Addition Beyond `5d881eb6` Is Required)
+
+| Improvement Added on Top of `5d881eb6` | Targeted Diagnostic / Stress Metric | Before Improvement (Rotated Baseline) | **After Improvement (This MR)** | Physical / Engineering Necessity |
+| --- | --- | --- | --- | --- |
+| **Rotated `sigma_phi = 1.0e-4 rad`** (`CKF2Config.py`, replacing `5d881eb6`'s `3.3e-2 rad`) | Full `6.34M`-event Overlay (`322` file pairs) 2-track C2R in $|\Delta y_0| \in [12.5, 18.5]\text{ mm}$ crater & $\Delta r_1 < 5\text{ mm}$ | `All3Data` (`3.49M`): crater **`80.232%`** (min bin `71.01%`), `Δr1<5`: `88.458%`; `10004X` (`2.85M`): crater **`81.460%`** (min bin `66.24%`), `Δr1<5`: `85.558%` | `All3Data`: crater **`94.462%`** (`+14.231 pp`, min bin `94.33%`, gain/loss `1,028:1`), `Δr1<5`: **`93.615%`** (`+5.16 pp`); `10004X`: crater **`93.404%`** (`+11.945 pp`, gain/loss `727:1`), `Δr1<5`: **`91.080%`** (`+5.52 pp`) | Leaving `5d881eb6`'s unrotated `covPhi = 0.1089` in the rotated frame opens a `-14` to `-27 pp` efficiency crater around $|\Delta y_0| \approx 16\text{ mm}$; `1.0e-4 rad` eliminates it completely and boosts `110038` truth-acceptance OS eff (`62.751% -> 63.056%`, `+0.89 pp` in `Δr1 ∈ [5, 10] mm`). |
+| **`UseLocalTangent = True`** (forward & backward seeding) | Low-$p$ seed chord-angle bias (`100116`/`110051`) & unconditional charge ID (`uQID`) under tight `sigma_phi = 1e-4` | Chord bias `±85.6 MeV·rad/p` (`-1.169 mrad` med on `100116`); tightening `sigma_phi = 1e-4` *without* `UseLocalTangent` **loses** efficiency (`100116` `77.62%`, `100117` `77.54%`, `110033` `65.87%`, OS `57.06%`) | Chord bias compressed **`18–40×`** (`+0.063 mrad` on `100116`, `0.003 mrad` on `110051`); recovers `uQID`: `100116` **`+1.01 pp`** ($p=3.4\times 10^{-82}$), `100117` **`+1.12 pp`** ($p=1.1\times 10^{-96}$), `110033` **`+2.08 pp`** ($p=2.1\times 10^{-61}$) & OS **`+2.89 pp`** ($p=2.5\times 10^{-35}$) | Required companion to tight `sigma_phi = 1e-4`: without local tangent direction, low-$p$ chord bias falls outside the tightened vertical search window. |
+| **`SeedBFieldTesla = 0.473662 T`** (replacing `0.55 T`) | Held-out seed momentum residual $(p_{\text{seed}}-p_{\text{truth}})/p_{\text{truth}}$ (`60,634` seeds / `101k` evts) & magnetic field closure | Median **`+15.69%`**, `Q95(|r|) = 31.88%`, tail `f(|r|>0.20) = 17.72%` | Median **`-0.37%`**, `Q95(|r|) = 22.81%`, tail `f(|r|>0.20) = 5.94%` (**`3.0×`** reduction); `0.0017%` (`+8 µT`) agreement with zero-free-parameter gap-integral derivation (`0.473654 T`) | Removes systematic `+15.7%` dipole-gap overestimation in `CircleFitTrackSeedTool` (non-circularity verified on `224,910` seeds: `0-ULP` seed geometry invariance). |
+| **`FixSeedLocCovariance = True`** (`covLoc0=0.0361`, `covLoc1=81.0 mm²`) | Overlay $|\Delta y_0| < 8\text{ mm}$ & `110051` OS pair efficiency (single-factor `R0 -> R5`) | Swapped axes (`loc0 = +y_F` fine axis given `81.0 mm²`, `loc1 = +x_F` coarse axis given `0.0361 mm²`); Overlay $|\Delta y_0|<8$: `91.563%`, `110051` OS: `61.664%` | Overlay $|\Delta y_0|<8$: **`92.122%`** (`+0.559 pp`, reaching **`92.407%`** combined); `110051` OS: **`61.992%`** (`+0.328 pp`) | Corrects inverted fine/coarse covariance assignment on `makeTargetPlaneSurface` in both rotated and unrotated frames. |
+| **`IsolateCandidateSmoothing = True`** (non-aborting rollback) | Per-layer CKF smoothed states (`110051` 20k `RootTrajectoryStatesWriterTool`) & outer-bore job stability | Shared-ancestor `VectorMultiTrajectory` overwrite causes `S1L0` sign-flip tail **`26.73%`** and artificial **`-5.0 pp`** Station 2 dip; aborting on RTS failure crashes outer-bore events | `S1L0` sign-flip tail halved (`26.73% -> 12.31%`), `S1L0` `IQR68` reduced **`42%`**, Station 2 dip eliminated, final refit **`100.0%`** invariant, and atomic rollback yields `0` job aborts | Ensures accurate per-layer CKF smoothed states for alignment/resolution diagnostics without ever destabilizing production track refit. |
+| **Runtime Wiring, Material Map, POCA, PixelPreshower & Writer Hardening** (`C1`–`C3`, `C6`–`C8`) | Production operability, `FASERNU-05` Run `020012`, real-data diagnostic writers | `5d881eb6` hardcodes `geometryRotation=false` (dead code), has no rotated material map, leaves `m_usePixelPreshower` `// TODO`, and crashes/desyncs on real-data writers & POCA OOB | Full runtime toggle + fail-fast guards; `020012` PixelPreshower `1.4–5.0 µm` Y agreement (`10,836` tracks); POCA FASER vertexing; `0` real-data crashes & `0` branch desyncs across all 3 writers | Strictly necessary for `sazhang/geometryRotation-beforeXingMerge` to run safely on 2024/2025/2026 real data and MC production. |
+
 ---
 
 ## 7. Known Limitations & Follow-Up Work
