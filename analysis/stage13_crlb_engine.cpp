@@ -1109,10 +1109,74 @@ class WaferGeometry {
   }
 };
 
+// Exact geometric identifiability gate for a 5-parameter 3D stereo magnetic-spectrometer
+// track theta = (x0, tx, y0, ty, kappa):
+//   1. At least 5 wafers, >= 2 distinct tracker stations, and z_span >= 200 mm
+//      (rejects single-station zero-field / fringe-only stubs lacking a dipole lever arm).
+//   2. At least 2 distinct z-planes (> 1 mm apart) with +stereo (phiAxis_F.x > +1e-4) AND
+//      >= 2 distinct z-planes with -stereo (phiAxis_F.x < -1e-4); with <= 1 plane of either
+//      orientation, (x0, tx) has an exact 1D nullspace in a pure dipole field B_x(z).
+//   3. Station-wise affine rank bound: inside each field-free station s, +stereo hits span
+//      at most 2 linear DoF (offset, slope) and -stereo hits span at most 2 linear DoF, so
+//      sum_s (min(n_{s,+z}, 2) + min(n_{s,-z}, 2)) >= 5 is necessary for rank(H) == 5.
+bool hasIdentifiableStereoTopology(const std::vector<WaferInfo>& wafers) {
+  if (wafers.size() < 5) return false;
+
+  auto countDistinctZ = [](std::vector<double>& zs) -> int {
+    if (zs.empty()) return 0;
+    std::sort(zs.begin(), zs.end());
+    int cnt = 1;
+    double last = zs[0];
+    for (std::size_t i = 1; i < zs.size(); ++i) {
+      if (zs[i] - last > 1.0) {
+        ++cnt;
+        last = zs[i];
+      }
+    }
+    return cnt;
+  };
+
+  double zMin = wafers[0].center_F.z;
+  double zMax = wafers[0].center_F.z;
+  std::vector<double> allPosZ;
+  std::vector<double> allNegZ;
+  allPosZ.reserve(wafers.size());
+  allNegZ.reserve(wafers.size());
+  std::map<int, std::pair<std::vector<double>, std::vector<double>>> byStation;
+
+  for (const auto& w : wafers) {
+    const double z = w.center_F.z;
+    zMin = std::min(zMin, z);
+    zMax = std::max(zMax, z);
+    auto& stPair = byStation[w.station];
+    if (w.phiAxis_F.x > 1.0e-4) {
+      allPosZ.push_back(z);
+      stPair.first.push_back(z);
+    } else if (w.phiAxis_F.x < -1.0e-4) {
+      allNegZ.push_back(z);
+      stPair.second.push_back(z);
+    }
+  }
+
+  if (byStation.size() < 2 || (zMax - zMin) < 200.0) return false;
+  if (countDistinctZ(allPosZ) < 2 || countDistinctZ(allNegZ) < 2) return false;
+
+  int maxAffineRank = 0;
+  for (auto& kv : byStation) {
+    maxAffineRank += std::min(countDistinctZ(kv.second.first), 2) +
+                     std::min(countDistinctZ(kv.second.second), 2);
+  }
+  return maxAffineRank >= 5;
+}
+
 struct ActsSurfaceLayer {
   int volume{0};
   int layer{0};
   int approach{0};
+  int sensitive{0};
+  bool isPassive{false};
+  bool swapXY{false};
+  double maxTOverX0{0.0};
   double z_F_mm{0.0};
   bool isRotated{true};
   std::array<double, 9> rotRowMajor{1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -1140,6 +1204,8 @@ struct ActsSurfaceLayer {
     // r_loc = M^T * (r_global - t), where M is stored row-major
     const double locX = rotRowMajor[0] * dx + rotRowMajor[3] * dy + rotRowMajor[6] * dz;
     const double locY = rotRowMajor[1] * dx + rotRowMajor[4] * dy + rotRowMajor[7] * dz;
+    const double c0 = swapXY ? locY : locX;
+    const double c1 = swapXY ? locX : locY;
 
     auto binIndex = [](double val, double lo, double hi, int nBins) -> int {
       if (val <= lo) return 0;
@@ -1151,8 +1217,8 @@ struct ActsSurfaceLayer {
       return idx;
     };
 
-    const int ix = binIndex(locX, minX, maxX, nBinsX);
-    const int iy = binIndex(locY, minY, maxY, nBinsY);
+    const int ix = binIndex(c0, minX, maxX, nBinsX);
+    const int iy = binIndex(c1, minY, maxY, nBinsY);
     return tOverX0[static_cast<std::size_t>(iy) * static_cast<std::size_t>(nBinsX) +
                    static_cast<std::size_t>(ix)];
   }
@@ -1163,22 +1229,41 @@ class ActsMaterialMap {
   std::vector<ActsSurfaceLayer> layers;  // Sorted ascending in z_F_mm
   bool loaded{false};
 
-  void load(const std::string& path) {
-    JsonValue root = loadJsonFile(path);
+  std::size_t countPassiveLayers() const {
+    std::size_t cnt = 0;
+    for (const auto& s : layers) {
+      if (s.isPassive) ++cnt;
+    }
+    return cnt;
+  }
+
+  void loadFromJson(const JsonValue& root) {
     const auto& entries = root.at("Surfaces").at("entries").arr;
     layers.clear();
     for (const auto& entry : entries) {
+      if (!entry.isObject()) continue;
       const int vol = entry.has("volume") ? entry.at("volume").asInt() : 0;
       const int lay = entry.has("layer") ? entry.at("layer").asInt() : 0;
       const int app = entry.has("approach") ? entry.at("approach").asInt() : 0;
-      // Select the 12 active SCT/IFT approach material surfaces
+      const int sens = entry.has("sensitive") ? entry.at("sensitive").asInt() : 0;
+      const int bnd = entry.has("boundary") ? entry.at("boundary").asInt() : 0;
+      // Select the 12 active SCT/IFT approach material surfaces (app == 1) and any
+      // non-zero passive material surfaces (app == 0, bnd == 0, sens >= 1, e.g. Veto A/B
+      // + Pb radiator vol=4,7,9,11,14|lay=2|sen=1 in Stage 14 fixed maps).
       const bool isActiveSct =
           ((vol == 2 || vol == 25 || vol == 27 || vol == 29) &&
            (lay == 2 || lay == 4 || lay == 6) && app == 1);
-      if (!isActiveSct) continue;
+      const bool isPassiveCandidate = (app == 0 && bnd == 0 && sens >= 1);
+      if (!isActiveSct && !isPassiveCandidate) continue;
 
-      const auto& mat = entry.at("value").at("material");
+      if (!entry.has("value") || !entry.at("value").isObject()) continue;
+      const auto& val = entry.at("value");
+      if (!val.has("material") || !val.at("material").isObject()) continue;
+      const auto& mat = val.at("material");
+      if (!mat.has("binUtility") || !mat.at("binUtility").isObject() ||
+          !mat.has("data") || !mat.at("data").isArray()) continue;
       const auto& bu = mat.at("binUtility");
+      if (!bu.has("binningdata") || !bu.at("binningdata").isArray()) continue;
       const auto& bdata = bu.at("binningdata").arr;
       if (bdata.size() < 2) continue;
 
@@ -1186,6 +1271,12 @@ class ActsMaterialMap {
       s.volume = vol;
       s.layer = lay;
       s.approach = app;
+      s.sensitive = sens;
+      s.isPassive = isPassiveCandidate;
+      if (bdata[0].isObject() && bdata[0].has("value") && bdata[0].at("value").isString() &&
+          bdata[0].at("value").str == "binY") {
+        s.swapXY = true;
+      }
       if (bu.has("transform") && bu.at("transform").isObject()) {
         const auto& trf = bu.at("transform");
         if (trf.has("rotation") && trf.at("rotation").isArray() &&
@@ -1201,7 +1292,7 @@ class ActsMaterialMap {
           }
         }
       }
-      // Rotated map has R = [0,0,1, 0,1,0, -1,0,0] and translation = [z_F, 0, 0]
+      // Rotated map has R = [0,0,1, 0,1,0, -1,0,0] and translation = [z_F, y_F, -x_F]
       s.isRotated = (std::abs(s.rotRowMajor[2]) > 0.5);
       s.z_F_mm = s.isRotated ? s.trans[0] : s.trans[2];
 
@@ -1211,31 +1302,46 @@ class ActsMaterialMap {
       s.nBinsY = bdata[1].at("bins").asInt();
       s.minY = bdata[1].at("min").asDouble();
       s.maxY = bdata[1].at("max").asDouble();
+      if (s.nBinsX <= 0 || s.nBinsY <= 0) continue;
 
       const auto& grid = mat.at("data").arr;
       s.tOverX0.assign(static_cast<std::size_t>(s.nBinsX) * static_cast<std::size_t>(s.nBinsY), 0.0);
+      double maxTx0 = 0.0;
       for (int iy = 0; iy < s.nBinsY && iy < static_cast<int>(grid.size()); ++iy) {
+        if (!grid[static_cast<std::size_t>(iy)].isArray()) continue;
         const auto& row = grid[static_cast<std::size_t>(iy)].arr;
         for (int ix = 0; ix < s.nBinsX && ix < static_cast<int>(row.size()); ++ix) {
           const auto& cell = row[static_cast<std::size_t>(ix)];
-          if (!cell.isObject() || !cell.has("material") || cell.at("material").isNull()) continue;
+          if (!cell.isObject() || !cell.has("material") || !cell.at("material").isArray()) continue;
           const auto& mArr = cell.at("material").arr;
           if (mArr.empty()) continue;
           const double x0mm = mArr[0].asDouble();
           const double thickMm = cell.has("thickness") ? cell.at("thickness").asDouble() : 0.0;
           if (x0mm > 0.0 && thickMm > 0.0) {
+            const double tx0 = thickMm / x0mm;
             s.tOverX0[static_cast<std::size_t>(iy) * static_cast<std::size_t>(s.nBinsX) +
-                      static_cast<std::size_t>(ix)] = thickMm / x0mm;
+                      static_cast<std::size_t>(ix)] = tx0;
+            maxTx0 = std::max(maxTx0, tx0);
           }
         }
       }
+      s.maxTOverX0 = maxTx0;
+      // Ignore all-zero / vacuum passive placeholders (keeps legacy Stage 13 maps 100% identical)
+      if (isPassiveCandidate && !(maxTx0 > 0.0)) continue;
       layers.push_back(std::move(s));
     }
     std::sort(layers.begin(), layers.end(),
               [](const ActsSurfaceLayer& a, const ActsSurfaceLayer& b) {
-                return a.z_F_mm < b.z_F_mm;
+                if (a.z_F_mm != b.z_F_mm) return a.z_F_mm < b.z_F_mm;
+                return std::tie(a.volume, a.layer, a.approach, a.sensitive) <
+                       std::tie(b.volume, b.layer, b.approach, b.sensitive);
               });
     loaded = !layers.empty();
+  }
+
+  void load(const std::string& path) {
+    JsonValue root = loadJsonFile(path);
+    loadFromJson(root);
   }
 };
 
@@ -1966,7 +2072,12 @@ std::vector<ScattererSpec> buildActsScatterers(const ActsMaterialMap& actsMat,
   std::vector<const ActsSurfaceLayer*> activeSurfs;
   for (const auto& s : actsMat.layers) {
     if (s.z_F_mm < zMinActive || s.z_F_mm > zMaxActive) continue;
-    if (!includePb && s.volume == 2 && s.layer == 6) continue;
+    if (!includePb) {
+      // Stage 14 fixed map: skip passive Veto+Pb scatterers in (-1805, -1580) mm (G4 block 1)
+      if (s.isPassive && s.z_F_mm > -1805.0 && s.z_F_mm < -1580.0) continue;
+      // Legacy Stage 13 map: skip vol=2|lay=6|app=1 only when it holds the 18 X0 Pb chimera
+      if (s.volume == 2 && s.layer == 6 && s.approach == 1 && s.maxTOverX0 > 1.0) continue;
+    }
     surfZ.push_back(s.z_F_mm);
     activeSurfs.push_back(&s);
   }
@@ -2010,19 +2121,23 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
   const double kappa = ((qCharge >= 0.0) ? +1.0 : -1.0) * absQ / pGeV;
 
   std::vector<MeasurementSpec> meas(M);
+  double zMinMeas = wafers[0].center_F.z;
   double zMaxMeas = wafers[0].center_F.z;
   for (std::size_t i = 0; i < M; ++i) {
     meas[i].z_mm = wafers[i].center_F.z;
     meas[i].phiAxisX = wafers[i].phiAxis_F.x;
     meas[i].phiAxisY = wafers[i].phiAxis_F.y;
     meas[i].sigma_mm = kSigmaPitchMm;
+    zMinMeas = std::min(zMinMeas, meas[i].z_mm);
     zMaxMeas = std::max(zMaxMeas, meas[i].z_mm);
   }
 
-  // 1. Build ACTS and G4 scatterer lists and run ONE shared 11-sweep RK4 pass
+  // 1. Build ACTS and G4 scatterer lists strictly inside (zMinMeas, zMaxMeas) and run ONE
+  //    shared 11-sweep RK4 pass (ensuring 3-station tracks never pick up upstream Veto/Pb).
+  const double zMinScat = std::max(zRef - 1e-6, zMinMeas + 1e-9);
   const auto actsScats = buildActsScatterers(
       actsMat, zRef, x0, tx0, y0, ty0, kappa, pGeV, absQ,
-      zRef - 1e-6, zMaxMeas - 1e-6, fieldFn, hMm, includePb);
+      zMinScat, zMaxMeas - 1e-9, fieldFn, hMm, includePb);
 
   std::vector<ScattererSpec> g4Scats;
   if (g4Mat.loaded) {
@@ -2463,6 +2578,199 @@ int runSelfTests(const std::string& fieldPath, const std::string& outputJson) {
     recordCheck("rk4_vs_paraxial_G_1TeV", relErr < 1e-5, dyDkRk4, dyDkParax, relErr, 1e-5);
   }
 
+  // Check 7: Stage 14 passive sen=1 (Veto/Pb) ingestion, rotated==unrotated parity,
+  // and strict 3-station isolation (zMinMeas < z < zMaxMeas -> 0.0 diff on 3ST L2a_ACTS).
+  {
+    auto buildSyntheticMap = [](bool rotated, bool includePassive) -> ActsMaterialMap {
+      std::ostringstream js;
+      js << std::setprecision(10);
+      js << "{\"Surfaces\":{\"entries\":[";
+      bool first = true;
+      auto emitSurface = [&](int vol, int lay, int app, int sens, double zF,
+                             int nx, int ny, double halfX, double halfY,
+                             double x0, double thick, bool isVac) {
+        if (!first) js << ",";
+        first = false;
+        js << "{\"volume\":" << vol << ",\"layer\":" << lay;
+        if (app > 0) js << ",\"approach\":" << app;
+        if (sens > 0) js << ",\"sensitive\":" << sens;
+        js << ",\"value\":{\"material\":{\"binUtility\":{\"binningdata\":["
+           << "{\"bins\":" << nx << ",\"max\":" << halfX << ",\"min\":" << -halfX
+           << ",\"option\":\"open\",\"type\":\"equidistant\",\"value\":\"binX\"},"
+           << "{\"bins\":" << ny << ",\"max\":" << halfY << ",\"min\":" << -halfY
+           << ",\"option\":\"open\",\"type\":\"equidistant\",\"value\":\"binY\"}],"
+           << "\"transform\":{\"rotation\":";
+        if (rotated) {
+          js << "[0.0,0.0,1.0,0.0,1.0,0.0,-1.0,0.0,0.0],\"translation\":[" << zF << ",0.0,0.0]";
+        } else {
+          js << "[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],\"translation\":[0.0,0.0," << zF << "]";
+        }
+        js << "}},\"data\":[";
+        for (int iy = 0; iy < ny; ++iy) {
+          if (iy > 0) js << ",";
+          js << "[";
+          for (int ix = 0; ix < nx; ++ix) {
+            if (ix > 0) js << ",";
+            if (isVac) {
+              js << "{\"material\":null,\"thickness\":0.0}";
+            } else {
+              const double binThick = (vol == 4) ? (thick * (1.0 + 0.01 * ix + 0.02 * iy)) : thick;
+              js << "{\"material\":[" << x0 << ",182.47153,207.19,82.0,5.47806361e-5],"
+                 << "\"thickness\":" << binThick << "}";
+            }
+          }
+          js << "]";
+        }
+        js << "]}}}";
+      };
+
+      const std::array<std::tuple<int, int, double>, 12> appSurfs = {{
+          {2, 2, -1885.1075}, {2, 4, -1853.6075}, {2, 6, -1822.1075},
+          {25, 2, 9.3575}, {25, 4, 40.8575}, {25, 6, 72.3575},
+          {27, 2, 1199.3575}, {27, 4, 1230.8575}, {27, 6, 1262.3575},
+          {29, 2, 2389.3575}, {29, 4, 2420.8575}, {29, 6, 2452.3575},
+      }};
+      for (const auto& [v, l, z] : appSurfs) {
+        emitSurface(v, l, 1, 0, z, 2, 2, 122.88, 126.09, 93.6628, 0.8357, false);
+      }
+      // Stale zero-material passive placeholder (must always be skipped!)
+      emitSurface(3, 1, 0, 1, -1800.0, 2, 2, 150.0, 150.0, 0.0, 0.0, true);
+      if (includePassive) {
+        emitSurface(4, 2, 0, 1, -1790.40, 2, 2, 150.0, 150.0, 360.468841, 21.0, false);
+        emitSurface(7, 2, 0, 1, -1768.90, 2, 2, 150.0, 150.0, 360.468841, 21.0, false);
+        emitSurface(9, 2, 0, 1, -1694.65, 2, 2, 200.0, 175.0, 5.611801, 100.0, false);
+        emitSurface(11, 2, 0, 1, -1620.40, 2, 2, 150.0, 150.0, 360.468841, 21.0, false);
+        emitSurface(14, 2, 0, 1, -1598.90, 2, 2, 150.0, 150.0, 360.468841, 21.0, false);
+      }
+      js << "]}}";
+      const std::string jsonStr = js.str();
+      JsonParser parser(jsonStr);
+      ActsMaterialMap mm;
+      mm.loadFromJson(parser.parse());
+      return mm;
+    };
+
+    const ActsMaterialMap matRot = buildSyntheticMap(true, true);
+    const ActsMaterialMap matUnrot = buildSyntheticMap(false, true);
+    const ActsMaterialMap matNoPass = buildSyntheticMap(true, false);
+
+    const bool countsOk =
+        (matRot.layers.size() == 17) && (matRot.countPassiveLayers() == 5) &&
+        (matUnrot.layers.size() == 17) && (matUnrot.countPassiveLayers() == 5) &&
+        (matNoPass.layers.size() == 12) && (matNoPass.countPassiveLayers() == 0);
+
+    double pbRotTx0 = 0.0;
+    double pbUnrotTx0 = 0.0;
+    double maxVetoQuadDiff = 0.0;
+    const ActsSurfaceLayer* vetoRot = nullptr;
+    const ActsSurfaceLayer* vetoUnrot = nullptr;
+    for (const auto& s : matRot.layers) {
+      if (s.volume == 9 && s.layer == 2 && s.sensitive == 1) {
+        pbRotTx0 = s.lookupTOverX0(25.0, -30.0, -1694.65);
+      }
+      if (s.volume == 4 && s.layer == 2 && s.sensitive == 1) vetoRot = &s;
+    }
+    for (const auto& s : matUnrot.layers) {
+      if (s.volume == 9 && s.layer == 2 && s.sensitive == 1) {
+        pbUnrotTx0 = s.lookupTOverX0(25.0, -30.0, -1694.65);
+      }
+      if (s.volume == 4 && s.layer == 2 && s.sensitive == 1) vetoUnrot = &s;
+    }
+    bool vetoQuadOk = (vetoRot != nullptr && vetoUnrot != nullptr);
+    if (vetoQuadOk) {
+      const std::array<std::pair<double, double>, 4> quads = {
+          {{-25.0, -30.0}, {25.0, -30.0}, {-25.0, 30.0}, {25.0, 30.0}}};
+      for (const auto& [qx, qy] : quads) {
+        const double vr = vetoRot->lookupTOverX0(qx, qy, -1790.40);
+        const double vu = vetoUnrot->lookupTOverX0(qx, qy, -1790.40);
+        maxVetoQuadDiff = std::max(maxVetoQuadDiff, std::abs(vr - vu));
+      }
+      vetoQuadOk = (maxVetoQuadDiff < 1e-12);
+    }
+    const double expPbTx0 = 100.0 / 5.611801;
+    const double pbRelErr =
+        std::max(std::abs(pbRotTx0 - expPbTx0), std::abs(pbUnrotTx0 - expPbTx0)) / expPbTx0;
+
+    // 3-station tracks MUST be 100% bit-identical with vs without upstream Veto/Pb!
+    const auto wafers3 = WaferGeometry::buildNominalWafers(false);
+    const auto wafers4 = WaferGeometry::buildNominalWafers(true);
+    const G4MaterialModel emptyG4;
+    const HitErrorConfig cfg;
+    const auto r3WithPass = evaluateRayAllLevels(
+        kZRef3St, 25.0, 0.0, 0.0, 0.0, 30.0, +1.0, wafers3, {}, matRot, emptyG4,
+        cfg, uniformField, 2.0, true, true);
+    const auto r3NoPass = evaluateRayAllLevels(
+        kZRef3St, 25.0, 0.0, 0.0, 0.0, 30.0, +1.0, wafers3, {}, matNoPass, emptyG4,
+        cfg, uniformField, 2.0, true, true);
+    const double diff3St = std::abs(r3WithPass.sigma_2a_acts_qop - r3NoPass.sigma_2a_acts_qop);
+
+    // 4-station tracks MUST pick up Pb scattering at z=-1694.65 mm (and skip it when includePb=false)
+    // At p=100 GeV in uniform -0.55 T field, 17.82 X0 Pb increases sigma_2a_acts_qop by ~44% (> 1.30x).
+    const auto r4WithPb = evaluateRayAllLevels(
+        kZRef4St, 25.0, 0.0, 0.0, 0.0, 100.0, +1.0, wafers4, {}, matRot, emptyG4,
+        cfg, uniformField, 2.0, true, true);
+    const auto r4NoPb = evaluateRayAllLevels(
+        kZRef4St, 25.0, 0.0, 0.0, 0.0, 100.0, +1.0, wafers4, {}, matRot, emptyG4,
+        cfg, uniformField, 2.0, false, true);
+    const bool pbScreens4St =
+        std::isfinite(r4WithPb.sigma_2a_acts_qop) && std::isfinite(r4NoPb.sigma_2a_acts_qop) &&
+        (r4WithPb.sigma_2a_acts_qop > 1.30 * r4NoPb.sigma_2a_acts_qop) &&
+        (r4WithPb.rel_diff_billoir_gbl < 1e-10);
+
+    const bool pass7 = countsOk && vetoQuadOk && (pbRelErr < 1e-12) && (diff3St == 0.0) && pbScreens4St;
+    recordCheck("passive_sen1_ingestion_and_3st_isolation", pass7,
+                pbRotTx0, expPbTx0, std::max({pbRelErr, maxVetoQuadDiff, diff3St}), 1e-12);
+  }
+
+  // Check 8: 5-parameter stereo topology identifiability gate (rejects rank-deficient
+  // 4+1 stereo stubs, single-station zero-field stubs, and split-stereo 2-station stubs,
+  // while accepting nominal 3-ST/4-ST and well-posed 5-hit 2-station tracks).
+  {
+    auto mkW = [](int st, double z, double alpha) -> WaferInfo {
+      WaferInfo w;
+      w.station = st;
+      w.center_F = {0.0, 0.0, z};
+      w.phiAxis_F = {std::sin(alpha), std::cos(alpha), 0.0};
+      w.stereo_angle_rad = alpha;
+      return w;
+    };
+    const auto nom3 = WaferGeometry::buildNominalWafers(false);
+    const auto nom4 = WaferGeometry::buildNominalWafers(true);
+    // Valid 5-hit 2-station track: (2+, 2-) in IFT + (1+) in S1 (full rank 5)
+    const std::vector<WaferInfo> valid5 = {
+        mkW(0, -1886.1, -0.02), mkW(0, -1885.2, +0.02),
+        mkW(0, -1854.6, -0.02), mkW(0, -1853.7, +0.02),
+        mkW(1, 45.9, +0.02)};
+    // Shard 75 entry 1280 topology: 4x(+0.02) + 1x(-0.02) across S1+S2 (rank 4)
+    const std::vector<WaferInfo> bad4plus1 = {
+        mkW(1, 18.3, +0.02), mkW(1, 49.8, +0.02), mkW(1, 80.4, -0.02),
+        mkW(2, 1239.8, +0.02), mkW(2, 1271.3, +0.02)};
+    // Single-station 6-hit IFT stub (zSpan = 63.9 mm, zero magnetic field)
+    const std::vector<WaferInfo> bad1st = {
+        mkW(0, -1894.1, +0.02), mkW(0, -1893.2, -0.02),
+        mkW(0, -1862.6, +0.02), mkW(0, -1861.7, -0.02),
+        mkW(0, -1831.1, +0.02), mkW(0, -1830.2, -0.02)};
+    // Split-stereo 2-station stub: 3x(+0.02) in S1 + 3x(-0.02) in S2 (affine rank 4)
+    const std::vector<WaferInfo> badSplit2st = {
+        mkW(1, 18.3, +0.02), mkW(1, 49.8, +0.02), mkW(1, 81.3, +0.02),
+        mkW(2, 1207.5, -0.02), mkW(2, 1239.0, -0.02), mkW(2, 1270.5, -0.02)};
+    // Degenerate 5-hit 2-station stub: (1+, 3-) in S1 + (1+, 0-) in S2 (affine rank 4)
+    const std::vector<WaferInfo> badRank4 = {
+        mkW(1, 17.5, -0.02), mkW(1, 49.0, -0.02), mkW(1, 49.8, +0.02),
+        mkW(1, 80.4, -0.02), mkW(2, 1271.3, +0.02)};
+
+    const bool pass8 =
+        hasIdentifiableStereoTopology(nom3) &&
+        hasIdentifiableStereoTopology(nom4) &&
+        hasIdentifiableStereoTopology(valid5) &&
+        !hasIdentifiableStereoTopology(bad4plus1) &&
+        !hasIdentifiableStereoTopology(bad1st) &&
+        !hasIdentifiableStereoTopology(badSplit2st) &&
+        !hasIdentifiableStereoTopology(badRank4);
+    recordCheck("stereo_topology_identifiability", pass8,
+                pass8 ? 1.0 : 0.0, 1.0, pass8 ? 0.0 : 1.0, 0.0);
+  }
+
   report << "\n  ],\n  \"all_pass\": " << (allPass ? "true" : "false") << "\n}\n";
   if (!outputJson.empty()) {
     std::ofstream ofs(outputJson);
@@ -2725,6 +3033,8 @@ int runGridMode(const std::string& fieldPath,
   ofs << "    \"frac_w3p\": " << hitCfg.frac_w3p << ",\n";
   ofs << "    \"mc_width_draws\": " << hitCfg.mc_width_draws << ",\n";
   ofs << "    \"g4_material_loaded\": " << (g4Mat.loaded ? "true" : "false") << ",\n";
+  ofs << "    \"n_acts_material_layers\": " << actsMat.layers.size() << ",\n";
+  ofs << "    \"n_acts_passive_layers\": " << actsMat.countPassiveLayers() << ",\n";
   ofs << "    \"aperture_aggregation\": \"uniform_area_vogel_disk_rms\",\n";
   ofs << "    \"primary_l2b_material\": \"" << (g4Mat.loaded ? "G4" : "ACTS") << "\",\n";
   ofs << "    \"max_billoir_gbl_reldiff\": " << globalMaxRelDiff << "\n";
@@ -2985,9 +3295,13 @@ int runPerTrackMode(const std::string& tracksRootPath,
     job.tx = static_cast<double>(b_tx0);
     job.ty = static_cast<double>(b_ty0);
 
-    // Build exact per-track wafer & width vector from stored (vol, lay, sens, rdo_size)
-    if (v_vol && v_lay && v_sens && v_vol->size() >= 5 &&
-        v_vol->size() == v_lay->size() && v_vol->size() == v_sens->size()) {
+    // Build exact per-track wafer & width vector from stored (vol, lay, sens, rdo_size).
+    // Only fall back to nominal ray intersection when wafer_*_vec branches are absent/empty
+    // (never fabricate a 24-wafer track for a genuine <5-hit stub).
+    const bool hasStoredWafers =
+        (v_vol && v_lay && v_sens && !v_vol->empty() &&
+         v_vol->size() == v_lay->size() && v_vol->size() == v_sens->size());
+    if (hasStoredWafers) {
       const std::size_t nh = v_vol->size();
       std::vector<std::pair<WaferInfo, double>> paired;
       paired.reserve(nh);
@@ -3012,14 +3326,13 @@ int runPerTrackMode(const std::string& tracksRootPath,
         job.wafers.push_back(pr.first);
         job.hitSigmasWidthUm.push_back(pr.second);
       }
-    }
-    if (job.wafers.size() < 5) {
+    } else {
       // Fallback to geometry intersection at track's S1 (or gun) coordinate
       const double rx = (std::isfinite(b_s1x) && b_s1z != 0.0f) ? b_s1x : b_x0;
       const double ry = (std::isfinite(b_s1y) && b_s1z != 0.0f) ? b_s1y : b_y0;
       job.wafers = wgeom.selectWafersForRay(rx, ry, job.scan_mode == 4, true);
     }
-    if (job.wafers.size() < 5) continue;
+    if (!hasIdentifiableStereoTopology(job.wafers)) continue;
 
     // Anchor at z_ref just upstream of the track's first hit wafer.
     // Crucially handles Scan 4ST paired 3-station tracks (gun at -1915 mm, hits start at S1 +9.4 mm)
@@ -3064,10 +3377,11 @@ int runPerTrackMode(const std::string& tracksRootPath,
         !(job.p_truth_GeV > 0.0) || std::abs(job.tx) >= 2.0 || std::abs(job.ty) >= 2.0) {
       continue;
     }
-    // For tracks missing Station 1 (starting at S2 ~1199 mm or S3 ~2389 mm), advance anchor to
-    // firstHitZ - 1 mm via one RK4 step so the 5x5 Fisher matrix is never extrapolated backward
-    // across 1.2-2.4 m of empty/magnetic lever arm.
-    if (firstHitZ > 100.0) {
+    // Whenever z_ref sits > 100 mm upstream of firstHitZ (e.g. tracks missing Station 1
+    // starting at S2 ~1199 mm or S3 ~2389 mm, or far-upstream gun z0), advance anchor to
+    // firstHitZ - 1 mm via one RK4 step so the 5x5 Fisher matrix is never extrapolated
+    // backward across a long empty/magnetic lever arm.
+    if (firstHitZ - job.z_ref > 100.0) {
       const double targetZ = firstHitZ - 1.0;
       const double kappa = job.q_true / job.p_truth_GeV;
       const RayState stAtStart = stateFromParams(job.x_ref, job.tx, job.y_ref, job.ty, job.z_ref);
@@ -3154,6 +3468,7 @@ int runPerTrackMode(const std::string& tracksRootPath,
 
   const bool useG4 = g4Mat.loaded;
   double maxGblDiff = 0.0;
+  Long64_t worstGblEntry = -1;
   Long64_t nValid = 0;
   for (Long64_t i = 0; i < nEntries; ++i) {
     inTree->GetEntry(i);
@@ -3171,7 +3486,10 @@ int runPerTrackMode(const std::string& tracksRootPath,
     out_2b_sand_g4 = r.sigma_2b_sandwich_g4_qop;
     out_reldiff = r.rel_diff_billoir_gbl;
     if (std::isfinite(out_2a_acts)) ++nValid;
-    if (std::isfinite(out_reldiff)) maxGblDiff = std::max(maxGblDiff, out_reldiff);
+    if (std::isfinite(out_reldiff) && out_reldiff > maxGblDiff) {
+      maxGblDiff = out_reldiff;
+      worstGblEntry = i;
+    }
     outTree->Fill();
   }
   outTree->Write();
@@ -3187,6 +3505,20 @@ int runPerTrackMode(const std::string& tracksRootPath,
   std::cout << "[stage13_crlb_engine] Per-track complete: " << nValid << "/" << nEntries
             << " valid tracks, max sampled Billoir-vs-GBL rel diff = "
             << std::scientific << maxGblDiff << std::defaultfloat << "\n";
+  if (maxGblDiff >= 1e-9 && worstGblEntry >= 0) {
+    const auto& wj = jobs[static_cast<std::size_t>(worstGblEntry)];
+    const auto& wr = results[static_cast<std::size_t>(worstGblEntry)];
+    std::cerr << "[stage13_crlb_engine] ERROR: Billoir-vs-GBL rel diff "
+              << std::scientific << maxGblDiff << " >= 1e-9 at entry=" << worstGblEntry
+              << " M=" << wj.wafers.size()
+              << " firstHitZ=" << std::fixed << std::setprecision(2)
+              << (wj.wafers.empty() ? 0.0 : wj.wafers.front().center_F.z)
+              << " lastHitZ=" << (wj.wafers.empty() ? 0.0 : wj.wafers.back().center_F.z)
+              << " z_ref=" << wj.z_ref
+              << " p_truth=" << wj.p_truth_GeV
+              << " sigma_2a_acts=" << std::scientific << wr.sigma_2a_acts_qop
+              << std::defaultfloat << "\n";
+  }
   return (maxGblDiff < 1e-9) ? 0 : 2;
 }
 

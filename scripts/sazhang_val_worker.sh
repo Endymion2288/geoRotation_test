@@ -3,6 +3,9 @@ set -euo pipefail
 
 TASKS_JSON="$1"
 TASK_INDEX="$2"
+ARG_CALYPSO_OVERLAY_RUN="${3:-}"
+ENV_CALYPSO_OVERLAY_RUN="${CALYPSO_OVERLAY_RUN:-}"
+ENV_REQUIRE_CALYPSO_OVERLAY="${REQUIRE_CALYPSO_OVERLAY:-}"
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export PYTHONDONTWRITEBYTECODE=1 CCACHE_DISABLE=1
@@ -30,6 +33,8 @@ for k, envk in [
     ("input_file", "INPUT_FILE"),
     ("output_dir", "OUT_DIR"),
     ("calypso_run", "CALYPSO_RUN"),
+    ("calypso_overlay_run", "CALYPSO_OVERLAY_RUN"),
+    ("require_calypso_overlay", "REQUIRE_CALYPSO_OVERLAY"),
     ("calypso_git_sha", "CALYPSO_GIT_SHA"),
     ("runner_script", "RUNNER_SCRIPT"),
     ("reduce_bin", "REDUCE_BIN"),
@@ -46,12 +51,29 @@ for k, envk in [
     ("timeout_s", "TIMEOUT_S"),
 ]:
     v = t.get(k, "")
-    if isinstance(v, bool):
+    if v is None:
+        v = ""
+    elif isinstance(v, bool):
         v = "1" if v else "0"
     add(envk, v)
 open(sys.argv[3], "w").write("\n".join(lines) + "\n")
 PY
 source "$TASK_ENV_FILE"
+
+if [[ -n "$ARG_CALYPSO_OVERLAY_RUN" ]]; then
+    CALYPSO_OVERLAY_RUN="$ARG_CALYPSO_OVERLAY_RUN"
+elif [[ -z "${CALYPSO_OVERLAY_RUN:-}" && -n "$ENV_CALYPSO_OVERLAY_RUN" ]]; then
+    CALYPSO_OVERLAY_RUN="$ENV_CALYPSO_OVERLAY_RUN"
+fi
+if [[ -z "${REQUIRE_CALYPSO_OVERLAY:-}" ]]; then
+    if [[ -n "$ENV_REQUIRE_CALYPSO_OVERLAY" ]]; then
+        REQUIRE_CALYPSO_OVERLAY="$ENV_REQUIRE_CALYPSO_OVERLAY"
+    elif [[ -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+        REQUIRE_CALYPSO_OVERLAY="1"
+    else
+        REQUIRE_CALYPSO_OVERLAY="0"
+    fi
+fi
 
 mkdir -p "$OUT_DIR"
 SUMMARY_JSON="${OUT_DIR}/summary.json"
@@ -97,7 +119,14 @@ elif [[ ! -r "$INPUT_FILE" ]]; then
     STAGE_MODE="xrootd_stream"
 fi
 
-# Source Athena 24.0.41 (with FASER asetup.faser DBRelease!) + ONLY the new Tier-3 EOS install run/setup.sh
+if [[ -n "${CALYPSO_OVERLAY_RUN:-}" && ! -r "${CALYPSO_OVERLAY_RUN}/setup.sh" ]]; then
+    echo "ERROR: Missing or unreadable CALYPSO_OVERLAY_RUN setup.sh: ${CALYPSO_OVERLAY_RUN}/setup.sh" >&2
+    exit 3
+fi
+
+# Clear positional arguments BEFORE sourcing Athena / Calypso setup scripts
+set --
+# Source Athena 24.0.41 (with FASER asetup.faser DBRelease!) + base Tier-3 install (+ optional Stage 14 overlay)
 set +eu
 export ATLAS_LOCAL_ROOT_BASE=/cvmfs/atlas.cern.ch/repo/ATLASLocalRootBase
 cd "$WORK_ROOT/env_setup"
@@ -117,12 +146,66 @@ if [[ $ENV_RC -eq 0 ]]; then
     source "${CALYPSO_RUN}/setup.sh" >> "$WORK_ROOT/env.log" 2>&1
     ENV_RC=$?
 fi
+if [[ $ENV_RC -eq 0 && -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+    source "${CALYPSO_OVERLAY_RUN}/setup.sh" >> "$WORK_ROOT/env.log" 2>&1
+    ENV_RC=$?
+fi
 set -eu
 
 if [[ $ENV_RC -ne 0 ]]; then
     echo "ERROR: env setup failed rc=${ENV_RC}" >&2
     cp -f "$WORK_ROOT/env.log" "${OUT_DIR}/failed_env.log" 2>/dev/null || true
     exit "$ENV_RC"
+fi
+
+if [[ -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+    export CALYPSO_OVERLAY_RUN
+    export REQUIRE_CALYPSO_OVERLAY
+    python3 - "$CALYPSO_OVERLAY_RUN" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+ov_raw = sys.argv[1].rstrip("/")
+ov_real = os.path.realpath(ov_raw).rstrip("/")
+ld_paths = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
+py_paths = [p for p in os.environ.get("PYTHONPATH", "").split(":") if p]
+
+def under_overlay(path_s: str) -> bool:
+    rp = os.path.realpath(path_s)
+    return path_s.startswith(ov_raw + "/") or rp.startswith(ov_real + "/")
+
+def find_first(search_dirs, rel_name: str) -> str:
+    for d in search_dirs:
+        cand = Path(d) / rel_name
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+for lib in (
+    "libFaserActsGeometry.so",
+    "libFaserActsGeometryLib.so",
+    "libFaserActsKalmanFilter.so",
+    "libNtupleDumper.so",
+):
+    first = find_first(ld_paths, lib)
+    if not first or not under_overlay(first):
+        raise SystemExit(
+            f"ERROR: Overlay library precedence check failed for {lib}: "
+            f"first match={first!r}, expected under {ov_raw!r}"
+        )
+
+for mod_rel in (
+    "FaserActsGeometry/ActsGeometryConfig.py",
+    "FaserActsKalmanFilter/CKF2Config.py",
+):
+    first = find_first(py_paths, mod_rel)
+    if not first or not under_overlay(first):
+        raise SystemExit(
+            f"ERROR: Overlay PYTHONPATH precedence check failed for {mod_rel}: "
+            f"first match={first!r}, expected under {ov_raw!r}"
+        )
+PY
 fi
 
 export FASER_CALYPSO_GIT_SHA="$CALYPSO_GIT_SHA"

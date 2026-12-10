@@ -65,6 +65,89 @@ GEOMETRY_PRESET_MAP: dict[str, str] = {
 P_BIN_EDGES: tuple[float, ...] = (0.0, 20.0, 50.0, 100.0, 300.0, 1.0e9)
 P_BIN_LABELS: tuple[str, ...] = ("<20", "20-50", "50-100", "100-300", ">300")
 
+# Exact NtupleDumperAlg.cxx:557-575 extrapolation branches (dummy sentinel = 999999)
+EXTRAPOLATION_STATIONS: tuple[tuple[str, str, str], ...] = (
+    ("VetoNu", "Track_X_atVetoNu", "Track_Y_atVetoNu"),
+    ("VetoStation1", "Track_X_atVetoStation1", "Track_Y_atVetoStation1"),
+    ("VetoStation2", "Track_X_atVetoStation2", "Track_Y_atVetoStation2"),
+    ("Trig", "Track_X_atTrig", "Track_Y_atTrig"),
+)
+EXTRAPOLATION_SENTINEL_ABS_MM: float = 1.0e5
+
+REQUIRED_OVERLAY_LIB_PREFIXES: tuple[str, ...] = (
+    "libFaserActsGeometry",
+    "libFaserActsKalmanFilter",
+)
+
+
+def is_valid_extrapolation_xy(x: float, y: float) -> bool:
+    """Return True iff extrapolated (x, y) is finite and below the NtupleDumper 999999 sentinel."""
+    return (
+        math.isfinite(x)
+        and math.isfinite(y)
+        and abs(x) < EXTRAPOLATION_SENTINEL_ABS_MM
+        and abs(y) < EXTRAPOLATION_SENTINEL_ABS_MM
+    )
+
+
+def assert_overlay_libs_loaded(
+    loaded_libs: Sequence[str],
+    *,
+    overlay_run: str | None = None,
+    require_overlay: bool | None = None,
+    required_prefixes: Sequence[str] = REQUIRED_OVERLAY_LIB_PREFIXES,
+) -> dict[str, Any]:
+    """Verify required libraries resolved from CALYPSO_OVERLAY_RUN when REQUIRE_CALYPSO_OVERLAY=1."""
+    req = (
+        os.environ.get("REQUIRE_CALYPSO_OVERLAY", "").strip() == "1"
+        if require_overlay is None
+        else bool(require_overlay)
+    )
+    ov_dir = (
+        os.environ.get("CALYPSO_OVERLAY_RUN", "").strip()
+        if overlay_run is None
+        else str(overlay_run).strip()
+    )
+    if not req:
+        return {"required": False, "overlay_run": ov_dir, "verified": False, "matched_libs": []}
+    if not ov_dir:
+        raise RuntimeError("REQUIRE_CALYPSO_OVERLAY=1 is set, but CALYPSO_OVERLAY_RUN is empty.")
+
+    raw_prefix = ov_dir.rstrip("/") + "/"
+    real_prefix = os.path.realpath(ov_dir).rstrip("/") + "/"
+
+    def _under_ov(path_s: str) -> bool:
+        if path_s.startswith(raw_prefix) or path_s.startswith(real_prefix):
+            return True
+        try:
+            return os.path.realpath(path_s).startswith(real_prefix)
+        except OSError:
+            return False
+
+    matched: list[str] = []
+    problems: list[str] = []
+    for prefix in required_prefixes:
+        hits = [p for p in loaded_libs if os.path.basename(p).startswith(prefix)]
+        if not hits:
+            problems.append(f"{prefix}: not found in loaded_libs")
+            continue
+        in_ov = [p for p in hits if _under_ov(p)]
+        outside = [p for p in hits if not _under_ov(p)]
+        if not in_ov:
+            problems.append(f"{prefix}: loaded only outside {ov_dir}: {outside}")
+        elif outside:
+            problems.append(f"{prefix}: mixed overlay/non-overlay loads: in={in_ov}, out={outside}")
+        else:
+            matched.extend(in_ov)
+    if problems:
+        raise RuntimeError("Overlay library verification failed: " + "; ".join(problems))
+    return {
+        "required": True,
+        "overlay_run": ov_dir,
+        "verified": True,
+        "matched_libs": sorted(set(matched)),
+    }
+
 
 def collect_loaded_libs() -> list[str]:
     proc_maps = Path("/proc/self/maps")
@@ -502,6 +585,8 @@ def reduce_mc_phys(phys_root: Path, mode_name: str, is_dark_photon: bool) -> dic
             "vertex_pz1",
             "vertex_p1",
         ]
+        for _, bx, by in EXTRAPOLATION_STATIONS:
+            want.extend([bx, by])
         for bn in want:
             if bn in branches:
                 t.SetBranchStatus(bn, 1)
@@ -546,6 +631,18 @@ def reduce_mc_phys(phys_root: Path, mode_name: str, is_dark_photon: bool) -> dic
         has_truth = "truth_P" in branches and "truth_pdg" in branches and "truth_isFiducial" in branches
         has_prod = "truth_prod_z" in branches
 
+        # Compact scintillator extrapolation valid-fraction telemetry (VetoNu / VetoStation1 / VetoStation2 / Trig)
+        extrap_present = {
+            st_name: (bx in branches and by in branches)
+            for st_name, bx, by in EXTRAPOLATION_STATIONS
+        }
+        extrap_n_tracks = {st_name: 0 for st_name, _, _ in EXTRAPOLATION_STATIONS}
+        extrap_n_valid = {st_name: 0 for st_name, _, _ in EXTRAPOLATION_STATIONS}
+        extrap_n_good95 = {st_name: 0 for st_name, _, _ in EXTRAPOLATION_STATIONS}
+        extrap_n_good95_valid = {st_name: 0 for st_name, _, _ in EXTRAPOLATION_STATIONS}
+        extrap_x_valid: dict[str, list[float]] = {st_name: [] for st_name, _, _ in EXTRAPOLATION_STATIONS}
+        extrap_y_valid: dict[str, list[float]] = {st_name: [] for st_name, _, _ in EXTRAPOLATION_STATIONS}
+
         for i in range(n_entries):
             t.GetEntry(i)
             lt = int(t.longTracks) if "longTracks" in branches else len(t.Track_p0)
@@ -563,10 +660,12 @@ def reduce_mc_phys(phys_root: Path, mode_name: str, is_dark_photon: bool) -> dic
                 c2 = float(t.Track_Chi2[j])
                 nm = int(t.Track_nMeasurements[j]) if "Track_nMeasurements" in branches else 12
                 rmax = float(t.Track_r_atMaxRadius[j]) if has_rmax else 0.0
+                is_good95 = False
                 if nd > 0 and math.isfinite(c2):
                     c2n = c2 / nd
                     chi2_vals.append(c2n)
                     if nm >= 12 and c2n <= 25.0 and (not has_rmax or (math.isfinite(rmax) and rmax < 95.0)) and p_gev > 0 and math.isfinite(p_gev):
+                        is_good95 = True
                         good_idx.append(j)
                         n_good95_tracks += 1
                         p_vals.append(p_gev)
@@ -575,6 +674,24 @@ def reduce_mc_phys(phys_root: Path, mode_name: str, is_dark_photon: bool) -> dic
                             n_pos_good += 1
                         elif q < 0:
                             n_neg_good += 1
+
+                for st_name, bx, by in EXTRAPOLATION_STATIONS:
+                    if not extrap_present[st_name]:
+                        continue
+                    extrap_n_tracks[st_name] += 1
+                    if is_good95:
+                        extrap_n_good95[st_name] += 1
+                    vx_vec = getattr(t, bx)
+                    vy_vec = getattr(t, by)
+                    if j < len(vx_vec) and j < len(vy_vec):
+                        ex = float(vx_vec[j])
+                        ey = float(vy_vec[j])
+                        if is_valid_extrapolation_xy(ex, ey):
+                            extrap_n_valid[st_name] += 1
+                            extrap_x_valid[st_name].append(ex)
+                            extrap_y_valid[st_name].append(ey)
+                            if is_good95:
+                                extrap_n_good95_valid[st_name] += 1
 
             if len(good_idx) >= 1:
                 events_good95_ge1 += 1
@@ -706,6 +823,28 @@ def reduce_mc_phys(phys_root: Path, mode_name: str, is_dark_photon: bool) -> dic
                 "hist_vertex_chi2": make_hist_dict(vchi2_list, 0.0, 50.0, 100),
                 "hist_vertex_pz0": make_hist_dict(vpz0_list, 0.0, 1500.0, 75),
             },
+            "extrapolation_telemetry": {
+                st_name: {
+                    "branches_present": bool(extrap_present[st_name]),
+                    "n_tracks": int(extrap_n_tracks[st_name]),
+                    "n_valid": int(extrap_n_valid[st_name]),
+                    "valid_fraction": (
+                        float(extrap_n_valid[st_name]) / float(extrap_n_tracks[st_name])
+                        if extrap_n_tracks[st_name] > 0
+                        else None
+                    ),
+                    "n_good95": int(extrap_n_good95[st_name]),
+                    "n_good95_valid": int(extrap_n_good95_valid[st_name]),
+                    "good95_valid_fraction": (
+                        float(extrap_n_good95_valid[st_name]) / float(extrap_n_good95[st_name])
+                        if extrap_n_good95[st_name] > 0
+                        else None
+                    ),
+                    "x_mm_stats": dist_stats(extrap_x_valid[st_name]),
+                    "y_mm_stats": dist_stats(extrap_y_valid[st_name]),
+                }
+                for st_name, _, _ in EXTRAPOLATION_STATIONS
+            },
         }
         return out
     finally:
@@ -763,6 +902,18 @@ def cmd_mc(args: argparse.Namespace) -> int:
             "FaserActs.FixSeedLocCovariance": bool(configFlags.FaserActs.FixSeedLocCovariance),
             "FaserActs.IsolateCandidateSmoothing": bool(configFlags.FaserActs.IsolateCandidateSmoothing),
         }
+        if configFlags.hasFlag("TrackingGeometry.UseFixed4StMaterialMap"):
+            default_flags_snapshot["TrackingGeometry.UseFixed4StMaterialMap"] = bool(
+                configFlags.TrackingGeometry.UseFixed4StMaterialMap
+            )
+        if configFlags.hasFlag("FaserActs.StripIFTInRefit"):
+            default_flags_snapshot["FaserActs.StripIFTInRefit"] = bool(
+                configFlags.FaserActs.StripIFTInRefit
+            )
+        if configFlags.hasFlag("FaserActs.SeedBField4StTesla"):
+            default_flags_snapshot["FaserActs.SeedBField4StTesla"] = float(
+                configFlags.FaserActs.SeedBField4StTesla
+            )
 
         xaod_path = scratch / f"{args.task_id}-xAOD.root"
         configFlags.addFlag("Output.xAODFileName", str(xaod_path))
@@ -861,6 +1012,7 @@ def cmd_mc(args: argparse.Namespace) -> int:
         loaded_libs = collect_loaded_libs()
         if not sc.isSuccess():
             raise RuntimeError(f"Athena MC reco failed for {args.task_id}")
+        overlay_lib_check = assert_overlay_libs_loaded(loaded_libs)
 
         # 1. Run mr_matrix_reduce on all 4 CKF modes
         reduce_bin = str(args.reduce_bin)
@@ -955,25 +1107,28 @@ def cmd_mc(args: argparse.Namespace) -> int:
                 "phys_modes": phys_results,
             },
         )
-        atomic_write_json(
-            out_dir / "summary.json",
-            {
-                "status": "ok",
-                "task_id": args.task_id,
-                "task_kind": "mc",
-                "dataset_id": args.dataset_id,
-                "file_id": args.file_id,
-                "skip_events": int(args.skip),
-                "nevents": int(args.nevents),
-                "default_flags": default_flags_snapshot,
-                "calypso_git_sha": args.calypso_git_sha,
-                "loaded_libs": loaded_libs,
-                "reco_wall_s": round(reco_wall, 2),
-                "total_wall_s": round(time.monotonic() - t0, 2),
-                "hostname": socket.getfqdn(),
-                "finished_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            },
-        )
+        summary_payload: dict[str, Any] = {
+            "status": "ok",
+            "task_id": args.task_id,
+            "task_kind": "mc",
+            "dataset_id": args.dataset_id,
+            "file_id": args.file_id,
+            "skip_events": int(args.skip),
+            "nevents": int(args.nevents),
+            "default_flags": default_flags_snapshot,
+            "calypso_git_sha": args.calypso_git_sha,
+            "loaded_libs": loaded_libs,
+            "reco_wall_s": round(reco_wall, 2),
+            "total_wall_s": round(time.monotonic() - t0, 2),
+            "hostname": socket.getfqdn(),
+            "finished_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        calypso_overlay_run = os.environ.get("CALYPSO_OVERLAY_RUN", "").strip()
+        if calypso_overlay_run:
+            summary_payload["calypso_overlay_run"] = calypso_overlay_run
+        if overlay_lib_check.get("required"):
+            summary_payload["overlay_lib_check"] = overlay_lib_check
+        atomic_write_json(out_dir / "summary.json", summary_payload)
         return 0
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1206,6 +1361,18 @@ def cmd_overlay(args: argparse.Namespace) -> int:
             "FaserActs.FixSeedLocCovariance": bool(configFlags.FaserActs.FixSeedLocCovariance),
             "FaserActs.IsolateCandidateSmoothing": bool(configFlags.FaserActs.IsolateCandidateSmoothing),
         }
+        if configFlags.hasFlag("TrackingGeometry.UseFixed4StMaterialMap"):
+            default_flags_snapshot["TrackingGeometry.UseFixed4StMaterialMap"] = bool(
+                configFlags.TrackingGeometry.UseFixed4StMaterialMap
+            )
+        if configFlags.hasFlag("FaserActs.StripIFTInRefit"):
+            default_flags_snapshot["FaserActs.StripIFTInRefit"] = bool(
+                configFlags.FaserActs.StripIFTInRefit
+            )
+        if configFlags.hasFlag("FaserActs.SeedBField4StTesla"):
+            default_flags_snapshot["FaserActs.SeedBField4StTesla"] = float(
+                configFlags.FaserActs.SeedBField4StTesla
+            )
         configFlags.lock()
 
         acc = MainServicesCfg(configFlags)

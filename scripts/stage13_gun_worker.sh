@@ -12,6 +12,9 @@ fi
 
 TASKS_JSON="$1"
 TASK_INDEX="$2"
+ARG_CALYPSO_OVERLAY_RUN="${3:-}"
+ENV_CALYPSO_OVERLAY_RUN="${CALYPSO_OVERLAY_RUN:-}"
+ENV_REQUIRE_CALYPSO_OVERLAY="${REQUIRE_CALYPSO_OVERLAY:-}"
 
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -71,6 +74,13 @@ required_keys = [
 ]
 optional_defaults = {
     "timeout_s": 0,
+    "calypso_overlay_run": "",
+    "require_calypso_overlay": "",
+    "use_fixed_4st_material_map": "",
+    "strip_ift_in_refit": "",
+    "seed_bfield_4st": "",
+    "material_map_rot": "",
+    "material_map_unrot": "",
 }
 
 lines = []
@@ -84,7 +94,9 @@ for k in required_keys:
 
 for k, default in optional_defaults.items():
     v = t.get(k, default)
-    if isinstance(v, bool):
+    if v is None:
+        v = ""
+    elif isinstance(v, bool):
         v = "1" if v else "0"
     lines.append(f"{k.upper()}={shlex.quote(str(v))}")
 
@@ -92,6 +104,21 @@ open(sys.argv[3], "w").write("\n".join(lines) + "\n")
 PY
 # shellcheck disable=SC1090
 source "$TASK_ENV_FILE"
+
+if [[ -n "$ARG_CALYPSO_OVERLAY_RUN" ]]; then
+    CALYPSO_OVERLAY_RUN="$ARG_CALYPSO_OVERLAY_RUN"
+elif [[ -z "${CALYPSO_OVERLAY_RUN:-}" && -n "$ENV_CALYPSO_OVERLAY_RUN" ]]; then
+    CALYPSO_OVERLAY_RUN="$ENV_CALYPSO_OVERLAY_RUN"
+fi
+if [[ -z "${REQUIRE_CALYPSO_OVERLAY:-}" ]]; then
+    if [[ -n "$ENV_REQUIRE_CALYPSO_OVERLAY" ]]; then
+        REQUIRE_CALYPSO_OVERLAY="$ENV_REQUIRE_CALYPSO_OVERLAY"
+    elif [[ -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+        REQUIRE_CALYPSO_OVERLAY="1"
+    else
+        REQUIRE_CALYPSO_OVERLAY="0"
+    fi
+fi
 
 mkdir -p "$OUTPUT_DIR"
 SUMMARY_JSON="${OUTPUT_DIR}/summary.json"
@@ -129,13 +156,19 @@ fi
 WORKER_HOST="$(hostname -f 2>/dev/null || hostname)"
 echo "[$(date -u +%FT%TZ)] Start Stage13 ${BATCH_ID} shard=${SHARD_ID} mode=${SCAN_MODE} pdg=${PDG} p=${P_GEV}GeV events=${EVENTS} z=${GUN_Z_MM}mm prior_ablation=${INCLUDE_PRIOR_ABLATION} seed=${SEED} host=${WORKER_HOST}"
 
-# Pre-flight verification of frozen inputs and unmodified Tier-3 install
+# Pre-flight verification of frozen inputs and unmodified Tier-3 install (+ optional Stage 14 overlay)
 for req_file in "${CALYPSO_RUN}/setup.sh" "$RUNNER_SCRIPT" "$WAFER_GEOM_JSON"; do
     if [[ ! -r "$req_file" ]]; then
         echo "ERROR: Missing or unreadable required file: ${req_file}" >&2
         exit 3
     fi
 done
+if [[ -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+    if [[ ! -r "${CALYPSO_OVERLAY_RUN}/setup.sh" ]]; then
+        echo "ERROR: Missing or unreadable CALYPSO_OVERLAY_RUN setup.sh: ${CALYPSO_OVERLAY_RUN}/setup.sh" >&2
+        exit 3
+    fi
+fi
 if [[ ! -x "$REDUCE_BIN" ]]; then
     echo "ERROR: Missing or non-executable reduce binary: ${REDUCE_BIN}" >&2
     exit 3
@@ -164,13 +197,71 @@ if [[ $ENV_RC -eq 0 ]]; then
     source "${CALYPSO_RUN}/setup.sh" >> "$WORK_ROOT/env.log" 2>&1
     ENV_RC=$?
 fi
+if [[ $ENV_RC -eq 0 && -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+    source "${CALYPSO_OVERLAY_RUN}/setup.sh" >> "$WORK_ROOT/env.log" 2>&1
+    ENV_RC=$?
+fi
 set -eu
 
 if [[ $ENV_RC -ne 0 ]]; then
-    echo "ERROR: Athena/Calypso Tier-3 environment setup failed rc=${ENV_RC}" >&2
+    echo "ERROR: Athena/Calypso environment setup failed rc=${ENV_RC}" >&2
     tail -n 60 "$WORK_ROOT/env.log" >&2 || true
     cp -f "$WORK_ROOT/env.log" "${OUTPUT_DIR}/failed_env.log" 2>/dev/null || true
     exit "$ENV_RC"
+fi
+
+if [[ -n "${CALYPSO_OVERLAY_RUN:-}" ]]; then
+    export CALYPSO_OVERLAY_RUN
+    export REQUIRE_CALYPSO_OVERLAY
+    python3 - "$CALYPSO_OVERLAY_RUN" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+ov_raw = sys.argv[1].rstrip("/")
+ov_real = os.path.realpath(ov_raw).rstrip("/")
+ld_paths = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
+py_paths = [p for p in os.environ.get("PYTHONPATH", "").split(":") if p]
+
+def under_overlay(path_s: str) -> bool:
+    rp = os.path.realpath(path_s)
+    return (
+        path_s.startswith(ov_raw + "/")
+        or rp.startswith(ov_real + "/")
+    )
+
+def find_first(search_dirs, rel_name: str) -> str:
+    for d in search_dirs:
+        cand = Path(d) / rel_name
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+required_libs = (
+    "libFaserActsGeometry.so",
+    "libFaserActsGeometryLib.so",
+    "libFaserActsKalmanFilter.so",
+)
+for lib in required_libs:
+    first = find_first(ld_paths, lib)
+    if not first or not under_overlay(first):
+        raise SystemExit(
+            f"ERROR: Overlay library precedence check failed for {lib}: "
+            f"first match={first!r}, expected under {ov_raw!r}"
+        )
+
+required_py = (
+    "FaserActsGeometry/ActsGeometryConfig.py",
+    "FaserActsKalmanFilter/CKF2Config.py",
+)
+for mod_rel in required_py:
+    first = find_first(py_paths, mod_rel)
+    if not first or not under_overlay(first):
+        raise SystemExit(
+            f"ERROR: Overlay PYTHONPATH precedence check failed for {mod_rel}: "
+            f"first match={first!r}, expected under {ov_raw!r}"
+        )
+PY
 fi
 
 export FASER_CALYPSO_GIT_SHA="$CALYPSO_GIT_SHA"
@@ -266,6 +357,28 @@ WALL_DIGI="$STEP_WALL"
 # Immediately delete large intermediate HITS file on local scratch
 rm -f "$HITS_FILE"
 
+# Optional Stage 14 overlay reconstruction flags (empty when running Stage 13 tasks)
+STAGE14_RECO_FLAGS=()
+if [[ "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "1" || "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "true" ]]; then
+    STAGE14_RECO_FLAGS+=(--use-fixed-4st-material-map)
+elif [[ "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "0" || "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "false" ]]; then
+    STAGE14_RECO_FLAGS+=(--no-use-fixed-4st-material-map)
+fi
+if [[ "${STRIP_IFT_IN_REFIT:-}" == "1" || "${STRIP_IFT_IN_REFIT:-}" == "true" ]]; then
+    STAGE14_RECO_FLAGS+=(--strip-ift-in-refit)
+elif [[ "${STRIP_IFT_IN_REFIT:-}" == "0" || "${STRIP_IFT_IN_REFIT:-}" == "false" ]]; then
+    STAGE14_RECO_FLAGS+=(--no-strip-ift-in-refit)
+fi
+if [[ -n "${SEED_BFIELD_4ST:-}" ]]; then
+    STAGE14_RECO_FLAGS+=(--seed-bfield-4st "$SEED_BFIELD_4ST")
+fi
+if [[ -n "${MATERIAL_MAP_ROT:-}" ]]; then
+    STAGE14_RECO_FLAGS+=(--material-map-rot "$MATERIAL_MAP_ROT")
+fi
+if [[ -n "${MATERIAL_MAP_UNROT:-}" ]]; then
+    STAGE14_RECO_FLAGS+=(--material-map-unrot "$MATERIAL_MAP_UNROT")
+fi
+
 # Step 3/5: Pass R — Rotated Default ON Multi-Arm Reconstruction (CKF + KalmanFitterTool1)
 echo "[$(date -u +%FT%TZ)] Step 3/5: Reconstruction Pass R (rotated, scan=${SCAN_MODE}, prior_ablation=${INCLUDE_PRIOR_ABLATION})..."
 RECO_ROT_CMD=(
@@ -281,20 +394,28 @@ RECO_ROT_CMD=(
 if [[ "$INCLUDE_PRIOR_ABLATION" == "1" ]]; then
     RECO_ROT_CMD+=(--include-prior-ablation)
 fi
+if [[ ${#STAGE14_RECO_FLAGS[@]} -gt 0 ]]; then
+    RECO_ROT_CMD+=("${STAGE14_RECO_FLAGS[@]}")
+fi
 run_step reco_rot 13 "$WORK_ROOT/reco" -- "${RECO_ROT_CMD[@]}"
 WALL_RECO_ROT="$STEP_WALL"
 
 # Step 4/5: Pass U — Unrotated Baseline Reconstruction (--no-geometryRotation control)
 echo "[$(date -u +%FT%TZ)] Step 4/5: Reconstruction Pass U (unrotated baseline, scan=${SCAN_MODE})..."
-run_step reco_unrot 14 "$WORK_ROOT/reco" -- \
-    python3 "$RUNNER_SCRIPT" reconstruct \
-        --frame unrotated \
-        --scan-mode "$SCAN_MODE" \
-        --input "$RDO_FILE" \
-        --output-dir "$WORK_ROOT/reco" \
-        --events "$EVENTS" \
-        --meta-json "$WORK_ROOT/reco_unrot_meta.json" \
-        --calypso-git-sha "$CALYPSO_GIT_SHA"
+RECO_UNROT_CMD=(
+    python3 "$RUNNER_SCRIPT" reconstruct
+    --frame unrotated
+    --scan-mode "$SCAN_MODE"
+    --input "$RDO_FILE"
+    --output-dir "$WORK_ROOT/reco"
+    --events "$EVENTS"
+    --meta-json "$WORK_ROOT/reco_unrot_meta.json"
+    --calypso-git-sha "$CALYPSO_GIT_SHA"
+)
+if [[ ${#STAGE14_RECO_FLAGS[@]} -gt 0 ]]; then
+    RECO_UNROT_CMD+=("${STAGE14_RECO_FLAGS[@]}")
+fi
+run_step reco_unrot 14 "$WORK_ROOT/reco" -- "${RECO_UNROT_CMD[@]}"
 WALL_RECO_UNROT="$STEP_WALL"
 
 # Immediately delete large intermediate RDO file on local scratch
@@ -359,6 +480,7 @@ VERIFY_LOCAL=$(python3 - \
     "$EVENTS" <<'PY'
 import datetime
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -462,6 +584,7 @@ for step in ("sim", "digi", "reco_rot", "reco_unrot", "reduce"):
 
 # Capture loaded library and effective config provenance from M3 reco_*_meta.json
 loaded_libs = {}
+overlay_lib_checks = {}
 for tag, fname in (("rotated", "reco_rot_meta.json"), ("unrotated", "reco_unrot_meta.json")):
     mp = work_root / fname
     if mp.is_file():
@@ -469,6 +592,8 @@ for tag, fname in (("rotated", "reco_rot_meta.json"), ("unrotated", "reco_unrot_
             meta = json.loads(mp.read_text())
             if "loaded_libs" in meta:
                 loaded_libs[tag] = meta["loaded_libs"]
+            if "overlay_lib_check" in meta:
+                overlay_lib_checks[tag] = meta["overlay_lib_check"]
             if "effective_config" in meta:
                 summary.setdefault("effective_config", {})[tag] = meta["effective_config"]
             else:
@@ -481,6 +606,7 @@ for tag, fname in (("rotated", "reco_rot_meta.json"), ("unrotated", "reco_unrot_
                         "scan_mode",
                         "include_prior_ablation",
                         "default_flags_snapshot",
+                        "stage14_flags_snapshot",
                         "arms",
                     )
                     if k in meta
@@ -490,6 +616,7 @@ for tag, fname in (("rotated", "reco_rot_meta.json"), ("unrotated", "reco_unrot_
         except Exception:
             pass
 
+calypso_overlay_run = os.environ.get("CALYPSO_OVERLAY_RUN", "").strip()
 summary.update(
     {
         "batch_id": batch_id,
@@ -520,6 +647,10 @@ summary.update(
         },
     }
 )
+if calypso_overlay_run:
+    summary["calypso_overlay_run"] = calypso_overlay_run
+if overlay_lib_checks:
+    summary["overlay_lib_check"] = overlay_lib_checks
 if loaded_libs:
     summary["loaded_libs"] = loaded_libs
 

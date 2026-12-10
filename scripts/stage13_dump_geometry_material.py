@@ -37,6 +37,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import struct
 import subprocess
@@ -73,6 +74,29 @@ DEFAULT_FIELD_MAP = Path(
 EXPECTED_APPROACH_SURFACES: tuple[tuple[int, int, int], ...] = tuple(
     (vol, lay, 1) for vol in (2, 25, 27, 29) for lay in (2, 4, 6)
 )
+EXPECTED_PASSIVE_SURFACES: tuple[tuple[int, int, int, int], ...] = (
+    (4, 2, 0, 1),
+    (7, 2, 0, 1),
+    (9, 2, 0, 1),
+    (11, 2, 0, 1),
+    (14, 2, 0, 1),
+)
+EXPECTED_ALL_NONZERO_SURFACES: tuple[tuple[int, int, int, int], ...] = tuple(
+    [(vol, lay, app, 0) for (vol, lay, app) in EXPECTED_APPROACH_SURFACES]
+    + list(EXPECTED_PASSIVE_SURFACES)
+)
+PB_SURFACE_KEY: tuple[int, int, int, int] = (9, 2, 0, 1)
+EXPECTED_PB_Z_F_MM = -1694.65
+EXPECTED_PB_THICKNESS_MM = 100.0
+# Pure G4 Lead slab [X0_mm, L0_mm, Ar, Z, molarRho_mol_per_mm3] (roadmap §1.3)
+EXPECTED_PB_MATERIAL: tuple[float, float, float, float, float] = (
+    5.611801,
+    182.47153,
+    207.19,
+    82.0,
+    5.47806361e-5,
+)
+REFERENCE_S1_S3_VOLUMES: tuple[int, ...] = (25, 27, 29)
 EXPECTED_STATION_CENTERS_Z_F_MM: dict[int, float] = {
     0: -1860.15,
     1: 47.40,
@@ -282,9 +306,9 @@ def compute_station_centers_z_f(wafers: Sequence[Mapping[str, Any]]) -> dict[int
 def validate_frame_material_pair(geometry_rotation: bool, material_source: str) -> None:
     """Fail-fast guard rejecting half-rotated GeometryRotation / MaterialSource pairs."""
     src = (material_source or "").strip()
-    if geometry_rotation and src == "Input":
+    if geometry_rotation and src in ("Input", "UnrotatedInput"):
         raise ValueError(
-            "Illegal half-rotated state: MaterialSource='Input' (unrotated) "
+            f"Illegal half-rotated state: MaterialSource={src!r} (unrotated) "
             "cannot be paired with GeometryRotation=True."
         )
     if (not geometry_rotation) and src == "RotatedInput":
@@ -296,6 +320,78 @@ def validate_frame_material_pair(geometry_rotation: bool, material_source: str) 
         raise ValueError(
             "MaterialSource must be non-empty so native ACTS surface material is loaded."
         )
+
+
+def resolve_effective_material_source(
+    geometry_rotation: bool,
+    material_source: str | None = None,
+    material_map: Path | str | None = None,
+    use_fixed_4st: bool = False,
+) -> str:
+    """Resolve effective TrackingGeometry.MaterialSource for rotated/unrotated and Stage 13/14 modes."""
+    if material_map is not None:
+        return str(Path(material_map).resolve())
+    if material_source is not None:
+        return str(material_source)
+    if geometry_rotation:
+        return "RotatedInput"
+    if use_fixed_4st:
+        return "UnrotatedInput"
+    return str(DEFAULT_UNROTATED_MATERIAL_MAP)
+
+
+def parse_layer_overlap_errors(log_text: str) -> dict[str, Any]:
+    """Parse Athena/ACTS stdout+stderr for Acts::LayerArrayCreator layer overlap errors."""
+    matched_lines: list[str] = []
+    for raw_line in log_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        is_overlap_msg = "layers are overlapping" in low
+        is_layer_creator_err = (
+            ("acts::layerarraycreator" in low or "acts::layera" in low)
+            and ("error" in low or "overlap" in low)
+        )
+        if is_overlap_msg or is_layer_creator_err:
+            matched_lines.append(line)
+    return {
+        "overlap_count": len(matched_lines),
+        "zero_overlaps": len(matched_lines) == 0,
+        "matched_lines": matched_lines,
+    }
+
+
+def select_subproc_python_executable(
+    base_run: Path | None,
+    overlay_run: Path | None,
+) -> str:
+    """Use PATH-resolved 'python3' after sourcing setup.sh so LCG PYTHONHOME matches the interpreter."""
+    if base_run is not None or overlay_run is not None:
+        return "python3"
+    return sys.executable
+
+
+def build_chained_env_shell_command(
+    base_run: Path | None,
+    overlay_run: Path | None,
+    inner_cmd: Sequence[str],
+) -> str:
+    """Build a bash command chaining base Calypso and optional WorkDir overlay setup.sh."""
+    parts: list[str] = [
+        "set -e",
+        "unset Calypso_SET_UP Calypso_EXTONLY_SET_UP Calypso_RELONLY_SET_UP",
+        "unset WorkDir_SET_UP WorkDir_EXTONLY_SET_UP WorkDir_RELONLY_SET_UP",
+        "unset Calypso_DIR WorkDir_DIR",
+        "set --",
+    ]
+    if base_run is not None:
+        parts.append(f"source {shlex.quote(str(Path(base_run) / 'setup.sh'))}")
+    if overlay_run is not None:
+        parts.append(f"source {shlex.quote(str(Path(overlay_run) / 'setup.sh'))}")
+    quoted_cmd = " ".join(shlex.quote(str(tok)) for tok in inner_cmd)
+    parts.append(f"exec {quoted_cmd}")
+    return " && ".join(parts)
 
 
 def load_acts_material_json(path: Path | str) -> dict[str, Any]:
@@ -436,6 +532,10 @@ def lookup_json_surface_material(
             "local_mm": [local_pos[0], local_pos[1], local_pos[2]],
             "thickness_mm": 0.0,
             "X0_mm": None,
+            "L0_mm": None,
+            "Ar": 0.0,
+            "Z": 0.0,
+            "molar_rho": 0.0,
             "t_over_X0": 0.0,
             "t_over_X0_f64": 0.0,
             "is_vacuum": True,
@@ -444,6 +544,10 @@ def lookup_json_surface_material(
     x0_f64 = float(raw_mat[0])
     t_f32 = _f32(raw_t)
     x0_f32 = _f32(x0_f64)
+    l0_f32 = _f32(float(raw_mat[1])) if len(raw_mat) > 1 else None
+    ar_f32 = _f32(float(raw_mat[2])) if len(raw_mat) > 2 else 0.0
+    z_f32 = _f32(float(raw_mat[3])) if len(raw_mat) > 3 else 0.0
+    molar_rho_f32 = _f32(float(raw_mat[4])) if len(raw_mat) > 4 else 0.0
     # Acts::MaterialSlab stores float32 thickness, float32 X0, and float32 thicknessInX0 = t / X0.
     t_over_x0_f32 = _f32(t_f32 / x0_f32)
     return {
@@ -452,6 +556,10 @@ def lookup_json_surface_material(
         "local_mm": [local_pos[0], local_pos[1], local_pos[2]],
         "thickness_mm": t_f32,
         "X0_mm": x0_f32,
+        "L0_mm": l0_f32,
+        "Ar": ar_f32,
+        "Z": z_f32,
+        "molar_rho": molar_rho_f32,
         "t_over_X0": t_over_x0_f32,
         "t_over_X0_f64": raw_t / x0_f64,
         "is_vacuum": False,
@@ -464,6 +572,261 @@ def _surface_entry_key(entry: Mapping[str, Any]) -> tuple[int, int, int]:
         int(entry.get("layer", 0)),
         int(entry.get("approach", 0)),
     )
+
+
+def _surface_entry_key4(entry: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    return (
+        int(entry.get("volume", 0)),
+        int(entry.get("layer", 0)),
+        int(entry.get("approach", 0)),
+        int(entry.get("sensitive", 0)),
+    )
+
+
+def _report_surface_key4(srf: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    return (
+        int(srf["volume_id"]),
+        int(srf["layer_id"]),
+        int(srf["approach_id"]),
+        int(srf.get("sensitive_id", 0)),
+    )
+
+
+def _json_surface_has_nonzero_material(entry: Mapping[str, Any]) -> bool:
+    mat = entry.get("value", {}).get("material")
+    if not isinstance(mat, Mapping):
+        return False
+    data = mat.get("data")
+    if not isinstance(data, list):
+        return False
+    for row in data:
+        if not isinstance(row, list):
+            continue
+        for cell in row:
+            if not isinstance(cell, Mapping):
+                continue
+            raw_mat = cell.get("material")
+            raw_t = float(cell.get("thickness", 0.0))
+            if raw_mat and raw_t > 0.0 and float(raw_mat[0]) > 0.0:
+                return True
+    return False
+
+
+def verify_pb_surface_slab(
+    surfaces: Sequence[Mapping[str, Any]],
+    *,
+    expected_z_f_mm: float = EXPECTED_PB_Z_F_MM,
+    expected_thickness_mm: float = EXPECTED_PB_THICKNESS_MM,
+    expected_material: Sequence[float] = EXPECTED_PB_MATERIAL,
+    z_tol_mm: float = 0.05,
+    rel_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Verify VetoRadiator Pb surface vol=9|lay=2|app=0|sen=1 at z_F=-1694.65 mm."""
+    exp_x0, exp_l0, exp_ar, exp_z, exp_rho = [float(v) for v in expected_material]
+    exp_tx0 = float(expected_thickness_mm) / exp_x0
+    pb_srf: Mapping[str, Any] | None = None
+    for srf in surfaces:
+        if _report_surface_key4(srf) == PB_SURFACE_KEY:
+            pb_srf = srf
+            break
+
+    errors: list[str] = []
+    if pb_srf is None:
+        return {
+            "passed": False,
+            "surface_key": list(PB_SURFACE_KEY),
+            "expected_z_F_mm": expected_z_f_mm,
+            "observed_z_F_mm": None,
+            "n_points_checked": 0,
+            "errors": [f"Pb surface {PB_SURFACE_KEY} not found in native material check"],
+        }
+
+    obs_z = float(pb_srf["z_F_mm"])
+    if (not math.isfinite(obs_z)) or abs(obs_z - expected_z_f_mm) > z_tol_mm:
+        errors.append(
+            f"Pb z_F_mm={obs_z:.4f} differs from expected {expected_z_f_mm:.2f} by "
+            f"{abs(obs_z - expected_z_f_mm):.4f} mm (> {z_tol_mm} mm)"
+        )
+
+    pts = pb_srf.get("points") or []
+    if len(pts) != len(MATERIAL_TEST_GRID_XY_F_MM):
+        errors.append(
+            f"Pb surface expected {len(MATERIAL_TEST_GRID_XY_F_MM)} points, got {len(pts)}"
+        )
+
+    observed_slab: list[float | None] = [None, None, None, None, None]
+    observed_thickness: float | None = None
+    observed_tx0: float | None = None
+    max_rel_errs = {"X0": 0.0, "L0": 0.0, "Ar": 0.0, "Z": 0.0, "molar_rho": 0.0, "t_over_X0": 0.0}
+
+    for idx, pt in enumerate(pts):
+        t_val = float(pt.get("native_thickness_mm", 0.0))
+        x0_val = pt.get("native_X0_mm")
+        tx0_val = float(pt.get("native_t_over_X0", 0.0))
+        l0_val = pt.get("native_L0_mm")
+        ar_val = pt.get("native_Ar")
+        z_val = pt.get("native_Z")
+        rho_val = pt.get("native_molar_rho")
+
+        if idx == 0:
+            observed_thickness = t_val
+            observed_tx0 = tx0_val
+            observed_slab = [
+                float(x0_val) if x0_val is not None else None,
+                float(l0_val) if l0_val is not None else None,
+                float(ar_val) if ar_val is not None else None,
+                float(z_val) if z_val is not None else None,
+                float(rho_val) if rho_val is not None else None,
+            ]
+
+        if (not math.isfinite(t_val)) or abs(t_val - expected_thickness_mm) > 1e-3:
+            errors.append(f"Pb pt[{idx}] thickness_mm={t_val} != {expected_thickness_mm}")
+            continue
+        if x0_val is None or (not math.isfinite(float(x0_val))) or float(x0_val) <= 0.0:
+            errors.append(f"Pb pt[{idx}] missing/invalid X0_mm={x0_val!r}")
+            continue
+        if not math.isfinite(tx0_val):
+            errors.append(f"Pb pt[{idx}] non-finite t/X0={tx0_val!r}")
+            continue
+
+        rel_x0 = abs(float(x0_val) - exp_x0) / exp_x0
+        rel_tx0 = abs(tx0_val - exp_tx0) / exp_tx0
+        max_rel_errs["X0"] = max(max_rel_errs["X0"], rel_x0)
+        max_rel_errs["t_over_X0"] = max(max_rel_errs["t_over_X0"], rel_tx0)
+        if rel_x0 > rel_tol:
+            errors.append(f"Pb pt[{idx}] X0_mm={float(x0_val)} deviates from {exp_x0} (rel={rel_x0:.3e})")
+        if rel_tx0 > rel_tol:
+            errors.append(f"Pb pt[{idx}] t/X0={tx0_val} deviates from {exp_tx0} (rel={rel_tx0:.3e})")
+
+        for name, val, exp in (
+            ("L0", l0_val, exp_l0),
+            ("Ar", ar_val, exp_ar),
+            ("Z", z_val, exp_z),
+            ("molar_rho", rho_val, exp_rho),
+        ):
+            if val is None or not math.isfinite(float(val)):
+                errors.append(f"Pb pt[{idx}] missing/non-finite native_{name} for full Pb slab verification")
+                continue
+            rel = abs(float(val) - exp) / exp
+            max_rel_errs[name] = max(max_rel_errs[name], rel)
+            if rel > rel_tol:
+                errors.append(
+                    f"Pb pt[{idx}] {name}={float(val)} deviates from {exp} (rel={rel:.3e})"
+                )
+
+    return {
+        "passed": len(errors) == 0 and len(pts) == len(MATERIAL_TEST_GRID_XY_F_MM),
+        "surface_key": list(PB_SURFACE_KEY),
+        "expected_z_F_mm": expected_z_f_mm,
+        "observed_z_F_mm": obs_z,
+        "expected_thickness_mm": expected_thickness_mm,
+        "observed_thickness_mm": observed_thickness,
+        "expected_material": [exp_x0, exp_l0, exp_ar, exp_z, exp_rho],
+        "observed_material": observed_slab,
+        "expected_t_over_X0": exp_tx0,
+        "observed_t_over_X0": observed_tx0,
+        "max_rel_errors": max_rel_errs,
+        "n_points_checked": len(pts),
+        "errors": errors[:20],
+    }
+
+
+def compare_reference_station_slabs(
+    surfaces: Sequence[Mapping[str, Any]],
+    reference_check_doc: Mapping[str, Any],
+    *,
+    volumes: Sequence[int] = REFERENCE_S1_S3_VOLUMES,
+) -> dict[str, Any]:
+    """Assert exact bit-identity (0.0 diff) on S1-S3 approach surfaces vs a reference check JSON."""
+    vol_set = {int(v) for v in volumes}
+    ref_by_key: dict[tuple[int, int, int, int], Mapping[str, Any]] = {}
+    for srf in reference_check_doc.get("surfaces", []):
+        k4 = _report_surface_key4(srf)
+        if k4[0] in vol_set and k4[2] == 1 and k4[3] == 0:
+            ref_by_key[k4] = srf
+
+    cur_by_key: dict[tuple[int, int, int, int], Mapping[str, Any]] = {}
+    for srf in surfaces:
+        k4 = _report_surface_key4(srf)
+        if k4[0] in vol_set and k4[2] == 1 and k4[3] == 0:
+            cur_by_key[k4] = srf
+
+    expected_keys = {(vol, lay, 1, 0) for vol in vol_set for lay in (2, 4, 6)}
+    errors: list[str] = []
+    if set(ref_by_key.keys()) != expected_keys:
+        errors.append(
+            f"Reference check JSON S1-S3 surfaces mismatch: got {sorted(ref_by_key.keys())}, "
+            f"expected {sorted(expected_keys)}"
+        )
+    if set(cur_by_key.keys()) != expected_keys:
+        errors.append(
+            f"Current check S1-S3 surfaces mismatch: got {sorted(cur_by_key.keys())}, "
+            f"expected {sorted(expected_keys)}"
+        )
+
+    n_pts_checked = 0
+    n_bin_mismatches = 0
+    n_slab_mismatches = 0
+    max_diff_tx0 = 0.0
+    max_diff_thick = 0.0
+
+    for k4 in sorted(expected_keys & set(ref_by_key.keys()) & set(cur_by_key.keys())):
+        ref_pts = {
+            (round(float(p["x_F_mm"]), 6), round(float(p["y_F_mm"]), 6)): p
+            for p in ref_by_key[k4].get("points", [])
+        }
+        cur_pts = {
+            (round(float(p["x_F_mm"]), 6), round(float(p["y_F_mm"]), 6)): p
+            for p in cur_by_key[k4].get("points", [])
+        }
+        if set(ref_pts.keys()) != set(cur_pts.keys()):
+            errors.append(f"Surface {k4} grid point coordinates differ from reference")
+            continue
+        for xy_key in sorted(cur_pts.keys()):
+            rp = ref_pts[xy_key]
+            cp = cur_pts[xy_key]
+            n_pts_checked += 1
+            if (int(cp["native_bin0"]), int(cp["native_bin1"])) != (
+                int(rp["native_bin0"]),
+                int(rp["native_bin1"]),
+            ):
+                n_bin_mismatches += 1
+                errors.append(f"Surface {k4} pt {xy_key} bin mismatch vs reference")
+            d_tx0 = abs(float(cp["native_t_over_X0"]) - float(rp["native_t_over_X0"]))
+            d_thk = abs(float(cp["native_thickness_mm"]) - float(rp["native_thickness_mm"]))
+            max_diff_tx0 = max(max_diff_tx0, d_tx0)
+            max_diff_thick = max(max_diff_thick, d_thk)
+            c_x0 = cp.get("native_X0_mm")
+            r_x0 = rp.get("native_X0_mm")
+            x0_mismatch = (c_x0 is None) != (r_x0 is None) or (
+                c_x0 is not None and r_x0 is not None and float(c_x0) != float(r_x0)
+            )
+            if d_tx0 != 0.0 or d_thk != 0.0 or x0_mismatch:
+                n_slab_mismatches += 1
+                errors.append(
+                    f"Surface {k4} pt {xy_key} non-identical slab vs reference "
+                    f"(d_tx0={d_tx0:.3e}, d_thk={d_thk:.3e})"
+                )
+
+    passed = (
+        len(errors) == 0
+        and n_pts_checked == len(expected_keys) * len(MATERIAL_TEST_GRID_XY_F_MM)
+        and n_bin_mismatches == 0
+        and n_slab_mismatches == 0
+        and max_diff_tx0 == 0.0
+        and max_diff_thick == 0.0
+    )
+    return {
+        "passed": passed,
+        "volumes_checked": sorted(vol_set),
+        "n_surfaces_checked": len(expected_keys & set(ref_by_key.keys()) & set(cur_by_key.keys())),
+        "n_points_checked": n_pts_checked,
+        "n_bin_mismatches": n_bin_mismatches,
+        "n_slab_mismatches": n_slab_mismatches,
+        "max_abs_diff_t_over_X0": max_diff_tx0,
+        "max_abs_diff_thickness_mm": max_diff_thick,
+        "errors": errors[:20],
+    }
 
 
 def build_material_native_check(
@@ -479,13 +842,23 @@ def build_material_native_check(
     source_material_map_path: str | None = None,
     tol: float = 1e-6,
     loaded_libs: Sequence[str] | None = None,
+    include_passive_surfaces: bool = False,
+    reference_check_doc: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare live native ACTS surface material lookups against standalone Python JSON decoding."""
-    json_by_key: dict[tuple[int, int, int], Mapping[str, Any]] = {}
+    json_by_key: dict[tuple[int, int, int, int], Mapping[str, Any]] = {}
     for entry in material_json_doc.get("Surfaces", {}).get("entries", []):
-        key = _surface_entry_key(entry)
-        if key[2] == 1:
-            json_by_key[key] = entry
+        key4 = _surface_entry_key4(entry)
+        if key4[2] == 1:
+            json_by_key[key4] = entry
+        elif (
+            include_passive_surfaces
+            and key4[2] == 0
+            and int(entry.get("boundary", 0)) == 0
+            and key4[3] >= 1
+        ):
+            if _json_surface_has_nonzero_material(entry):
+                json_by_key[key4] = entry
 
     surface_reports: list[dict[str, Any]] = []
     global_max_diff_tx0 = 0.0
@@ -496,13 +869,13 @@ def build_material_native_check(
 
     sorted_native = sorted(native_surfaces, key=lambda s: float(s["z_F_mm"]))
     for srf in sorted_native:
-        key = (int(srf["volume_id"]), int(srf["layer_id"]), int(srf["approach_id"]))
-        if key not in json_by_key:
+        key4 = _report_surface_key4(srf)
+        if key4 not in json_by_key:
             raise KeyError(
-                f"Material surface (vol={key[0]}, lay={key[1]}, app={key[2]}) "
+                f"Material surface (vol={key4[0]}, lay={key4[1]}, app={key4[2]}, sen={key4[3]}) "
                 f"not found in material JSON '{material_map_path}'."
             )
-        json_entry = json_by_key[key]
+        json_entry = json_by_key[key4]
         json_bu = json_entry["value"]["material"]["binUtility"]
         json_r_mat, json_t_vec = decode_bin_utility_transform(json_bu)
         json_r_flat = [
@@ -538,29 +911,35 @@ def build_material_native_check(
                 srf_bin_matches += 1
                 total_bin_matches += 1
 
-            point_rows.append(
-                {
-                    "x_F_mm": float(pt["x_F_mm"]),
-                    "y_F_mm": float(pt["y_F_mm"]),
-                    "z_F_mm": float(pt["z_F_mm"]),
-                    "pos_active_mm": pos_active,
-                    "native_local_mm": [float(v) for v in pt["native_local_mm"]],
-                    "json_local_mm": decoded["local_mm"],
-                    "native_bin0": native_bin0,
-                    "native_bin1": native_bin1,
-                    "json_bin0": decoded["bin0"],
-                    "json_bin1": decoded["bin1"],
-                    "bin_match": bin_match,
-                    "native_thickness_mm": float(pt["native_thickness_mm"]),
-                    "native_X0_mm": pt["native_X0_mm"],
-                    "native_t_over_X0": native_tx0,
-                    "json_thickness_mm": decoded["thickness_mm"],
-                    "json_X0_mm": decoded["X0_mm"],
-                    "json_t_over_X0": json_tx0,
-                    "json_t_over_X0_f64": decoded["t_over_X0_f64"],
-                    "abs_diff_t_over_X0": abs_diff_tx0,
-                }
-            )
+            row: dict[str, Any] = {
+                "x_F_mm": float(pt["x_F_mm"]),
+                "y_F_mm": float(pt["y_F_mm"]),
+                "z_F_mm": float(pt["z_F_mm"]),
+                "pos_active_mm": pos_active,
+                "native_local_mm": [float(v) for v in pt["native_local_mm"]],
+                "json_local_mm": decoded["local_mm"],
+                "native_bin0": native_bin0,
+                "native_bin1": native_bin1,
+                "json_bin0": decoded["bin0"],
+                "json_bin1": decoded["bin1"],
+                "bin_match": bin_match,
+                "native_thickness_mm": float(pt["native_thickness_mm"]),
+                "native_X0_mm": pt["native_X0_mm"],
+                "native_t_over_X0": native_tx0,
+                "json_thickness_mm": decoded["thickness_mm"],
+                "json_X0_mm": decoded["X0_mm"],
+                "json_L0_mm": decoded["L0_mm"],
+                "json_Ar": decoded["Ar"],
+                "json_Z": decoded["Z"],
+                "json_molar_rho": decoded["molar_rho"],
+                "json_t_over_X0": json_tx0,
+                "json_t_over_X0_f64": decoded["t_over_X0_f64"],
+                "abs_diff_t_over_X0": abs_diff_tx0,
+            }
+            for opt_key in ("native_L0_mm", "native_Ar", "native_Z", "native_molar_rho"):
+                if opt_key in pt:
+                    row[opt_key] = pt[opt_key]
+            point_rows.append(row)
 
         n_pts = len(point_rows)
         srf_parity = (srf_bin_matches / n_pts) if n_pts > 0 else 0.0
@@ -576,9 +955,11 @@ def build_material_native_check(
 
         surface_reports.append(
             {
-                "volume_id": key[0],
-                "layer_id": key[1],
-                "approach_id": key[2],
+                "volume_id": key4[0],
+                "layer_id": key4[1],
+                "approach_id": key4[2],
+                "sensitive_id": key4[3],
+                "surface_kind": "passive" if (key4[2] == 0 and key4[3] >= 1) else "approach",
                 "z_F_mm": float(srf["z_F_mm"]),
                 "native_surface_transform": srf["native_surface_transform"],
                 "native_bin_utility_transform": srf["native_bin_utility_transform"],
@@ -596,23 +977,43 @@ def build_material_native_check(
             }
         )
 
+    expected_n_surfaces = (
+        len(EXPECTED_ALL_NONZERO_SURFACES)
+        if include_passive_surfaces
+        else len(EXPECTED_APPROACH_SURFACES)
+    )
     n_surfaces = len(surface_reports)
     n_pts_per_srf = len(surface_reports[0]["points"]) if surface_reports else 0
     parity_frac = (total_bin_matches / total_checks) if total_checks > 0 else 0.0
 
-    return {
+    pb_check: dict[str, Any] | None = None
+    if include_passive_surfaces:
+        pb_check = verify_pb_surface_slab(surface_reports)
+        if not pb_check["passed"]:
+            all_passed = False
+
+    ref_comparison: dict[str, Any] | None = None
+    if reference_check_doc is not None:
+        ref_comparison = compare_reference_station_slabs(surface_reports, reference_check_doc)
+        if not ref_comparison["passed"]:
+            all_passed = False
+
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "geometry": geometry,
         "conditions": conditions,
         "calypso_git_sha": calypso_git_sha,
         "geometry_rotation": bool(geometry_rotation),
+        "include_passive_surfaces": bool(include_passive_surfaces),
         "active_frame": "rotated_acts_A_mm" if geometry_rotation else "unrotated_faser_F_mm",
         "test_grid_frame": "physical_faser_F_mm",
         "units": {
             "position": "mm",
             "thickness": "mm",
             "X0": "mm",
+            "L0": "mm",
+            "molar_rho": "mol/mm^3",
             "t_over_X0": "dimensionless",
         },
         "material_map_path": str(material_map_path),
@@ -626,10 +1027,15 @@ def build_material_native_check(
         "max_abs_diff_thickness_mm": global_max_diff_thick,
         "bin_index_parity_fraction": parity_frac,
         "n_bin_index_mismatches": total_checks - total_bin_matches,
-        "all_surfaces_passed": bool(all_passed and n_surfaces == len(EXPECTED_APPROACH_SURFACES)),
+        "all_surfaces_passed": bool(all_passed and n_surfaces == expected_n_surfaces),
         "loaded_calypso_libraries": list(loaded_libs or []),
         "surfaces": surface_reports,
     }
+    if pb_check is not None:
+        report["pb_slab_check"] = pb_check
+    if ref_comparison is not None:
+        report["reference_s1_s3_comparison"] = ref_comparison
+    return report
 
 
 def _check_rotation_matrix(rot_flat: Sequence[float], tol: float = 1e-6) -> None:
@@ -662,8 +1068,9 @@ def validate_wafer_geometry(
     *,
     station_tol_mm: float = 0.05,
     ortho_tol: float = 1e-6,
+    include_passive_surfaces: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate `wafer_geometry_FASERNU04.json` against all Stage 13 M1 gates."""
+    """Validate `wafer_geometry_FASERNU04.json` against Stage 13/14 M1 gates."""
     if doc.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"Expected schema_version={SCHEMA_VERSION}, got {doc.get('schema_version')!r}")
     if doc.get("frame") != "physical_faser_F_mm":
@@ -836,19 +1243,30 @@ def validate_wafer_geometry(
                 f"nominal {expected_z:.2f} mm by {diff_z:.4f} mm (> {station_tol_mm} mm)"
             )
 
+    use_passive = (
+        bool(doc.get("include_passive_surfaces", False))
+        if include_passive_surfaces is None
+        else bool(include_passive_surfaces)
+    )
+    expected_mat_keys: set[tuple[int, int, int, int]] = (
+        set(EXPECTED_ALL_NONZERO_SURFACES)
+        if use_passive
+        else {(v, l, a, 0) for (v, l, a) in EXPECTED_APPROACH_SURFACES}
+    )
+
     mat_layers = doc.get("material_layers")
-    if not isinstance(mat_layers, list) or len(mat_layers) != len(EXPECTED_APPROACH_SURFACES):
+    if not isinstance(mat_layers, list) or len(mat_layers) != len(expected_mat_keys):
         raise ValueError(
-            f"Expected {len(EXPECTED_APPROACH_SURFACES)} material_layers, got "
+            f"Expected {len(expected_mat_keys)} material_layers, got "
             f"{len(mat_layers) if isinstance(mat_layers, list) else type(mat_layers)}"
         )
-    seen_mat_keys: set[tuple[int, int, int]] = set()
+    seen_mat_keys: set[tuple[int, int, int, int]] = set()
     prev_z = -math.inf
     for layer in mat_layers:
         for key in REQUIRED_MATERIAL_LAYER_KEYS:
             if key not in layer:
                 raise ValueError(f"material_layers entry missing required key '{key}'")
-        mkey = (int(layer["volume_id"]), int(layer["layer_id"]), int(layer["approach_id"]))
+        mkey = _report_surface_key4(layer)
         seen_mat_keys.add(mkey)
         z_mm = float(layer["z_F_mm"])
         if z_mm <= prev_z:
@@ -858,10 +1276,10 @@ def validate_wafer_geometry(
         if len(layer["transform_translation"]) != 3:
             raise ValueError("material_layers transform_translation must have length 3")
 
-    if seen_mat_keys != set(EXPECTED_APPROACH_SURFACES):
+    if seen_mat_keys != expected_mat_keys:
         raise ValueError(
             f"material_layers keys mismatch: got {sorted(seen_mat_keys)}, "
-            f"expected {sorted(EXPECTED_APPROACH_SURFACES)}"
+            f"expected {sorted(expected_mat_keys)}"
         )
 
     return {
@@ -880,38 +1298,51 @@ def validate_material_native_check(
     doc: Mapping[str, Any],
     *,
     tol: float = 1e-6,
+    include_passive_surfaces: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate `acts_material_native_check.json` against Stage 13 M1 closure gates."""
+    """Validate `acts_material_native_check.json` against Stage 13/14 M1 closure gates."""
     if doc.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"Expected schema_version={SCHEMA_VERSION}, got {doc.get('schema_version')!r}")
+
+    use_passive = (
+        bool(doc.get("include_passive_surfaces", False))
+        if include_passive_surfaces is None
+        else bool(include_passive_surfaces)
+    )
+    expected_keys: set[tuple[int, int, int, int]] = (
+        set(EXPECTED_ALL_NONZERO_SURFACES)
+        if use_passive
+        else {(v, l, a, 0) for (v, l, a) in EXPECTED_APPROACH_SURFACES}
+    )
+
     surfaces = doc.get("surfaces")
-    if not isinstance(surfaces, list) or len(surfaces) != len(EXPECTED_APPROACH_SURFACES):
+    if not isinstance(surfaces, list) or len(surfaces) != len(expected_keys):
         raise ValueError(
-            f"Expected {len(EXPECTED_APPROACH_SURFACES)} material surfaces, got "
+            f"Expected {len(expected_keys)} material surfaces, got "
             f"{len(surfaces) if isinstance(surfaces, list) else type(surfaces)}"
         )
-    if doc.get("n_surfaces") != len(EXPECTED_APPROACH_SURFACES):
+    if doc.get("n_surfaces") != len(expected_keys):
         raise ValueError(f"n_surfaces mismatch: {doc.get('n_surfaces')}")
 
-    seen_keys: set[tuple[int, int, int]] = set()
+    seen_keys: set[tuple[int, int, int, int]] = set()
     max_diff = 0.0
     total_pts = 0
     for srf in surfaces:
-        key = (int(srf["volume_id"]), int(srf["layer_id"]), int(srf["approach_id"]))
-        seen_keys.add(key)
+        key4 = _report_surface_key4(srf)
+        seen_keys.add(key4)
         pts = srf.get("points")
         if not isinstance(pts, list) or len(pts) != len(MATERIAL_TEST_GRID_XY_F_MM):
             raise ValueError(
-                f"Surface {key} expected {len(MATERIAL_TEST_GRID_XY_F_MM)} test points, "
+                f"Surface {key4} expected {len(MATERIAL_TEST_GRID_XY_F_MM)} test points, "
                 f"got {len(pts) if isinstance(pts, list) else type(pts)}"
             )
         for pt in pts:
             r_mm = math.hypot(float(pt["x_F_mm"]), float(pt["y_F_mm"]))
             if r_mm > 100.0 + 1e-6:
-                raise ValueError(f"Surface {key} test point radius {r_mm:.3f} mm exceeds 100 mm")
+                raise ValueError(f"Surface {key4} test point radius {r_mm:.3f} mm exceeds 100 mm")
             if not pt.get("bin_match", False):
                 raise ValueError(
-                    f"Surface {key} bin-index mismatch at ({pt['x_F_mm']}, {pt['y_F_mm']}): "
+                    f"Surface {key4} bin-index mismatch at ({pt['x_F_mm']}, {pt['y_F_mm']}): "
                     f"native=({pt['native_bin0']},{pt['native_bin1']}) vs "
                     f"json=({pt['json_bin0']},{pt['json_bin1']})"
                 )
@@ -919,17 +1350,17 @@ def validate_material_native_check(
             max_diff = max(max_diff, diff)
             if diff >= tol:
                 raise ValueError(
-                    f"Surface {key} native-vs-JSON t/X0 diff={diff:.3e} >= tol={tol:.3e} "
+                    f"Surface {key4} native-vs-JSON t/X0 diff={diff:.3e} >= tol={tol:.3e} "
                     f"at ({pt['x_F_mm']}, {pt['y_F_mm']})"
                 )
             total_pts += 1
         if not srf.get("passed", False):
-            raise ValueError(f"Surface {key} marked passed=False")
+            raise ValueError(f"Surface {key4} marked passed=False")
 
-    if seen_keys != set(EXPECTED_APPROACH_SURFACES):
+    if seen_keys != expected_keys:
         raise ValueError(
             f"Material check surfaces mismatch: got {sorted(seen_keys)}, "
-            f"expected {sorted(EXPECTED_APPROACH_SURFACES)}"
+            f"expected {sorted(expected_keys)}"
         )
     if doc.get("n_bin_index_mismatches") != 0 or doc.get("bin_index_parity_fraction") != 1.0:
         raise ValueError(
@@ -940,15 +1371,46 @@ def validate_material_native_check(
         raise ValueError(
             f"Global max_abs_diff_t_over_X0={doc.get('max_abs_diff_t_over_X0')} >= {tol}"
         )
+
+    pb_summary: dict[str, Any] | None = None
+    if use_passive:
+        pb_summary = verify_pb_surface_slab(surfaces)
+        if not pb_summary["passed"]:
+            raise ValueError(f"Pb slab verification failed: {pb_summary['errors']}")
+
+    ref_cmp = doc.get("reference_s1_s3_comparison")
+    if ref_cmp is not None:
+        if not ref_cmp.get("passed", False) or float(ref_cmp.get("max_abs_diff_t_over_X0", math.inf)) != 0.0:
+            raise ValueError(
+                f"Reference S1-S3 bit-identity check failed: {ref_cmp.get('errors', ref_cmp)}"
+            )
+
+    overlap_chk = doc.get("overlap_check")
+    if overlap_chk is not None:
+        if (not overlap_chk.get("zero_overlaps", False)) or int(
+            overlap_chk.get("overlap_count", 0)
+        ) != 0:
+            raise ValueError(
+                f"Layer overlap check failed: count={overlap_chk.get('overlap_count')}, "
+                f"matched_lines={overlap_chk.get('matched_lines')}"
+            )
+
     if not doc.get("all_surfaces_passed", False):
         raise ValueError("acts_material_native_check.json reports all_surfaces_passed=False")
 
-    return {
+    summary: dict[str, Any] = {
         "n_surfaces": len(surfaces),
         "total_checks": total_pts,
         "max_abs_diff_t_over_X0": max_diff,
         "bin_index_parity_fraction": 1.0,
     }
+    if pb_summary is not None:
+        summary["pb_slab_passed"] = True
+        summary["pb_z_F_mm"] = pb_summary["observed_z_F_mm"]
+        summary["pb_t_over_X0"] = pb_summary["observed_t_over_X0"]
+    if ref_cmp is not None:
+        summary["reference_s1_s3_bit_identical"] = True
+    return summary
 
 
 def resolve_calypso_git_sha(
@@ -1100,6 +1562,7 @@ CPP_STAGE13_DUMP = r'''
 #include "Acts/Geometry/ApproachDescriptor.hpp"
 #include "Acts/Geometry/GeometryIdentifier.hpp"
 #include "Acts/Surfaces/Surface.hpp"
+#include "Acts/Surfaces/SurfaceArray.hpp"
 #include "Acts/Material/ISurfaceMaterial.hpp"
 #include "Acts/Material/BinnedSurfaceMaterial.hpp"
 #include "Acts/Material/MaterialSlab.hpp"
@@ -1150,9 +1613,24 @@ inline nlohmann::json vec3ToJson(const Acts::Vector3& v) {
   return nlohmann::json::array({v.x(), v.y(), v.z()});
 }
 
-inline void collectApproachMaterialSurfaces(
+inline bool hasNonZeroMaterial(const Acts::BinnedSurfaceMaterial* bsm) {
+  if (bsm == nullptr) {
+    return false;
+  }
+  for (const auto& row : bsm->fullMaterial()) {
+    for (const auto& slab : row) {
+      if (static_cast<bool>(slab) && slab.thicknessInX0() > 0.0f) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline void collectMaterialSurfaces(
     const Acts::TrackingVolume* vol,
-    std::map<std::tuple<int, int, int>, const Acts::Surface*>& out) {
+    bool include_passive_surfaces,
+    std::map<std::tuple<int, int, int, int>, const Acts::Surface*>& out) {
   if (vol == nullptr) {
     return;
   }
@@ -1170,15 +1648,33 @@ inline void collectApproachMaterialSurfaces(
           if (gid.approach() == 1) {
             out[{static_cast<int>(gid.volume()),
                  static_cast<int>(gid.layer()),
-                 static_cast<int>(gid.approach())}] = srf;
+                 static_cast<int>(gid.approach()),
+                 0}] = srf;
           }
+        }
+      }
+      if (include_passive_surfaces && layer->surfaceArray() != nullptr) {
+        for (const Acts::Surface* srf : layer->surfaceArray()->surfaces()) {
+          if (srf == nullptr || srf->associatedDetectorElement() != nullptr ||
+              srf->surfaceMaterial() == nullptr) {
+            continue;
+          }
+          const auto* bsm = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(srf->surfaceMaterial());
+          if (bsm == nullptr || !hasNonZeroMaterial(bsm)) {
+            continue;
+          }
+          const Acts::GeometryIdentifier gid = srf->geometryId();
+          out[{static_cast<int>(gid.volume()),
+               static_cast<int>(gid.layer()),
+               static_cast<int>(gid.approach()),
+               static_cast<int>(gid.sensitive())}] = srf;
         }
       }
     }
   }
   if (vol->confinedVolumes() != nullptr) {
     for (const auto& child : vol->confinedVolumes()->arrayObjects()) {
-      collectApproachMaterialSurfaces(child.get(), out);
+      collectMaterialSurfaces(child.get(), include_passive_surfaces, out);
     }
   }
 }
@@ -1320,27 +1816,38 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
     });
   }
 
-  // 2. Visit all 12 active SCT/IFT material approach surfaces (app == 1) and
-  //    evaluate native ISurfaceMaterial::materialSlab(pos_active) on the 25-point grid.
-  const nlohmann::json grid_xy = nlohmann::json::parse(grid_xy_json);
-  std::map<std::tuple<int, int, int>, const Acts::Surface*> approachSurfaces;
-  Stage13M1Dump::collectApproachMaterialSurfaces(
-      trackingGeometry->highestTrackingVolume(), approachSurfaces);
+  // 2. Visit active SCT/IFT material approach surfaces (app == 1) and, when requested,
+  //    non-zero passive BinnedSurfaceMaterial surfaces (e.g. Veto/Pb vol=4,7,9,11,14|lay=2|sen=1),
+  //    evaluating native ISurfaceMaterial::materialSlab(pos_active) on the 25-point grid.
+  const nlohmann::json parsed_req = nlohmann::json::parse(grid_xy_json);
+  nlohmann::json grid_xy;
+  bool include_passive_surfaces = false;
+  if (parsed_req.is_object()) {
+    grid_xy = parsed_req.at("grid_xy");
+    include_passive_surfaces = parsed_req.value("include_passive_surfaces", false);
+  } else {
+    grid_xy = parsed_req;
+  }
+
+  std::map<std::tuple<int, int, int, int>, const Acts::Surface*> materialSurfaces;
+  Stage13M1Dump::collectMaterialSurfaces(
+      trackingGeometry->highestTrackingVolume(), include_passive_surfaces, materialSurfaces);
 
   nlohmann::json material_layers = nlohmann::json::array();
   nlohmann::json native_material_surfaces = nlohmann::json::array();
 
-  for (const auto& kv : approachSurfaces) {
+  for (const auto& kv : materialSurfaces) {
     const int vol_id = std::get<0>(kv.first);
     const int lay_id = std::get<1>(kv.first);
     const int app_id = std::get<2>(kv.first);
+    const int sens_id = std::get<3>(kv.first);
     const Acts::Surface* srf = kv.second;
 
     const Acts::ISurfaceMaterial* sm = srf->surfaceMaterial();
     const auto* bsm = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(sm);
     if (bsm == nullptr) {
       throw std::runtime_error(
-          "Stage13 M1: approach surface material is not Acts::BinnedSurfaceMaterial");
+          "Stage13 M1: material surface is not Acts::BinnedSurfaceMaterial");
     }
 
     const Acts::Transform3& srfTrf = srf->transform(gctx);
@@ -1356,6 +1863,8 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
         {"volume_id", vol_id},
         {"layer_id", lay_id},
         {"approach_id", app_id},
+        {"sensitive_id", sens_id},
+        {"surface_kind", (app_id == 0 && sens_id >= 1) ? "passive" : "approach"},
         {"z_F_mm", z_F_mm},
         {"transform_rotation", Stage13M1Dump::rotToRowMajorJson(srfTrf.rotation())},
         {"transform_translation", Stage13M1Dump::vec3ToJson(srfTrf.translation())},
@@ -1374,6 +1883,11 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
 
       const bool valid_slab = static_cast<bool>(slab);
       const double x0_val = static_cast<double>(slab.material().X0());
+      const double l0_val = static_cast<double>(slab.material().L0());
+      const double ar_val = valid_slab ? static_cast<double>(slab.material().Ar()) : 0.0;
+      const double z_val = valid_slab ? static_cast<double>(slab.material().Z()) : 0.0;
+      const double molar_rho_val =
+          valid_slab ? static_cast<double>(slab.material().molarDensity()) : 0.0;
       const double t_mm = valid_slab ? static_cast<double>(slab.thickness()) : 0.0;
       const double t_x0 = valid_slab ? static_cast<double>(slab.thicknessInX0()) : 0.0;
       const double t_l0 = valid_slab ? static_cast<double>(slab.thicknessInL0()) : 0.0;
@@ -1381,6 +1895,10 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
       nlohmann::json x0_json = nullptr;
       if (valid_slab && std::isfinite(x0_val)) {
         x0_json = x0_val;
+      }
+      nlohmann::json l0_json = nullptr;
+      if (valid_slab && std::isfinite(l0_val)) {
+        l0_json = l0_val;
       }
 
       points.push_back({
@@ -1393,6 +1911,10 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
           {"native_bin1", static_cast<int>(bins[1])},
           {"native_thickness_mm", t_mm},
           {"native_X0_mm", x0_json},
+          {"native_L0_mm", l0_json},
+          {"native_Ar", ar_val},
+          {"native_Z", z_val},
+          {"native_molar_rho", molar_rho_val},
           {"native_t_over_X0", t_x0},
           {"native_t_over_L0", t_l0},
           {"native_is_vacuum", !valid_slab},
@@ -1403,6 +1925,8 @@ std::string stage13DumpGeometryAndMaterialJSON(const std::string& grid_xy_json) 
         {"volume_id", vol_id},
         {"layer_id", lay_id},
         {"approach_id", app_id},
+        {"sensitive_id", sens_id},
+        {"surface_kind", (app_id == 0 && sens_id >= 1) ? "passive" : "approach"},
         {"z_F_mm", z_F_mm},
         {"native_surface_transform",
          {
@@ -1514,9 +2038,9 @@ def collect_native_extractor_build_paths(
     seen_inc: set[str] = set()
     seen_lib: set[str] = set()
 
-    # 1. Calypso / Athena / AthenaExternals prefixes take top priority.
+    # 1. WorkDir overlay / Calypso / Athena / AthenaExternals prefixes take top priority.
     prefix_roots: list[str] = []
-    for var in ("Calypso_DIR", "Athena_DIR"):
+    for var in ("WorkDir_DIR", "Calypso_DIR", "Athena_DIR"):
         val = env_map.get(var, "").strip()
         if val:
             prefix_roots.append(val)
@@ -1612,7 +2136,12 @@ def compile_native_extractor_lib(
     return so_path
 
 
-def invoke_native_extractor(so_path: Path, grid_xy_json: str) -> dict[str, Any]:
+def invoke_native_extractor(
+    so_path: Path,
+    grid_xy_json: str,
+    *,
+    include_passive_surfaces: bool = False,
+) -> dict[str, Any]:
     """Load the compiled Stage 13 M1 native shared library and invoke the C entrypoint."""
     lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_LOCAL)
     dump_fn = lib.stage13_dump_geometry_material_c
@@ -1627,10 +2156,19 @@ def invoke_native_extractor(so_path: Path, grid_xy_json: str) -> dict[str, Any]:
     free_fn.argtypes = [ctypes.c_void_p]
     free_fn.restype = None
 
+    request_json = grid_xy_json
+    if include_passive_surfaces:
+        request_json = json.dumps(
+            {
+                "grid_xy": json.loads(grid_xy_json),
+                "include_passive_surfaces": True,
+            }
+        )
+
     out_json_ptr = ctypes.c_void_p()
     out_err_ptr = ctypes.c_void_p()
     rc = dump_fn(
-        grid_xy_json.encode("utf-8"),
+        request_json.encode("utf-8"),
         ctypes.byref(out_json_ptr),
         ctypes.byref(out_err_ptr),
     )
@@ -1654,43 +2192,110 @@ def invoke_native_extractor(so_path: Path, grid_xy_json: str) -> dict[str, Any]:
     return json.loads(payload)
 
 
+def _find_persistent_fixed_4st_map(geometry_rotation: bool) -> str | None:
+    """Locate the persistent (pre-gunzip) fixed 4-ST material map archive if available."""
+    env_var = "FASER_ACTS_MATERIAL_MAP" if geometry_rotation else "FASER_ACTS_UNROTATED_MATERIAL_MAP"
+    env_override = os.environ.get(env_var, "").strip()
+    if env_override:
+        try:
+            if Path(env_override).is_file():
+                return str(Path(env_override).resolve())
+        except OSError:
+            pass
+    candidates = (
+        (
+            "FaserActsGeometry/material-maps-alma9-4st-fixed-rotated-rowmajor.json.gz",
+            "FaserActsGeometry/material-maps-alma9-4st-fixed-rotated-rowmajor.json",
+        )
+        if geometry_rotation
+        else (
+            "FaserActsGeometry/material-maps-alma9-4st-fixed.json.gz",
+            "FaserActsGeometry/material-maps-alma9-4st-fixed.json",
+        )
+    )
+    for env_name in ("CALIBPATH", "DATAPATH"):
+        for base in os.environ.get(env_name, "").split(os.pathsep):
+            if not base:
+                continue
+            for rel in candidates:
+                probe = Path(base) / rel
+                try:
+                    if probe.is_file():
+                        return str(probe.resolve())
+                except OSError:
+                    continue
+    return None
+
+
 def _resolve_material_map_for_check(
     geometry_rotation: bool,
     material_source: str,
+    *,
+    use_fixed_4st: bool = False,
 ) -> tuple[str, str, str]:
     """Resolve the active ACTS material map path, its persistent source path, and frame.
 
     Returns ``(resolved_path, source_path, detected_frame)`` where ``source_path``
     preserves the persistent ``.json.gz`` / ``.json`` archive path when
-    ``rotatedMaterialMapPath()`` expands a compressed map into ``/tmp``.
+    ``rotatedMaterialMapPath()`` or ``fixed4StMaterialMapPath()`` expands a compressed
+    map into ``/tmp``.
     """
-    from FaserActsGeometry.RotatedMaterialMap import (  # type: ignore[import-not-found]
-        DEFAULT_CVMFS_ROTATED_MATERIAL_MAP,
-        _findCalibRotatedMaterialMap,
-        rotatedMaterialMapPath,
-        verifyMaterialMapFrame,
-    )
+    import FaserActsGeometry.RotatedMaterialMap as rmm  # type: ignore[import-not-found]
 
     src = (material_source or "").strip()
-    if src == "RotatedInput":
+    if use_fixed_4st and src in ("RotatedInput", "UnrotatedInput"):
+        fixed_resolver = getattr(rmm, "fixed4StMaterialMapPath", None)
+        if not callable(fixed_resolver):
+            raise RuntimeError(
+                "TrackingGeometry.UseFixed4StMaterialMap=True requested, but "
+                "FaserActsGeometry.RotatedMaterialMap.fixed4StMaterialMapPath is unavailable "
+                "(pass --calypso-overlay or an explicit --material-map)."
+            )
+        resolved = fixed_resolver(
+            geometry_rotation=geometry_rotation,
+            material_source=src,
+            require_exists=True,
+        )
+        persistent_source = _find_persistent_fixed_4st_map(geometry_rotation) or resolved
+    elif src == "RotatedInput":
         env_override = os.environ.get("FASER_ACTS_MATERIAL_MAP", "").strip()
         if env_override:
             persistent_source = str(Path(env_override).resolve())
-        elif Path(DEFAULT_CVMFS_ROTATED_MATERIAL_MAP).is_file():
-            persistent_source = DEFAULT_CVMFS_ROTATED_MATERIAL_MAP
+        elif Path(rmm.DEFAULT_CVMFS_ROTATED_MATERIAL_MAP).is_file():
+            persistent_source = rmm.DEFAULT_CVMFS_ROTATED_MATERIAL_MAP
         else:
-            calib_path = _findCalibRotatedMaterialMap()
+            calib_path = rmm._findCalibRotatedMaterialMap()
             persistent_source = (
-                str(Path(calib_path).resolve()) if calib_path else DEFAULT_CVMFS_ROTATED_MATERIAL_MAP
+                str(Path(calib_path).resolve())
+                if calib_path
+                else rmm.DEFAULT_CVMFS_ROTATED_MATERIAL_MAP
             )
-        resolved = rotatedMaterialMapPath("RotatedInput", require_exists=True)
+        resolved = rmm.rotatedMaterialMapPath("RotatedInput", require_exists=True)
+    elif src == "UnrotatedInput":
+        env_override = os.environ.get("FASER_ACTS_UNROTATED_MATERIAL_MAP", "").strip()
+        default_unrot = getattr(
+            rmm,
+            "DEFAULT_CVMFS_UNROTATED_MATERIAL_MAP",
+            str(DEFAULT_UNROTATED_MATERIAL_MAP),
+        )
+        selected = env_override if env_override else str(default_unrot)
+        sel_path = Path(selected)
+        if not sel_path.is_file():
+            raise FileNotFoundError(
+                f"Unrotated ACTS material map not found at '{selected}'."
+            )
+        persistent_source = str(sel_path.resolve())
+        if selected.endswith(".json.gz"):
+            resolved = rmm.rotatedMaterialMapPath(persistent_source, require_exists=True)
+        else:
+            resolved = persistent_source
     elif src == "Input":
         resolved = str(Path("material-maps.json").resolve())
         persistent_source = resolved
     elif src.endswith(".json") or src.endswith(".json.gz"):
         p = Path(src)
         if geometry_rotation or src.endswith(".json.gz"):
-            resolved = rotatedMaterialMapPath(src, require_exists=True)
+            resolved = rmm.rotatedMaterialMapPath(src, require_exists=True)
             persistent_source = str(p.resolve()) if p.is_file() else resolved
         else:
             if not p.is_file():
@@ -1700,13 +2305,71 @@ def _resolve_material_map_for_check(
     else:
         raise ValueError(f"Unsupported MaterialSource for native verification: '{src}'")
 
-    detected_frame = verifyMaterialMapFrame(resolved, geometry_rotation=geometry_rotation)
+    detected_frame = rmm.verifyMaterialMapFrame(resolved, geometry_rotation=geometry_rotation)
     return resolved, persistent_source, detected_frame
+
+
+def verify_overlay_geometry_libs_loaded(
+    overlay_run: Path,
+    loaded_libs: Sequence[str],
+) -> None:
+    """Assert every FaserActsGeometry .so present in overlay_run/lib is loaded from overlay_run/."""
+    overlay_resolved = Path(overlay_run).resolve()
+    overlay_prefix = str(overlay_resolved) + "/"
+    for lib_name in ("libFaserActsGeometryLib.so", "libFaserActsGeometry.so"):
+        overlay_lib = overlay_resolved / "lib" / lib_name
+        if not overlay_lib.is_file():
+            continue
+        expected_resolved = str(overlay_lib.resolve())
+        loaded_matches = [lib for lib in loaded_libs if lib.endswith("/" + lib_name)]
+        if not any(
+            lib.startswith(overlay_prefix) or str(Path(lib).resolve()) == expected_resolved
+            for lib in loaded_matches
+        ):
+            raise RuntimeError(
+                f"Overlay {lib_name} at '{overlay_lib}' was NOT loaded (loaded={loaded_matches})"
+            )
+
+
+def _resolve_output_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    output_dir = Path(args.output_dir).resolve()
+    wafer_out = (
+        Path(args.wafer_output).resolve()
+        if args.wafer_output
+        else output_dir / f"wafer_geometry_{str(args.geometry).replace('-', '')}.json"
+    )
+    mat_check_out = (
+        Path(args.material_check_output).resolve()
+        if args.material_check_output
+        else output_dir / "acts_material_native_check.json"
+    )
+    return wafer_out, mat_check_out
 
 
 def run_athena_dump(args: argparse.Namespace) -> int:
     """Execute the 1-event Athena job, verify all M1 gates, and write frozen JSON outputs."""
-    validate_frame_material_pair(bool(args.geometry_rotation), str(args.material_source))
+    geometry_rotation = bool(args.geometry_rotation)
+    use_fixed_4st = bool(getattr(args, "use_fixed_4st_material_map", False))
+    include_passive = bool(getattr(args, "include_passive_surfaces", False))
+    material_map_arg = getattr(args, "material_map", None)
+    ref_check_path = getattr(args, "reference_check_json", None)
+    overlay_run = getattr(args, "calypso_overlay", None)
+    base_run = getattr(args, "calypso_run", None)
+
+    effective_material_source = resolve_effective_material_source(
+        geometry_rotation=geometry_rotation,
+        material_source=args.material_source,
+        material_map=material_map_arg,
+        use_fixed_4st=use_fixed_4st,
+    )
+    validate_frame_material_pair(geometry_rotation, effective_material_source)
+
+    reference_check_doc: dict[str, Any] | None = None
+    if ref_check_path is not None:
+        ref_path = Path(ref_check_path).resolve()
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"Reference check JSON not found: '{ref_path}'")
+        reference_check_doc = json.loads(ref_path.read_text(encoding="utf-8"))
 
     from AthenaCommon.Configurable import Configurable  # type: ignore[import-not-found]
     from AthenaConfiguration.Enums import BeamType  # type: ignore[import-not-found]
@@ -1734,8 +2397,15 @@ def run_athena_dump(args: argparse.Namespace) -> int:
     flags.Concurrency.NumConcurrentEvents = 1
     setupDetectorsFromList(flags, list(FULL_DETECTORS), toggle_geometry=True)
     flags.Exec.MaxEvents = 1
-    flags.TrackingGeometry.GeometryRotation = bool(args.geometry_rotation)
-    flags.TrackingGeometry.MaterialSource = str(args.material_source)
+    flags.TrackingGeometry.GeometryRotation = geometry_rotation
+    flags.TrackingGeometry.MaterialSource = effective_material_source
+    if flags.hasFlag("TrackingGeometry.UseFixed4StMaterialMap"):
+        flags.TrackingGeometry.UseFixed4StMaterialMap = use_fixed_4st
+    elif use_fixed_4st and material_map_arg is None:
+        raise RuntimeError(
+            "--use-fixed-4st-material-map requested, but active Calypso does not define "
+            "TrackingGeometry.UseFixed4StMaterialMap (pass --calypso-overlay or --material-map)."
+        )
 
     if args.input:
         flags.Input.Files = [str(Path(args.input).resolve())]
@@ -1755,24 +2425,17 @@ def run_athena_dump(args: argparse.Namespace) -> int:
     flags.lock()
 
     resolved_map_path, source_map_path, detected_map_frame = _resolve_material_map_for_check(
-        bool(args.geometry_rotation),
-        str(args.material_source),
+        geometry_rotation,
+        effective_material_source,
+        use_fixed_4st=use_fixed_4st,
     )
     material_json_doc = load_acts_material_json(resolved_map_path)
-    calypso_sha = resolve_calypso_git_sha(Path(args.calypso_source))
+    calypso_sha = resolve_calypso_git_sha(
+        Path(args.calypso_source),
+        tier3_run=Path(overlay_run) if overlay_run else (Path(base_run) if base_run else None),
+    )
     field_meta = inspect_field_map_metadata(Path(args.field_map))
-
-    output_dir = Path(args.output_dir).resolve()
-    wafer_out = (
-        Path(args.wafer_output).resolve()
-        if args.wafer_output
-        else output_dir / f"wafer_geometry_{str(args.geometry).replace('-', '')}.json"
-    )
-    mat_check_out = (
-        Path(args.material_check_output).resolve()
-        if args.material_check_output
-        else output_dir / "acts_material_native_check.json"
-    )
+    wafer_out, mat_check_out = _resolve_output_paths(args)
 
     state: dict[str, Any] = {"done": False, "error": None}
 
@@ -1785,12 +2448,16 @@ def run_athena_dump(args: argparse.Namespace) -> int:
                     return PyAthena.StatusCode.Success
                 try:
                     grid_json = json.dumps([[x, y] for x, y in MATERIAL_TEST_GRID_XY_F_MM])
-                    raw = invoke_native_extractor(native_so_path, grid_json)
+                    raw = invoke_native_extractor(
+                        native_so_path,
+                        grid_json,
+                        include_passive_surfaces=include_passive,
+                    )
 
-                    if bool(raw["geometry_rotation"]) != bool(args.geometry_rotation):
+                    if bool(raw["geometry_rotation"]) != geometry_rotation:
                         raise RuntimeError(
                             f"Live FaserActsTrackingGeometrySvc.geometryRotation()="
-                            f"{raw['geometry_rotation']} != requested {args.geometry_rotation}"
+                            f"{raw['geometry_rotation']} != requested {geometry_rotation}"
                         )
 
                     crosscheck = raw["acts_wafer_crosscheck"]
@@ -1819,14 +2486,19 @@ def run_athena_dump(args: argparse.Namespace) -> int:
                     )
                     loaded_libs = collect_loaded_calypso_libs()
 
+                    if overlay_run is not None:
+                        verify_overlay_geometry_libs_loaded(Path(overlay_run), loaded_libs)
+
                     wafer_doc: dict[str, Any] = {
                         "schema_version": SCHEMA_VERSION,
                         "created_utc": datetime.now(timezone.utc).isoformat(),
                         "geometry": str(args.geometry),
                         "conditions": str(args.conditions),
                         "calypso_git_sha": calypso_sha,
-                        "geometry_rotation": bool(args.geometry_rotation),
-                        "material_source": str(args.material_source),
+                        "geometry_rotation": geometry_rotation,
+                        "use_fixed_4st_material_map": use_fixed_4st,
+                        "include_passive_surfaces": include_passive,
+                        "material_source": effective_material_source,
                         "source_material_map": source_map_path,
                         "resolved_material_map": resolved_map_path,
                         "frame": "physical_faser_F_mm",
@@ -1845,6 +2517,8 @@ def run_athena_dump(args: argparse.Namespace) -> int:
                         "wafers": wafers_sorted,
                         "material_layers": mat_layers_sorted,
                     }
+                    if overlay_run is not None:
+                        wafer_doc["calypso_overlay"] = str(Path(overlay_run).resolve())
 
                     mat_check_doc = build_material_native_check(
                         raw["native_material_surfaces"],
@@ -1852,16 +2526,26 @@ def run_athena_dump(args: argparse.Namespace) -> int:
                         geometry=str(args.geometry),
                         conditions=str(args.conditions),
                         calypso_git_sha=calypso_sha,
-                        geometry_rotation=bool(args.geometry_rotation),
+                        geometry_rotation=geometry_rotation,
                         material_map_path=resolved_map_path,
                         source_material_map_path=source_map_path,
                         material_map_frame=detected_map_frame,
                         tol=float(args.tol),
                         loaded_libs=loaded_libs,
+                        include_passive_surfaces=include_passive,
+                        reference_check_doc=reference_check_doc,
                     )
+                    if overlay_run is not None:
+                        mat_check_doc["calypso_overlay"] = str(Path(overlay_run).resolve())
 
-                    wafer_summary = validate_wafer_geometry(wafer_doc)
-                    mat_summary = validate_material_native_check(mat_check_doc, tol=float(args.tol))
+                    wafer_summary = validate_wafer_geometry(
+                        wafer_doc, include_passive_surfaces=include_passive
+                    )
+                    mat_summary = validate_material_native_check(
+                        mat_check_doc,
+                        tol=float(args.tol),
+                        include_passive_surfaces=include_passive,
+                    )
 
                     atomic_write_json(wafer_out, wafer_doc)
                     atomic_write_json(mat_check_out, mat_check_doc)
@@ -1907,11 +2591,75 @@ def run_athena_dump(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_in_subproc_wrapper(args: argparse.Namespace, forwarded_argv: Sequence[str]) -> int:
+    """Re-exec this script in a subprocess for chained setup.sh and/or overlap log auditing."""
+    base_run: Path | None = Path(args.calypso_run).resolve() if args.calypso_run else None
+    overlay_run: Path | None = Path(args.calypso_overlay).resolve() if args.calypso_overlay else None
+    if overlay_run is not None and base_run is None:
+        base_run = DEFAULT_TIER3_RUN.resolve()
+
+    if base_run is not None and not (base_run / "setup.sh").is_file():
+        raise FileNotFoundError(f"Base Calypso setup.sh not found: '{base_run / 'setup.sh'}'")
+    if overlay_run is not None and not (overlay_run / "setup.sh").is_file():
+        raise FileNotFoundError(f"Calypso overlay setup.sh not found: '{overlay_run / 'setup.sh'}'")
+
+    py_exe = select_subproc_python_executable(base_run, overlay_run)
+    inner_cmd = [
+        py_exe,
+        str(Path(__file__).resolve()),
+        *forwarded_argv,
+        "--_subproc-worker",
+    ]
+    if base_run is not None or overlay_run is not None:
+        shell_cmd = build_chained_env_shell_command(base_run, overlay_run, inner_cmd)
+        proc_cmd = ["bash", "-c", shell_cmd]
+    else:
+        proc_cmd = inner_cmd
+
+    proc = subprocess.run(proc_cmd, check=False, capture_output=True, text=True)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        sys.stdout.flush()
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+
+    if args.assert_zero_overlaps:
+        combined_log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        overlap_res = parse_layer_overlap_errors(combined_log)
+        if proc.returncode != 0:
+            if not overlap_res["zero_overlaps"]:
+                print(
+                    "[stage13_m1] OVERLAP_CHECK (child failed):",
+                    json.dumps(overlap_res, sort_keys=True),
+                    file=sys.stderr,
+                )
+            return int(proc.returncode)
+
+        print("[stage13_m1] OVERLAP_CHECK:", json.dumps(overlap_res, sort_keys=True))
+        _, mat_check_out = _resolve_output_paths(args)
+        if mat_check_out.is_file():
+            doc = json.loads(mat_check_out.read_text(encoding="utf-8"))
+            doc["overlap_check"] = overlap_res
+            if not overlap_res["zero_overlaps"]:
+                doc["all_surfaces_passed"] = False
+            atomic_write_json(mat_check_out, doc)
+        if not overlap_res["zero_overlaps"]:
+            print(
+                f"[stage13_m1] ERROR: --assert-zero-overlaps FAILED: detected "
+                f"{overlap_res['overlap_count']} Acts::LayerArrayCreator overlap error(s).",
+                file=sys.stderr,
+            )
+            return 2
+
+    return int(proc.returncode)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Stage 13 Module M1: Extract 192 FASER SCT/IFT wafers and verify native ACTS "
-            "ISurfaceMaterial::materialSlab() lookups across all 12 approach surfaces."
+            "Stage 13/14 Module M1: Extract 192 FASER SCT/IFT wafers and verify native ACTS "
+            "ISurfaceMaterial::materialSlab() lookups across approach and optional passive surfaces."
         )
     )
     parser.add_argument(
@@ -1955,8 +2703,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--material-source",
-        default="RotatedInput",
-        help="TrackingGeometry.MaterialSource (default: 'RotatedInput')",
+        default=None,
+        help=(
+            "TrackingGeometry.MaterialSource (default: 'RotatedInput' when rotated; "
+            "'UnrotatedInput' when unrotated with --use-fixed-4st-material-map, else CVMFS unrotated)"
+        ),
+    )
+    parser.add_argument(
+        "--material-map",
+        type=Path,
+        default=None,
+        help="Optional explicit material map path (.json or .json.gz), overriding --material-source",
+    )
+    parser.add_argument(
+        "--use-fixed-4st-material-map",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable Stage 14 TrackingGeometry.UseFixed4StMaterialMap flag (default: False for Stage 13 compat)",
+    )
+    parser.add_argument(
+        "--include-passive-surfaces",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Also query all non-zero passive BinnedSurfaceMaterial surfaces "
+            "(vol=4,7,9,11,14|lay=2|sen=1; 425 checks total + exact Pb slab verification)"
+        ),
+    )
+    parser.add_argument(
+        "--reference-check-json",
+        type=Path,
+        default=None,
+        help="Optional reference acts_material_native_check.json for vol=25,27,29 bit-identity check",
+    )
+    parser.add_argument(
+        "--assert-zero-overlaps",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Parse Athena stdout/stderr for Acts::LayerArrayCreator overlap errors and fail if count > 0",
+    )
+    parser.add_argument(
+        "--calypso-run",
+        type=Path,
+        default=None,
+        help="Optional base Calypso run/ dir whose setup.sh is sourced before Athena execution",
+    )
+    parser.add_argument(
+        "--calypso-overlay",
+        type=Path,
+        default=None,
+        help="Optional Calypso WorkDir overlay run/ dir; chains 'source <overlay>/setup.sh' after --calypso-run",
     )
     parser.add_argument(
         "--field-map",
@@ -1982,12 +2778,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1e-6,
         help="Max allowed |t/X0_native - t/X0_json| tolerance (default: 1e-6)",
     )
+    parser.add_argument(
+        "--_subproc-worker",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    needs_wrapper = (
+        args.calypso_run is not None
+        or args.calypso_overlay is not None
+        or bool(args.assert_zero_overlaps)
+    )
+    if needs_wrapper and not args._subproc_worker:
+        forwarded = list(sys.argv[1:]) if argv is None else list(argv)
+        return _run_in_subproc_wrapper(args, forwarded)
     return run_athena_dump(args)
 
 

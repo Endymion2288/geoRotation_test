@@ -66,6 +66,13 @@ DEFAULT_ROTATED_MATERIAL_SOURCE: str = "RotatedInput"
 DEFAULT_UNROTATED_MATERIAL_SOURCE: str = (
     "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
 )
+DEFAULT_FIXED_4ST_UNROTATED_MATERIAL_SOURCE: str = "UnrotatedInput"
+EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA: float = 0.48236
+
+REQUIRED_OVERLAY_LIB_PREFIXES: tuple[str, ...] = (
+    "libFaserActsGeometry",
+    "libFaserActsKalmanFilter",
+)
 
 TIER3_EXPECTED_GIT_SHA: str = "17d5d485789c67ff384141cfd1882231fce3e28f"
 
@@ -135,6 +142,9 @@ SCAN_4ST_ENERGIES_GEV: tuple[float, ...] = (
     3500.0,
     5000.0,
 )
+# Stage 14 4-station full 14-point scan schedule (matches 3-st 10..5000 GeV grid)
+SCAN_4ST_STAGE14_ENERGIES_GEV: tuple[float, ...] = SCAN_3ST_ENERGIES_GEV
+SCAN_4ST_STAGE14_LOW_P_EXTRA_SHARDS_GEV: tuple[float, ...] = (10.0, 15.0, 25.0)
 PRIOR_ABLATION_ENERGIES_GEV: tuple[float, ...] = (10.0, 100.0, 1000.0, 3500.0)
 SCAN_4ST_LOW_P_EXTRA_SHARDS_GEV: tuple[float, ...] = (15.0, 25.0)
 DEFAULT_SHARDS_PER_POINT: int = 4
@@ -370,38 +380,65 @@ def build_gun_dict(
     }
 
 
-def resolve_frame_and_material(
-    frame: str,
-    material_map: str | None = None,
-) -> tuple[bool, str]:
-    """Resolve `(geometry_rotation, material_source)` with fail-fast half-rotated guard."""
-    if frame not in ("rotated", "unrotated"):
-        raise ValueError(f"Unsupported frame {frame!r}; expected 'rotated' or 'unrotated'")
-
-    geometry_rotation = frame == "rotated"
-    override = (material_map or "").strip()
-
+def _validate_material_source_for_frame(geometry_rotation: bool, material_source: str) -> None:
+    """Reject half-rotated `(geometry_rotation, material_source)` combinations."""
+    lower = material_source.lower()
+    has_rotated_token = bool(re.search(r"(?<![a-z])rotated", lower))
+    has_unrotated_token = bool(re.search(r"(?<![a-z])unrotated", lower))
     if geometry_rotation:
-        material_source = override if override else DEFAULT_ROTATED_MATERIAL_SOURCE
-        lower = material_source.lower()
-        has_rotated_token = bool(re.search(r"(?<![a-z])rotated", lower))
-        if material_source == "Input" or (
-            ("material-maps" in lower) and not has_rotated_token
+        if (
+            material_source in ("Input", "UnrotatedInput")
+            or has_unrotated_token
+            or (("material-maps" in lower) and not has_rotated_token)
         ):
             raise ValueError(
                 f"Illegal half-rotated configuration: frame='rotated' (GeometryRotation=True) "
                 f"cannot use unrotated material_source={material_source!r}."
             )
     else:
-        material_source = override if override else DEFAULT_UNROTATED_MATERIAL_SOURCE
-        lower = material_source.lower()
-        has_rotated_token = bool(re.search(r"(?<![a-z])rotated", lower))
         if material_source == "RotatedInput" or has_rotated_token:
             raise ValueError(
                 f"Illegal half-rotated configuration: frame='unrotated' (GeometryRotation=False) "
                 f"cannot use rotated material_source={material_source!r}."
             )
 
+
+def resolve_frame_and_material(
+    frame: str,
+    material_map: str | None = None,
+    *,
+    use_fixed_4st_material_map: bool | None = None,
+    material_map_rot: str | None = None,
+    material_map_unrot: str | None = None,
+) -> tuple[bool, str]:
+    """Resolve `(geometry_rotation, material_source)` with fail-fast half-rotated guard."""
+    if frame not in ("rotated", "unrotated"):
+        raise ValueError(f"Unsupported frame {frame!r}; expected 'rotated' or 'unrotated'")
+
+    geometry_rotation = frame == "rotated"
+    override_generic = (material_map or "").strip()
+    override_rot = (material_map_rot or "").strip()
+    override_unrot = (material_map_unrot or "").strip()
+
+    # Validate explicit frame-specific overrides up front so typos fail fast on either pass
+    if override_rot:
+        _validate_material_source_for_frame(True, override_rot)
+    if override_unrot:
+        _validate_material_source_for_frame(False, override_unrot)
+
+    if geometry_rotation:
+        override = override_generic or override_rot
+        material_source = override if override else DEFAULT_ROTATED_MATERIAL_SOURCE
+    else:
+        override = override_generic or override_unrot
+        if override:
+            material_source = override
+        elif use_fixed_4st_material_map is True:
+            material_source = DEFAULT_FIXED_4ST_UNROTATED_MATERIAL_SOURCE
+        else:
+            material_source = DEFAULT_UNROTATED_MATERIAL_SOURCE
+
+    _validate_material_source_for_frame(geometry_rotation, material_source)
     return geometry_rotation, material_source
 
 
@@ -793,6 +830,179 @@ def assert_tier3_default_flags(configFlags: Any) -> dict[str, Any]:
     return snapshot
 
 
+def _flag_exists(configFlags: Any, flag_path: str) -> bool:
+    has_flag = getattr(configFlags, "hasFlag", None)
+    if callable(has_flag):
+        if not has_flag(flag_path):
+            return False
+    cur = configFlags
+    for part in flag_path.split("."):
+        if not hasattr(cur, part):
+            return False
+        cur = getattr(cur, part)
+    return True
+
+
+def apply_stage14_overlay_flags(
+    configFlags: Any,
+    *,
+    use_fixed_4st_material_map: bool | None = None,
+    strip_ift_in_refit: bool | None = None,
+    seed_bfield_4st: float | None = None,
+) -> dict[str, Any]:
+    """Apply and verify optional Stage 14 overlay ConfigFlags while preserving Stage 13 parity.
+
+    When all three CLI options are `None`, no Stage 14 flags are required or mutated
+    (exact Stage 13 backward compatibility). When `--use-fixed-4st-material-map` is
+    `True`, verifies the overlay flags exist, sets `TrackingGeometry.UseFixed4StMaterialMap = True`,
+    sets `FaserActs.StripIFTInRefit = False` (or the explicit CLI override), and sets
+    or verifies `FaserActs.SeedBField4StTesla`.
+    """
+    if seed_bfield_4st is not None:
+        b4 = float(seed_bfield_4st)
+        if not (math.isfinite(b4) and b4 > 0.0):
+            raise ValueError(f"--seed-bfield-4st must be finite and positive, got {seed_bfield_4st!r}")
+
+    if use_fixed_4st_material_map is True:
+        for req_flag in (
+            "TrackingGeometry.UseFixed4StMaterialMap",
+            "FaserActs.StripIFTInRefit",
+            "FaserActs.SeedBField4StTesla",
+        ):
+            if not _flag_exists(configFlags, req_flag):
+                raise RuntimeError(
+                    f"Stage 14 flag {req_flag!r} is missing on ConfigFlags; "
+                    "is CALYPSO_OVERLAY_RUN sourced?"
+                )
+        configFlags.TrackingGeometry.UseFixed4StMaterialMap = True
+        eff_strip = False if strip_ift_in_refit is None else bool(strip_ift_in_refit)
+        configFlags.FaserActs.StripIFTInRefit = eff_strip
+        if seed_bfield_4st is not None:
+            configFlags.FaserActs.SeedBField4StTesla = float(seed_bfield_4st)
+        else:
+            actual_b4 = float(configFlags.FaserActs.SeedBField4StTesla)
+            if not math.isclose(
+                actual_b4,
+                EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            ):
+                raise RuntimeError(
+                    "Stage 14 default FaserActs.SeedBField4StTesla mismatch: "
+                    f"actual={actual_b4!r} != expected={EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA!r}"
+                )
+    else:
+        if use_fixed_4st_material_map is False:
+            if _flag_exists(configFlags, "TrackingGeometry.UseFixed4StMaterialMap"):
+                configFlags.TrackingGeometry.UseFixed4StMaterialMap = False
+        if strip_ift_in_refit is not None:
+            if not _flag_exists(configFlags, "FaserActs.StripIFTInRefit"):
+                raise RuntimeError(
+                    "Stage 14 flag 'FaserActs.StripIFTInRefit' is missing on ConfigFlags; "
+                    "is CALYPSO_OVERLAY_RUN sourced?"
+                )
+            configFlags.FaserActs.StripIFTInRefit = bool(strip_ift_in_refit)
+        if seed_bfield_4st is not None:
+            if not _flag_exists(configFlags, "FaserActs.SeedBField4StTesla"):
+                raise RuntimeError(
+                    "Stage 14 flag 'FaserActs.SeedBField4StTesla' is missing on ConfigFlags; "
+                    "is CALYPSO_OVERLAY_RUN sourced?"
+                )
+            configFlags.FaserActs.SeedBField4StTesla = float(seed_bfield_4st)
+
+    snapshot: dict[str, Any] = {}
+    if _flag_exists(configFlags, "TrackingGeometry.UseFixed4StMaterialMap"):
+        snapshot["TrackingGeometry.UseFixed4StMaterialMap"] = bool(
+            configFlags.TrackingGeometry.UseFixed4StMaterialMap
+        )
+    if _flag_exists(configFlags, "FaserActs.StripIFTInRefit"):
+        snapshot["FaserActs.StripIFTInRefit"] = bool(configFlags.FaserActs.StripIFTInRefit)
+    if _flag_exists(configFlags, "FaserActs.SeedBField4StTesla"):
+        snapshot["FaserActs.SeedBField4StTesla"] = float(configFlags.FaserActs.SeedBField4StTesla)
+    return snapshot
+
+
+def _is_path_under_dir(path_str: str, raw_dir: str, real_dir: str) -> bool:
+    raw_prefix = raw_dir.rstrip("/") + "/"
+    real_prefix = real_dir.rstrip("/") + "/"
+    if path_str.startswith(raw_prefix) or path_str.startswith(real_prefix):
+        return True
+    try:
+        rp = os.path.realpath(path_str)
+    except OSError:
+        return False
+    return rp.startswith(real_prefix)
+
+
+def assert_overlay_libs_loaded(
+    loaded_libs: Sequence[str],
+    *,
+    overlay_run: str | None = None,
+    require_overlay: bool | None = None,
+    required_prefixes: Sequence[str] = REQUIRED_OVERLAY_LIB_PREFIXES,
+) -> dict[str, Any]:
+    """Assert required tracking shared libraries resolved from `CALYPSO_OVERLAY_RUN`.
+
+    Active when `REQUIRE_CALYPSO_OVERLAY=1` (or `require_overlay=True`). No-op when
+    unset/False so Stage 13 runs remain 100% backward-compatible.
+    """
+    req = (
+        os.environ.get("REQUIRE_CALYPSO_OVERLAY", "").strip() == "1"
+        if require_overlay is None
+        else bool(require_overlay)
+    )
+    ov_dir = (
+        os.environ.get("CALYPSO_OVERLAY_RUN", "").strip()
+        if overlay_run is None
+        else str(overlay_run).strip()
+    )
+    if not req:
+        return {
+            "required": False,
+            "overlay_run": ov_dir,
+            "verified": False,
+            "matched_libs": [],
+        }
+    if not ov_dir:
+        raise RuntimeError(
+            "REQUIRE_CALYPSO_OVERLAY=1 is set, but CALYPSO_OVERLAY_RUN is empty."
+        )
+
+    real_ov_dir = os.path.realpath(ov_dir)
+    matched: list[str] = []
+    problems: list[str] = []
+
+    for prefix in required_prefixes:
+        hits = [p for p in loaded_libs if os.path.basename(p).startswith(prefix)]
+        if not hits:
+            problems.append(f"{prefix}: not found in loaded_libs")
+            continue
+        in_overlay = [p for p in hits if _is_path_under_dir(p, ov_dir, real_ov_dir)]
+        outside = [p for p in hits if not _is_path_under_dir(p, ov_dir, real_ov_dir)]
+        if not in_overlay:
+            problems.append(
+                f"{prefix}: loaded only outside CALYPSO_OVERLAY_RUN ({ov_dir}): {outside}"
+            )
+        elif outside:
+            problems.append(
+                f"{prefix}: mixed overlay and non-overlay loads: in={in_overlay}, out={outside}"
+            )
+        else:
+            matched.extend(in_overlay)
+
+    if problems:
+        raise RuntimeError(
+            "Runtime CALYPSO_OVERLAY_RUN library verification failed: " + "; ".join(problems)
+        )
+
+    return {
+        "required": True,
+        "overlay_run": ov_dir,
+        "verified": True,
+        "matched_libs": sorted(set(matched)),
+    }
+
+
 def select_primary_muon(
     particles: Sequence[Mapping[str, Any]],
 ) -> Mapping[str, Any] | None:
@@ -1073,6 +1283,26 @@ def _configure_stage13_ckf_arm(
         float(arm_spec["seed_covariance_scale"]),
     )
 
+    stage14_applied: dict[str, Any] = {}
+    if _flag_exists(configFlags, "FaserActs.SeedBField4StTesla") and hasattr(
+        track_seed, "SeedBField4StTesla"
+    ):
+        _assert_close(
+            f"{arm_id}.TrackSeed.SeedBField4StTesla",
+            float(track_seed.SeedBField4StTesla),
+            float(configFlags.FaserActs.SeedBField4StTesla),
+        )
+        stage14_applied["SeedBField4StTesla"] = float(track_seed.SeedBField4StTesla)
+    if _flag_exists(configFlags, "FaserActs.StripIFTInRefit") and hasattr(
+        fitter, "StripIFTInRefit"
+    ):
+        if bool(fitter.StripIFTInRefit) is not bool(configFlags.FaserActs.StripIFTInRefit):
+            raise RuntimeError(
+                f"{arm_id}.KalmanFitterTool1.StripIFTInRefit={fitter.StripIFTInRefit!r} "
+                f"!= flag {configFlags.FaserActs.StripIFTInRefit!r}"
+            )
+        stage14_applied["StripIFTInRefit"] = bool(fitter.StripIFTInRefit)
+
     acc.merge(ckf_acc)
 
     applied_record: dict[str, Any] = {
@@ -1105,6 +1335,8 @@ def _configure_stage13_ckf_arm(
         "ckf_summary_root": str(arm_paths["ckf_summary_root"]),
         "ckf1_summary_root": str(arm_paths["ckf1_summary_root"]),
     }
+    if stage14_applied:
+        applied_record.update(stage14_applied)
     return ckf_alg, applied_record
 
 
@@ -1499,9 +1731,18 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    use_fixed_4st_material_map = getattr(args, "use_fixed_4st_material_map", None)
+    strip_ift_in_refit = getattr(args, "strip_ift_in_refit", None)
+    seed_bfield_4st = getattr(args, "seed_bfield_4st", None)
+    material_map_rot = getattr(args, "material_map_rot", "")
+    material_map_unrot = getattr(args, "material_map_unrot", "")
+
     geometry_rotation, material_source = resolve_frame_and_material(
         args.frame,
         args.material_map,
+        use_fixed_4st_material_map=use_fixed_4st_material_map,
+        material_map_rot=material_map_rot,
+        material_map_unrot=material_map_unrot,
     )
     selected_arms = (
         [tok.strip() for tok in args.arms.split(",") if tok.strip()]
@@ -1569,6 +1810,12 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
 
     configFlags.TrackingGeometry.GeometryRotation = geometry_rotation
     configFlags.TrackingGeometry.MaterialSource = material_source
+    stage14_flags_snapshot = apply_stage14_overlay_flags(
+        configFlags,
+        use_fixed_4st_material_map=use_fixed_4st_material_map,
+        strip_ift_in_refit=strip_ift_in_refit,
+        seed_bfield_4st=seed_bfield_4st,
+    )
     configFlags.Input.Files = [str(in_path)]
     configFlags.lock()
 
@@ -1665,10 +1912,25 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         "default_flags_snapshot": default_flags_snapshot,
         "arms": applied_arms,
     }
+    if stage14_flags_snapshot:
+        pre_run_payload["stage14_flags_snapshot"] = stage14_flags_snapshot
     emit_effective_config_log(pre_run_payload)
 
     sc = acc.run(maxEvents=events)
     loaded_libs = collect_loaded_libs()
+    overlay_lib_error: str | None = None
+    overlay_lib_check: dict[str, Any]
+    try:
+        overlay_lib_check = assert_overlay_libs_loaded(loaded_libs)
+    except RuntimeError as exc:
+        overlay_lib_error = str(exc)
+        overlay_lib_check = {
+            "required": True,
+            "overlay_run": os.environ.get("CALYPSO_OVERLAY_RUN", "").strip(),
+            "verified": False,
+            "error": overlay_lib_error,
+            "matched_libs": [],
+        }
 
     missing_outputs = [
         str(p) for p in expected_root_files if (not p.is_file() or p.stat().st_size == 0)
@@ -1676,7 +1938,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     if write_truth_gun and (not truth_gun_path.is_file() or truth_gun_path.stat().st_size == 0):
         missing_outputs.append(str(truth_gun_path))
 
-    success = bool(sc.isSuccess()) and (len(missing_outputs) == 0)
+    success = bool(sc.isSuccess()) and (len(missing_outputs) == 0) and (overlay_lib_error is None)
     meta = {
         **pre_run_payload,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1691,12 +1953,13 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         "truth_gun_entries": len(truth_records) if write_truth_gun else None,
         "missing_outputs": missing_outputs,
         "loaded_libs": loaded_libs,
+        "overlay_lib_check": overlay_lib_check,
     }
     atomic_write_json(meta_path, meta)
     if not success:
         print(
             f"ERROR: Stage 13 reconstruct failed (isSuccess={sc.isSuccess()}, "
-            f"missing_outputs={missing_outputs})",
+            f"missing_outputs={missing_outputs}, overlay_lib_error={overlay_lib_error})",
             file=sys.stderr,
             flush=True,
         )
@@ -1781,6 +2044,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--material-map",
         default="",
         help="Optional explicit ACTS material map path (guarded against half-rotated mismatch).",
+    )
+    p_rec.add_argument(
+        "--use-fixed-4st-material-map",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stage 14 overlay toggle for TrackingGeometry.UseFixed4StMaterialMap (default: None = Stage 13 behavior).",
+    )
+    p_rec.add_argument(
+        "--strip-ift-in-refit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stage 14 overlay toggle for FaserActs.StripIFTInRefit (default: None; False when --use-fixed-4st-material-map).",
+    )
+    p_rec.add_argument(
+        "--seed-bfield-4st",
+        type=float,
+        default=None,
+        help="Stage 14 overlay override for FaserActs.SeedBField4StTesla [T] (default: None).",
+    )
+    p_rec.add_argument(
+        "--material-map-rot",
+        default="",
+        help="Optional rotated-frame ACTS material map path or 'RotatedInput' (frame-parity checked).",
+    )
+    p_rec.add_argument(
+        "--material-map-unrot",
+        default="",
+        help="Optional unrotated-frame ACTS material map path or 'UnrotatedInput' (frame-parity checked).",
     )
     p_rec.add_argument(
         "--always-write-truth-gun",
