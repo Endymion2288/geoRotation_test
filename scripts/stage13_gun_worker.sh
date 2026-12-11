@@ -77,6 +77,7 @@ optional_defaults = {
     "calypso_overlay_run": "",
     "require_calypso_overlay": "",
     "use_fixed_4st_material_map": "",
+    "use_complete_fasernu04_material_map": "",
     "strip_ift_in_refit": "",
     "seed_bfield_4st": "",
     "material_map_rot": "",
@@ -357,12 +358,17 @@ WALL_DIGI="$STEP_WALL"
 # Immediately delete large intermediate HITS file on local scratch
 rm -f "$HITS_FILE"
 
-# Optional Stage 14 overlay reconstruction flags (empty when running Stage 13 tasks)
+# Optional Stage 14/15 overlay reconstruction flags (empty when running Stage 13 tasks)
 STAGE14_RECO_FLAGS=()
 if [[ "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "1" || "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "true" ]]; then
     STAGE14_RECO_FLAGS+=(--use-fixed-4st-material-map)
 elif [[ "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "0" || "${USE_FIXED_4ST_MATERIAL_MAP:-}" == "false" ]]; then
     STAGE14_RECO_FLAGS+=(--no-use-fixed-4st-material-map)
+fi
+if [[ "${USE_COMPLETE_FASERNU04_MATERIAL_MAP:-}" == "1" || "${USE_COMPLETE_FASERNU04_MATERIAL_MAP:-}" == "true" ]]; then
+    STAGE14_RECO_FLAGS+=(--use-complete-fasernu04-material-map)
+elif [[ "${USE_COMPLETE_FASERNU04_MATERIAL_MAP:-}" == "0" || "${USE_COMPLETE_FASERNU04_MATERIAL_MAP:-}" == "false" ]]; then
+    STAGE14_RECO_FLAGS+=(--no-use-complete-fasernu04-material-map)
 fi
 if [[ "${STRIP_IFT_IN_REFIT:-}" == "1" || "${STRIP_IFT_IN_REFIT:-}" == "true" ]]; then
     STAGE14_RECO_FLAGS+=(--strip-ift-in-refit)
@@ -603,6 +609,9 @@ for tag, fname in (("rotated", "reco_rot_meta.json"), ("unrotated", "reco_unrot_
                         "frame",
                         "geometry_rotation",
                         "material_source",
+                        "resolved_material_map",
+                        "use_complete_fasernu04_material_map",
+                        "material_map_profile",
                         "scan_mode",
                         "include_prior_ablation",
                         "default_flags_snapshot",

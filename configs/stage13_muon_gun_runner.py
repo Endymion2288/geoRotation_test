@@ -67,6 +67,7 @@ DEFAULT_UNROTATED_MATERIAL_SOURCE: str = (
     "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
 )
 DEFAULT_FIXED_4ST_UNROTATED_MATERIAL_SOURCE: str = "UnrotatedInput"
+COMPLETE_FASERNU04_MATERIAL_TOKEN: str = "material-maps-fasernu04-complete"
 EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA: float = 0.48236
 
 REQUIRED_OVERLAY_LIB_PREFIXES: tuple[str, ...] = (
@@ -408,6 +409,7 @@ def resolve_frame_and_material(
     material_map: str | None = None,
     *,
     use_fixed_4st_material_map: bool | None = None,
+    use_complete_fasernu04_material_map: bool | None = None,
     material_map_rot: str | None = None,
     material_map_unrot: str | None = None,
 ) -> tuple[bool, str]:
@@ -433,7 +435,7 @@ def resolve_frame_and_material(
         override = override_generic or override_unrot
         if override:
             material_source = override
-        elif use_fixed_4st_material_map is True:
+        elif use_complete_fasernu04_material_map is True or use_fixed_4st_material_map is True:
             material_source = DEFAULT_FIXED_4ST_UNROTATED_MATERIAL_SOURCE
         else:
             material_source = DEFAULT_UNROTATED_MATERIAL_SOURCE
@@ -847,34 +849,40 @@ def apply_stage14_overlay_flags(
     configFlags: Any,
     *,
     use_fixed_4st_material_map: bool | None = None,
+    use_complete_fasernu04_material_map: bool | None = None,
     strip_ift_in_refit: bool | None = None,
     seed_bfield_4st: float | None = None,
 ) -> dict[str, Any]:
-    """Apply and verify optional Stage 14 overlay ConfigFlags while preserving Stage 13 parity.
+    """Apply and verify optional Stage 14/15 overlay ConfigFlags while preserving Stage 13 parity.
 
-    When all three CLI options are `None`, no Stage 14 flags are required or mutated
-    (exact Stage 13 backward compatibility). When `--use-fixed-4st-material-map` is
-    `True`, verifies the overlay flags exist, sets `TrackingGeometry.UseFixed4StMaterialMap = True`,
-    sets `FaserActs.StripIFTInRefit = False` (or the explicit CLI override), and sets
-    or verifies `FaserActs.SeedBField4StTesla`.
+    When all CLI options are `None`, no overlay flags are required or mutated
+    (exact Stage 13/14 backward compatibility). When `--use-complete-fasernu04-material-map`
+    is `True`, verifies Stage 15 + Stage 14 overlay flags exist, sets
+    `TrackingGeometry.UseCompleteFASERNU04MaterialMap = True`, sets
+    `FaserActs.StripIFTInRefit = False` (or explicit override), and sets or verifies
+    `FaserActs.SeedBField4StTesla`. When `--use-fixed-4st-material-map` is `True`
+    (without complete FASERNU-04), preserves exact Stage 14 behavior.
     """
     if seed_bfield_4st is not None:
         b4 = float(seed_bfield_4st)
         if not (math.isfinite(b4) and b4 > 0.0):
             raise ValueError(f"--seed-bfield-4st must be finite and positive, got {seed_bfield_4st!r}")
 
-    if use_fixed_4st_material_map is True:
+    if use_complete_fasernu04_material_map is True:
         for req_flag in (
+            "TrackingGeometry.UseCompleteFASERNU04MaterialMap",
             "TrackingGeometry.UseFixed4StMaterialMap",
             "FaserActs.StripIFTInRefit",
             "FaserActs.SeedBField4StTesla",
         ):
             if not _flag_exists(configFlags, req_flag):
                 raise RuntimeError(
-                    f"Stage 14 flag {req_flag!r} is missing on ConfigFlags; "
+                    f"Stage 15 flag {req_flag!r} is missing on ConfigFlags; "
                     "is CALYPSO_OVERLAY_RUN sourced?"
                 )
-        configFlags.TrackingGeometry.UseFixed4StMaterialMap = True
+        configFlags.TrackingGeometry.UseCompleteFASERNU04MaterialMap = True
+        if use_fixed_4st_material_map is not None:
+            configFlags.TrackingGeometry.UseFixed4StMaterialMap = bool(use_fixed_4st_material_map)
         eff_strip = False if strip_ift_in_refit is None else bool(strip_ift_in_refit)
         configFlags.FaserActs.StripIFTInRefit = eff_strip
         if seed_bfield_4st is not None:
@@ -888,29 +896,66 @@ def apply_stage14_overlay_flags(
                 abs_tol=1e-12,
             ):
                 raise RuntimeError(
-                    "Stage 14 default FaserActs.SeedBField4StTesla mismatch: "
+                    "Stage 15 default FaserActs.SeedBField4StTesla mismatch: "
                     f"actual={actual_b4!r} != expected={EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA!r}"
                 )
     else:
-        if use_fixed_4st_material_map is False:
-            if _flag_exists(configFlags, "TrackingGeometry.UseFixed4StMaterialMap"):
-                configFlags.TrackingGeometry.UseFixed4StMaterialMap = False
-        if strip_ift_in_refit is not None:
-            if not _flag_exists(configFlags, "FaserActs.StripIFTInRefit"):
-                raise RuntimeError(
-                    "Stage 14 flag 'FaserActs.StripIFTInRefit' is missing on ConfigFlags; "
-                    "is CALYPSO_OVERLAY_RUN sourced?"
-                )
-            configFlags.FaserActs.StripIFTInRefit = bool(strip_ift_in_refit)
-        if seed_bfield_4st is not None:
-            if not _flag_exists(configFlags, "FaserActs.SeedBField4StTesla"):
-                raise RuntimeError(
-                    "Stage 14 flag 'FaserActs.SeedBField4StTesla' is missing on ConfigFlags; "
-                    "is CALYPSO_OVERLAY_RUN sourced?"
-                )
-            configFlags.FaserActs.SeedBField4StTesla = float(seed_bfield_4st)
+        if use_complete_fasernu04_material_map is False:
+            if _flag_exists(configFlags, "TrackingGeometry.UseCompleteFASERNU04MaterialMap"):
+                configFlags.TrackingGeometry.UseCompleteFASERNU04MaterialMap = False
+
+        if use_fixed_4st_material_map is True:
+            for req_flag in (
+                "TrackingGeometry.UseFixed4StMaterialMap",
+                "FaserActs.StripIFTInRefit",
+                "FaserActs.SeedBField4StTesla",
+            ):
+                if not _flag_exists(configFlags, req_flag):
+                    raise RuntimeError(
+                        f"Stage 14 flag {req_flag!r} is missing on ConfigFlags; "
+                        "is CALYPSO_OVERLAY_RUN sourced?"
+                    )
+            configFlags.TrackingGeometry.UseFixed4StMaterialMap = True
+            eff_strip = False if strip_ift_in_refit is None else bool(strip_ift_in_refit)
+            configFlags.FaserActs.StripIFTInRefit = eff_strip
+            if seed_bfield_4st is not None:
+                configFlags.FaserActs.SeedBField4StTesla = float(seed_bfield_4st)
+            else:
+                actual_b4 = float(configFlags.FaserActs.SeedBField4StTesla)
+                if not math.isclose(
+                    actual_b4,
+                    EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA,
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                ):
+                    raise RuntimeError(
+                        "Stage 14 default FaserActs.SeedBField4StTesla mismatch: "
+                        f"actual={actual_b4!r} != expected={EXPECTED_STAGE14_SEED_BFIELD_4ST_TESLA!r}"
+                    )
+        else:
+            if use_fixed_4st_material_map is False:
+                if _flag_exists(configFlags, "TrackingGeometry.UseFixed4StMaterialMap"):
+                    configFlags.TrackingGeometry.UseFixed4StMaterialMap = False
+            if strip_ift_in_refit is not None:
+                if not _flag_exists(configFlags, "FaserActs.StripIFTInRefit"):
+                    raise RuntimeError(
+                        "Stage 14 flag 'FaserActs.StripIFTInRefit' is missing on ConfigFlags; "
+                        "is CALYPSO_OVERLAY_RUN sourced?"
+                    )
+                configFlags.FaserActs.StripIFTInRefit = bool(strip_ift_in_refit)
+            if seed_bfield_4st is not None:
+                if not _flag_exists(configFlags, "FaserActs.SeedBField4StTesla"):
+                    raise RuntimeError(
+                        "Stage 14 flag 'FaserActs.SeedBField4StTesla' is missing on ConfigFlags; "
+                        "is CALYPSO_OVERLAY_RUN sourced?"
+                    )
+                configFlags.FaserActs.SeedBField4StTesla = float(seed_bfield_4st)
 
     snapshot: dict[str, Any] = {}
+    if _flag_exists(configFlags, "TrackingGeometry.UseCompleteFASERNU04MaterialMap"):
+        snapshot["TrackingGeometry.UseCompleteFASERNU04MaterialMap"] = bool(
+            configFlags.TrackingGeometry.UseCompleteFASERNU04MaterialMap
+        )
     if _flag_exists(configFlags, "TrackingGeometry.UseFixed4StMaterialMap"):
         snapshot["TrackingGeometry.UseFixed4StMaterialMap"] = bool(
             configFlags.TrackingGeometry.UseFixed4StMaterialMap
@@ -920,6 +965,68 @@ def apply_stage14_overlay_flags(
     if _flag_exists(configFlags, "FaserActs.SeedBField4StTesla"):
         snapshot["FaserActs.SeedBField4StTesla"] = float(configFlags.FaserActs.SeedBField4StTesla)
     return snapshot
+
+
+def extract_resolved_material_map(acc: Any) -> str:
+    """Return `FaserActsTrackingGeometrySvc.MaterialMapInputFile` from a ComponentAccumulator."""
+    get_svc = getattr(acc, "getService", None)
+    if not callable(get_svc):
+        return ""
+    try:
+        svc = get_svc("FaserActsTrackingGeometrySvc")
+    except Exception:
+        return ""
+    return str(getattr(svc, "MaterialMapInputFile", "") or "").strip()
+
+
+def verify_effective_material_map_resolution(
+    *,
+    resolved_material_map: str,
+    material_source: str,
+    geometry_rotation: bool | None = None,
+    use_complete_fasernu04_material_map: bool | None = None,
+) -> dict[str, Any]:
+    """Fail-fast check asserting Stage 15 complete FASERNU-04 material map & frame resolved.
+
+    Inspects `Path(resolved).name` (basename ONLY — never parent directory names, because
+    `_expandGzipMaterialMap` uses a `faser_rotated_material_*` temp directory for both frames).
+    """
+    resolved = str(resolved_material_map or "").strip()
+    basename = Path(resolved).name if resolved else ""
+    basename_lower = basename.lower()
+    required = use_complete_fasernu04_material_map is True
+    if required:
+        if not resolved:
+            raise RuntimeError(
+                "Stage 15 --use-complete-fasernu04-material-map is enabled, but "
+                "FaserActsTrackingGeometrySvc.MaterialMapInputFile is empty "
+                f"(material_source={material_source!r})."
+            )
+        if COMPLETE_FASERNU04_MATERIAL_TOKEN not in basename:
+            raise RuntimeError(
+                "Stage 15 --use-complete-fasernu04-material-map requires resolved material map "
+                f"basename containing {COMPLETE_FASERNU04_MATERIAL_TOKEN!r}, got basename={basename!r} "
+                f"(full path={resolved!r}, material_source={material_source!r})."
+            )
+        if geometry_rotation is True and "rotated-rowmajor" not in basename_lower:
+            raise RuntimeError(
+                "Stage 15 rotated frame (GeometryRotation=True) requires resolved complete "
+                f"material map basename containing 'rotated-rowmajor', got basename={basename!r} "
+                f"(full path={resolved!r}, material_source={material_source!r})."
+            )
+        if geometry_rotation is False and "rotated" in basename_lower:
+            raise RuntimeError(
+                "Stage 15 unrotated frame (GeometryRotation=False) forbids 'rotated' in resolved "
+                f"complete material map basename, got basename={basename!r} "
+                f"(full path={resolved!r}, material_source={material_source!r})."
+            )
+    return {
+        "required_token": COMPLETE_FASERNU04_MATERIAL_TOKEN if required else "",
+        "geometry_rotation": geometry_rotation,
+        "resolved_material_map": resolved,
+        "resolved_basename": basename,
+        "verified": (COMPLETE_FASERNU04_MATERIAL_TOKEN in basename) if required else bool(resolved),
+    }
 
 
 def _is_path_under_dir(path_str: str, raw_dir: str, real_dir: str) -> bool:
@@ -1732,6 +1839,9 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     use_fixed_4st_material_map = getattr(args, "use_fixed_4st_material_map", None)
+    use_complete_fasernu04_material_map = getattr(
+        args, "use_complete_fasernu04_material_map", None
+    )
     strip_ift_in_refit = getattr(args, "strip_ift_in_refit", None)
     seed_bfield_4st = getattr(args, "seed_bfield_4st", None)
     material_map_rot = getattr(args, "material_map_rot", "")
@@ -1741,6 +1851,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         args.frame,
         args.material_map,
         use_fixed_4st_material_map=use_fixed_4st_material_map,
+        use_complete_fasernu04_material_map=use_complete_fasernu04_material_map,
         material_map_rot=material_map_rot,
         material_map_unrot=material_map_unrot,
     )
@@ -1813,6 +1924,7 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
     stage14_flags_snapshot = apply_stage14_overlay_flags(
         configFlags,
         use_fixed_4st_material_map=use_fixed_4st_material_map,
+        use_complete_fasernu04_material_map=use_complete_fasernu04_material_map,
         strip_ift_in_refit=strip_ift_in_refit,
         seed_bfield_4st=seed_bfield_4st,
     )
@@ -1897,6 +2009,14 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
 
         acc.addEventAlgo(TruthGunExtractAlg(skip_events=skip))
 
+    resolved_material_map = extract_resolved_material_map(acc)
+    mat_resolution = verify_effective_material_map_resolution(
+        resolved_material_map=resolved_material_map,
+        material_source=material_source,
+        geometry_rotation=geometry_rotation,
+        use_complete_fasernu04_material_map=use_complete_fasernu04_material_map,
+    )
+
     calypso_sha = detect_calypso_git_sha(args.calypso_git_sha, args.calypso_source)
     pre_run_payload = {
         "schema_version": SCHEMA_VERSION,
@@ -1912,9 +2032,32 @@ def cmd_reconstruct(args: argparse.Namespace) -> int:
         "default_flags_snapshot": default_flags_snapshot,
         "arms": applied_arms,
     }
+    if resolved_material_map:
+        pre_run_payload["resolved_material_map"] = resolved_material_map
+    if use_complete_fasernu04_material_map is not None:
+        pre_run_payload["use_complete_fasernu04_material_map"] = bool(
+            use_complete_fasernu04_material_map
+        )
+    if use_complete_fasernu04_material_map is True:
+        pre_run_payload["material_map_profile"] = "complete_fasernu04"
     if stage14_flags_snapshot:
         pre_run_payload["stage14_flags_snapshot"] = stage14_flags_snapshot
-    emit_effective_config_log(pre_run_payload)
+    eff_line = emit_effective_config_log(pre_run_payload)
+    if use_complete_fasernu04_material_map is True:
+        resolved_base = mat_resolution["resolved_basename"]
+        if COMPLETE_FASERNU04_MATERIAL_TOKEN not in eff_line or resolved_base not in eff_line:
+            raise RuntimeError(
+                f"Effective config log missing required resolved map basename {resolved_base!r}: "
+                f"{eff_line}"
+            )
+        if geometry_rotation and "rotated-rowmajor" not in resolved_base.lower():
+            raise RuntimeError(
+                f"Effective config log rotated frame mismatch on {resolved_base!r}: {eff_line}"
+            )
+        if (not geometry_rotation) and "rotated" in resolved_base.lower():
+            raise RuntimeError(
+                f"Effective config log unrotated frame mismatch on {resolved_base!r}: {eff_line}"
+            )
 
     sc = acc.run(maxEvents=events)
     loaded_libs = collect_loaded_libs()
@@ -2050,6 +2193,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Stage 14 overlay toggle for TrackingGeometry.UseFixed4StMaterialMap (default: None = Stage 13 behavior).",
+    )
+    p_rec.add_argument(
+        "--use-complete-fasernu04-material-map",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Stage 15 overlay toggle for TrackingGeometry.UseCompleteFASERNU04MaterialMap "
+            "(default: None = preserve Stage 13/14 behavior)."
+        ),
     )
     p_rec.add_argument(
         "--strip-ift-in-refit",

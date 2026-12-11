@@ -1,10 +1,10 @@
-// Stage 13 Module M2: Exact 5-Level Gluckstern / Billoir / GBL Cramér–Rao
+// Stage 13/14/15 Exact 5-Level Gluckstern / Billoir / GBL Cramér–Rao
 // Lower Bound (CRLB) & Huber–White Misspecified-KF Sandwich Physics Engine.
 //
 // [THEORETICAL BOUND] / [ANALYTICAL REFERENCE]
 // Independent of Calypso tracking; reads FaserFieldTable_v2.root,
-// wafer_geometry_FASERNU04.json (M1), material-maps-alma9-rotated-rowmajor.json.gz,
-// and g4_material_raytrace.json directly.
+// wafer_geometry_FASERNU04.json (M1), ACTS material maps (.json / .json.gz),
+// and G4 material raytrace tables (legacy v1 25-ray or Stage 15 v2 121x121 2D grid).
 //
 // Coordinate Frames & Units:
 //   - Physical FASER frame F: (x_F, y_F, z_F) in mm; z_F beam axis, y_F vertical
@@ -30,6 +30,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -123,6 +125,158 @@ inline double glucksternAExact(int M) {
   const double m = static_cast<double>(M);
   const double nm = m - 1.0;
   return 720.0 * nm * nm * nm / ((m - 2.0) * m * (m + 1.0) * (m + 2.0));
+}
+
+// ============================================================================
+// 1b. Upstream I4 (Veto + 100 mm Pb) Energy-Loss Straggling Models & mixIQR68
+// ============================================================================
+// Exact ACTS v32.0.2 KF covariance benchmark for I4 Pb straggling:
+//   sigma_E / p = 0.00117 * (10.0 / pGeV)  ->  sigma_kappa = 0.0117 / pGeV^2 [GeV^-1]
+inline double actsI4ElossSigmaKappa(double pGeV) {
+  if (!(pGeV > 0.0) || !std::isfinite(pGeV)) return 0.0;
+  return 0.0117 / (pGeV * pGeV);
+}
+
+// Physical G4 I4 energy-loss straggling sigma_strag / p from
+// stage11_physics_tasks/task04_muon_eloss/analytical_eloss_transport.json
+// (by_interval["I4"]["full_iqr68_GeV"] / p_GeV), log-log interpolated and held flat
+// on the radiative plateau for p >= 3000 GeV.
+inline double g4I4ElossRelSigma(double pGeV) {
+  if (!(pGeV > 0.0) || !std::isfinite(pGeV)) return 0.0;
+  static constexpr std::array<std::pair<double, double>, 22> kTable = {{
+      {10.0, 0.00309358},
+      {12.0, 0.00274634},
+      {15.0, 0.00236249},
+      {20.0, 0.00196297},
+      {25.0, 0.00169336},
+      {30.0, 0.00152494},
+      {40.0, 0.00130725},
+      {50.0, 0.00118312},
+      {60.0, 0.00108684},
+      {75.0, 0.00101592},
+      {100.0, 0.00092951},
+      {125.0, 0.00089310},
+      {150.0, 0.00085602},
+      {200.0, 0.00081317},
+      {300.0, 0.00079432},
+      {400.0, 0.00078675},
+      {500.0, 0.00077468},
+      {700.0, 0.00076731},
+      {1000.0, 0.00077403},
+      {1500.0, 0.00077629},
+      {2000.0, 0.00078430},
+      {3000.0, 0.00078365},
+  }};
+  if (pGeV <= kTable.front().first) return kTable.front().second;
+  if (pGeV >= kTable.back().first) return kTable.back().second;
+  const double logP = std::log(pGeV);
+  for (std::size_t i = 0; i + 1 < kTable.size(); ++i) {
+    if (pGeV <= kTable[i + 1].first) {
+      const double lp0 = std::log(kTable[i].first);
+      const double lp1 = std::log(kTable[i + 1].first);
+      const double ly0 = std::log(kTable[i].second);
+      const double ly1 = std::log(kTable[i + 1].second);
+      const double t = (logP - lp0) / (lp1 - lp0);
+      return std::exp(ly0 + t * (ly1 - ly0));
+    }
+  }
+  return kTable.back().second;
+}
+
+inline double g4I4ElossSigmaKappa(double pGeV) {
+  if (!(pGeV > 0.0) || !std::isfinite(pGeV)) return 0.0;
+  return g4I4ElossRelSigma(pGeV) / pGeV;
+}
+
+// Exact bracketed Newton-Raphson Gaussian scale-mixture IQR68/2 solver:
+// solves G(q) = (1/N) * sum_i erf(q / (sqrt(2) * sigma_i)) - erf(1 / sqrt(2)) = 0
+// to |G(q)| < 1e-13 over [min(sigma), max(sigma)].
+double computeGaussianMixtureIQR68(const std::vector<double>& sigmas) {
+  std::vector<double> clean;
+  clean.reserve(sigmas.size());
+  for (double s : sigmas) {
+    if (std::isfinite(s) && s > 0.0) clean.push_back(s);
+  }
+  if (clean.empty()) return 0.0;
+  if (clean.size() == 1) return clean[0];
+
+  std::sort(clean.begin(), clean.end());
+  const double sMin = clean.front();
+  const double sMax = clean.back();
+  if (sMax <= sMin * (1.0 + 1e-15)) return sMin;
+
+  const std::size_t n = clean.size();
+  const double invN = 1.0 / static_cast<double>(n);
+  const double invSqrt2 = 1.0 / std::sqrt(2.0);
+  const double sqrt2OverPi = std::sqrt(2.0 / kPi);
+  const double target = std::erf(invSqrt2);  // 0.6826894921370859...
+
+  double lo = sMin;
+  double hi = sMax;
+  double q = (n % 2 == 1) ? clean[n / 2] : 0.5 * (clean[n / 2 - 1] + clean[n / 2]);
+  if (!(q > lo && q < hi)) q = 0.5 * (lo + hi);
+
+  for (int iter = 0; iter < 64; ++iter) {
+    double sumErf = 0.0;
+    double sumDeriv = 0.0;
+    for (double s : clean) {
+      const double z = q / s;
+      sumErf += std::erf(z * invSqrt2);
+      sumDeriv += (sqrt2OverPi / s) * std::exp(-0.5 * z * z);
+    }
+    const double g = invN * sumErf - target;
+    const double gp = invN * sumDeriv;
+    if (g < 0.0) {
+      lo = std::max(lo, q);
+    } else {
+      hi = std::min(hi, q);
+    }
+    if (std::abs(g) < 1e-13 || (hi - lo) <= 1e-14 * std::max(1e-15, q)) {
+      break;
+    }
+    double qNext = (gp > 0.0 && std::isfinite(gp)) ? (q - g / gp) : (0.5 * (lo + hi));
+    if (!(qNext > lo && qNext < hi)) {
+      qNext = 0.5 * (lo + hi);
+    }
+    q = qNext;
+  }
+  return q;
+}
+
+struct StatSummary {
+  double mean{0.0};
+  double rms{0.0};
+  double median{0.0};
+  double mix_iqr68{0.0};
+};
+
+double computeMedianValue(std::vector<double> vals) {
+  if (vals.empty()) return 0.0;
+  std::sort(vals.begin(), vals.end());
+  const std::size_t n = vals.size();
+  return (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+}
+
+StatSummary summarizePositiveValues(const std::vector<double>& raw) {
+  StatSummary st;
+  std::vector<double> vals;
+  vals.reserve(raw.size());
+  double sum = 0.0;
+  double sum2 = 0.0;
+  for (double v : raw) {
+    if (std::isfinite(v) && v > 0.0) {
+      vals.push_back(v);
+      sum += v;
+      sum2 += v * v;
+    }
+  }
+  if (vals.empty()) return st;
+  const double invN = 1.0 / static_cast<double>(vals.size());
+  st.mean = sum * invN;
+  st.rms = std::sqrt(sum2 * invN);
+  st.median = computeMedianValue(vals);
+  st.mix_iqr68 = computeGaussianMixtureIQR68(vals);
+  return st;
 }
 
 // ============================================================================
@@ -363,7 +517,7 @@ std::string readTextOrGzip(const std::string& path) {
     oss << ifs.rdbuf();
     return oss.str();
   }
-  const std::string cmd = "gzip -dc " + shellQuoteSingle(path);
+  const std::string cmd = "gzip -dc -- " + shellQuoteSingle(path);
   FILE* pipe = popen(cmd.c_str(), "r");
   if (!pipe) throw std::runtime_error("Failed to open gzip pipe for: " + path);
   std::string content;
@@ -1175,6 +1329,7 @@ struct ActsSurfaceLayer {
   int approach{0};
   int sensitive{0};
   bool isPassive{false};
+  bool isDisc{false};
   bool swapXY{false};
   double maxTOverX0{0.0};
   double z_F_mm{0.0};
@@ -1188,7 +1343,10 @@ struct ActsSurfaceLayer {
   // data[iy * nBinsX + ix] = t_over_X0 (thickness_mm / X0_mm)
   std::vector<double> tOverX0;
 
-  // Lookup t/X0 at physical FASER point r_F = (x_F, y_F, z_F) using exact ACTS row-major decoder
+  // Lookup t/X0 at physical FASER point r_F = (x_F, y_F, z_F) using exact ACTS row-major decoder.
+  // Passive surfaces strictly enforce their geometric bounds (circular DiscBounds for dipole
+  // windows/bore air vol={16,17,18,26,28} and rectangular PlaneSurface bounds for Veto/Pb/Trigger),
+  // preventing out-of-bounds clamping and Trigger double-counting outside y in [-7, -3] mm.
   double lookupTOverX0(double xF, double yF, double zF) const {
     if (nBinsX <= 0 || nBinsY <= 0) return 0.0;
     double gx = xF, gy = yF, gz = zF;
@@ -1204,8 +1362,17 @@ struct ActsSurfaceLayer {
     // r_loc = M^T * (r_global - t), where M is stored row-major
     const double locX = rotRowMajor[0] * dx + rotRowMajor[3] * dy + rotRowMajor[6] * dz;
     const double locY = rotRowMajor[1] * dx + rotRowMajor[4] * dy + rotRowMajor[7] * dz;
+    if (!std::isfinite(locX) || !std::isfinite(locY)) return 0.0;
     const double c0 = swapXY ? locY : locX;
     const double c1 = swapXY ? locX : locY;
+
+    if (isPassive) {
+      if (isDisc) {
+        if (std::hypot(locX, locY) > maxX) return 0.0;
+      } else {
+        if (c0 < minX || c0 > maxX || c1 < minY || c1 > maxY) return 0.0;
+      }
+    }
 
     auto binIndex = [](double val, double lo, double hi, int nBins) -> int {
       if (val <= lo) return 0;
@@ -1273,6 +1440,8 @@ class ActsMaterialMap {
       s.approach = app;
       s.sensitive = sens;
       s.isPassive = isPassiveCandidate;
+      s.isDisc = s.isPassive &&
+                 (vol == 16 || vol == 17 || vol == 18 || vol == 26 || vol == 28);
       if (bdata[0].isObject() && bdata[0].has("value") && bdata[0].at("value").isString() &&
           bdata[0].at("value").str == "binY") {
         s.swapXY = true;
@@ -1367,15 +1536,49 @@ struct G4RaySummary {
 
 class G4MaterialModel {
  public:
+  enum SubBlockId : int {
+    kSB_B0_IFT_core = 0,
+    kSB_B0_IFT_air = 1,
+    kSB_B1_VetoPb = 2,
+    kSB_B2_Dip0Trig = 3,
+    kSB_B3_S1_core = 4,
+    kSB_B3_S1_air = 5,
+    kSB_B4_Dip1Air = 6,
+    kSB_B5_S2_core = 7,
+    kSB_B5_S2_air = 8,
+    kSB_B6_Dip2Air = 9,
+    kSB_B7_S3_core = 10,
+    kSB_B7_S3_air = 11,
+    kNumSubBlocks = 12
+  };
+
   std::vector<G4MaterialSlice> axisSlices;  // Subdivided physical z-slices in [-1915, 2480] mm
-  std::vector<G4RaySummary> rays;
+  std::vector<G4RaySummary> rays;           // Legacy v1 25-ray summaries
   double axisS1CoreX0{0.0};
   double axisS2CoreX0{0.0};
   double axisS3CoreX0{0.0};
   double axisIFTCoreX0{0.0};
   double axisAir12X0{0.0};
   double axisAir23X0{0.0};
+
+  // Stage 15 v2 fine 2D G4Navigator grid (schema_version >= 2)
+  int schemaVersion{1};
+  bool is2DGrid{false};
+  double gridXMin{-120.0}, gridXMax{120.0}, gridPitchX{2.0};
+  double gridYMin{-120.0}, gridYMax{120.0}, gridPitchY{2.0};
+  int gridNx{0}, gridNy{0};
+  bool gridNodeCenteredX{true};
+  bool gridNodeCenteredY{true};
+  std::array<std::vector<double>, kNumSubBlocks> grid2DSubBlocks;
+  std::array<double, kNumSubBlocks> axisSubBlockX0{};
+  std::array<std::vector<double>, 8> grid2DWholeBlocks;
+  std::array<double, 8> axisWholeBlockX0{};
+
   bool loaded{false};
+
+  static bool isAirMaterial(const std::string& mat) {
+    return mat == "Air" || mat == "G4_AIR" || mat == "std::Air" || mat == "air";
+  }
 
   static int classifyBlock(double zMid, const std::string& mat) {
     if (zMid < -1805.0) return 0;       // IFT Station 0
@@ -1389,41 +1592,155 @@ class G4MaterialModel {
     return 7;                           // Station 3
   }
 
-  void load(const std::string& path) {
-    JsonValue root = loadJsonFile(path);
+  static int classifyBlockV2(double zMid) {
+    if (zMid < -1805.0) return 0;       // B0_IFT [-1915, -1805]
+    if (zMid < -1580.0) return 1;       // B1_VetoPb [-1805, -1580]
+    if (zMid < 0.0) return 2;           // B2_Dip0Trig [-1580, 0]
+    if (zMid < 95.0) return 3;          // B3_S1 [0, 95]
+    if (zMid < 1190.0) return 4;        // B4_Dip1Air [95, 1190]
+    if (zMid < 1285.0) return 5;        // B5_S2 [1190, 1285]
+    if (zMid < 2380.0) return 6;        // B6_Dip2Air [1285, 2380]
+    return 7;                           // B7_S3 [2380, 2480]
+  }
+
+  static int subBlockIdFor(int blockId, bool isStationCore) {
+    switch (blockId) {
+      case 0: return isStationCore ? kSB_B0_IFT_core : kSB_B0_IFT_air;
+      case 1: return kSB_B1_VetoPb;
+      case 2: return kSB_B2_Dip0Trig;
+      case 3: return isStationCore ? kSB_B3_S1_core : kSB_B3_S1_air;
+      case 4: return kSB_B4_Dip1Air;
+      case 5: return isStationCore ? kSB_B5_S2_core : kSB_B5_S2_air;
+      case 6: return kSB_B6_Dip2Air;
+      case 7: return isStationCore ? kSB_B7_S3_core : kSB_B7_S3_air;
+      default: return kSB_B7_S3_air;
+    }
+  }
+
+  std::size_t lookup2DCellIndex(double xF, double yF) const {
+    if (!std::isfinite(xF) || !std::isfinite(yF)) return 0;
+    const double ux = (xF - gridXMin) / gridPitchX;
+    const double uy = (yF - gridYMin) / gridPitchY;
+    int ix = static_cast<int>(std::floor(gridNodeCenteredX ? (ux + 0.5) : ux));
+    int iy = static_cast<int>(std::floor(gridNodeCenteredY ? (uy + 0.5) : uy));
+    if (ix < 0) ix = 0;
+    if (ix >= gridNx) ix = gridNx - 1;
+    if (iy < 0) iy = 0;
+    if (iy >= gridNy) iy = gridNy - 1;
+    return static_cast<std::size_t>(iy) * static_cast<std::size_t>(gridNx) +
+           static_cast<std::size_t>(ix);
+  }
+
+  // O(1) lookup of scaled slice X/X0 in Stage 15 v2 2D grid at local (xF, yF).
+  // For dipole-bore blocks (B2_Dip0Trig=2, B4_Dip1Air=4, B6_Dip2Air=6), project (xF, yF)
+  // into the safe bore interior r <= rSafe < 100 mm so neither curved/scattered RK4 tracks
+  // nor 2 mm grid snapping ever sample the 73-110 X0 solid NdFeB magnet yoke at r >= 100 mm,
+  // while preserving exact identity for r <= rSafe and Trigger y in [-7, -3] overlap.
+  double scaleSlice2D(const G4MaterialSlice& sl, double xF, double yF) const {
+    if (!is2DGrid || gridNx <= 0 || gridNy <= 0) return sl.xOverX0;
+    if (!std::isfinite(xF) || !std::isfinite(yF)) return sl.xOverX0;
+    double xQ = xF;
+    double yQ = yF;
+    if (sl.blockId == 2 || sl.blockId == 4 || sl.blockId == 6) {
+      const double rSafe = std::max(0.0, 100.0 - 1.5 * std::hypot(gridPitchX, gridPitchY));
+      yQ = std::clamp(yF, -rSafe, rSafe);
+      const double xLim = std::sqrt(std::max(0.0, rSafe * rSafe - yQ * yQ));
+      xQ = std::clamp(xF, -xLim, xLim);
+    }
+    const std::size_t cell = lookup2DCellIndex(xQ, yQ);
+    const int sb = subBlockIdFor(sl.blockId, sl.isStationCore);
+    if (!grid2DSubBlocks[static_cast<std::size_t>(sb)].empty()) {
+      const double ax = axisSubBlockX0[static_cast<std::size_t>(sb)];
+      if (ax > 0.0) {
+        return sl.xOverX0 * (grid2DSubBlocks[static_cast<std::size_t>(sb)][cell] / ax);
+      }
+      return sl.xOverX0;
+    }
+    const std::size_t bIdx = static_cast<std::size_t>(sl.blockId);
+    if (!grid2DWholeBlocks[bIdx].empty()) {
+      const double ax = axisWholeBlockX0[bIdx];
+      if (ax > 0.0) {
+        return sl.xOverX0 * (grid2DWholeBlocks[bIdx][cell] / ax);
+      }
+    }
+    return sl.xOverX0;
+  }
+
+  double lookup2DSubBlock(int sb, double xF, double yF) const {
+    if (!is2DGrid || sb < 0 || sb >= kNumSubBlocks) return 0.0;
+    const auto& vec = grid2DSubBlocks[static_cast<std::size_t>(sb)];
+    if (vec.empty() || gridNx <= 0 || gridNy <= 0) return 0.0;
+    return vec[lookup2DCellIndex(xF, yF)];
+  }
+
+  void loadFromJson(const JsonValue& root) {
     axisSlices.clear();
     rays.clear();
+    axisSubBlockX0.fill(0.0);
+    axisWholeBlockX0.fill(0.0);
+    for (auto& v : grid2DSubBlocks) v.clear();
+    for (auto& v : grid2DWholeBlocks) v.clear();
+
+    const int sv = root.has("schema_version") ? root.at("schema_version").asInt(1) : 1;
+    const bool hasGrid2D = (sv >= 2) && root.has("grid_2d") && root.at("grid_2d").isObject() &&
+                           root.has("blocks_tx0") && root.at("blocks_tx0").isObject();
+    schemaVersion = hasGrid2D ? sv : 1;
+    is2DGrid = hasGrid2D;
 
     // 1. Parse axis_z_profile in [-1915.0, 2480.0] mm, subdividing thick volumes
     const auto& prof = root.at("axis_z_profile").arr;
+    static constexpr std::array<double, 7> kV2Boundaries = {
+        -1805.0, -1580.0, 0.0, 95.0, 1190.0, 1285.0, 2380.0};
+
+    auto pushSegment = [&](double seg0, double seg1, double segX0, const std::string& mat) {
+      if (!(segX0 > 0.0) || !(seg1 > seg0)) return;
+      const double zMid = 0.5 * (seg0 + seg1);
+      const int blk = is2DGrid ? classifyBlockV2(zMid) : classifyBlock(zMid, mat);
+      const bool isCore =
+          (is2DGrid ? !isAirMaterial(mat) : (mat != "Air")) &&
+          (blk == 0 || blk == 3 || blk == 5 || blk == 7);
+      const double dzClip = seg1 - seg0;
+      const double maxSubMm = (blk == 1) ? 10.0 : 120.0;  // 10 mm slices in 100 mm Pb; ~100 mm in air
+      const int nSub = (dzClip > maxSubMm) ? static_cast<int>(std::ceil(dzClip / maxSubMm)) : 1;
+      for (int s = 0; s < nSub; ++s) {
+        const double sa = seg0 + (dzClip * static_cast<double>(s)) / static_cast<double>(nSub);
+        const double sb = seg0 + (dzClip * static_cast<double>(s + 1)) / static_cast<double>(nSub);
+        G4MaterialSlice sl;
+        sl.z_mm = 0.5 * (sa + sb);
+        sl.xOverX0 = segX0 / static_cast<double>(nSub);
+        sl.blockId = blk;
+        sl.isStationCore = isCore;
+        axisSlices.push_back(sl);
+      }
+    };
+
     for (const auto& step : prof) {
       const double z0 = step.at("z0_mm").asDouble();
       const double z1 = step.at("z1_mm").asDouble();
-      const double x0 = step.at("X0").asDouble();
+      const double x0 = step.has("X0")
+                            ? step.at("X0").asDouble()
+                            : (step.has("t_over_X0") ? step.at("t_over_X0").asDouble() : 0.0);
       if (x0 <= 0.0 || z1 <= -1915.0 || z0 >= 2480.0) continue;
       const double c0 = std::max(z0, -1915.0);
       const double c1 = std::min(z1, 2480.0);
       const double dzOrig = z1 - z0;
       if (dzOrig <= 0.0 || c1 <= c0) continue;
-      const double frac = (c1 - c0) / dzOrig;
-      const double x0Clipped = x0 * frac;
+      const double x0Clipped = x0 * ((c1 - c0) / dzOrig);
       const std::string mat = step.has("material") ? step.at("material").str : "";
-      const double zMid = 0.5 * (c0 + c1);
-      const int blk = classifyBlock(zMid, mat);
-      const bool isCore = (mat != "Air") && (blk == 0 || blk == 3 || blk == 5 || blk == 7);
 
-      const double dzClip = c1 - c0;
-      const double maxSubMm = (blk == 1) ? 10.0 : 120.0;  // 10 mm slices in 100 mm Pb; ~100 mm in air
-      const int nSub = (dzClip > maxSubMm) ? static_cast<int>(std::ceil(dzClip / maxSubMm)) : 1;
-      for (int s = 0; s < nSub; ++s) {
-        const double sa = c0 + (dzClip * static_cast<double>(s)) / static_cast<double>(nSub);
-        const double sb = c0 + (dzClip * static_cast<double>(s + 1)) / static_cast<double>(nSub);
-        G4MaterialSlice sl;
-        sl.z_mm = 0.5 * (sa + sb);
-        sl.xOverX0 = x0Clipped / static_cast<double>(nSub);
-        sl.blockId = blk;
-        sl.isStationCore = isCore;
-        axisSlices.push_back(sl);
+      if (!is2DGrid) {
+        pushSegment(c0, c1, x0Clipped, mat);
+      } else {
+        // Split any step crossing v2 block boundaries so axisSubBlockX0 matches M0a intervals 1-to-1
+        double cur = c0;
+        const double dzTot = c1 - c0;
+        for (double bnd : kV2Boundaries) {
+          if (bnd > cur + 1e-9 && bnd < c1 - 1e-9) {
+            pushSegment(cur, bnd, x0Clipped * ((bnd - cur) / dzTot), mat);
+            cur = bnd;
+          }
+        }
+        pushSegment(cur, c1, x0Clipped * ((c1 - cur) / dzTot), mat);
       }
     }
     std::sort(axisSlices.begin(), axisSlices.end(),
@@ -1432,6 +1749,9 @@ class G4MaterialModel {
     axisIFTCoreX0 = axisS1CoreX0 = axisS2CoreX0 = axisS3CoreX0 = 0.0;
     axisAir12X0 = axisAir23X0 = 0.0;
     for (const auto& sl : axisSlices) {
+      const int sb = subBlockIdFor(sl.blockId, sl.isStationCore);
+      axisSubBlockX0[static_cast<std::size_t>(sb)] += sl.xOverX0;
+      axisWholeBlockX0[static_cast<std::size_t>(sl.blockId)] += sl.xOverX0;
       if (sl.isStationCore) {
         if (sl.blockId == 0) axisIFTCoreX0 += sl.xOverX0;
         else if (sl.blockId == 3) axisS1CoreX0 += sl.xOverX0;
@@ -1443,7 +1763,93 @@ class G4MaterialModel {
       }
     }
 
-    // 2. Parse the 25 aperture rays for transverse material scaling
+    if (is2DGrid) {
+      // 2a. Parse Stage 15 v2 fine 2D grid_2d + blocks_tx0
+      const auto& g2 = root.at("grid_2d");
+      gridXMin = g2.at("x_min_mm").asDouble();
+      gridXMax = g2.at("x_max_mm").asDouble();
+      gridYMin = g2.at("y_min_mm").asDouble();
+      gridYMax = g2.at("y_max_mm").asDouble();
+      gridNx = g2.at("nx").asInt();
+      gridNy = g2.at("ny").asInt();
+      if (gridNx <= 0 || gridNy <= 0) {
+        throw std::runtime_error("Invalid grid_2d dimensions in G4 v2 raytrace JSON");
+      }
+      const double defaultPitchX = (gridNx > 1) ? ((gridXMax - gridXMin) / static_cast<double>(gridNx - 1)) : 1.0;
+      const double defaultPitchY = (gridNy > 1) ? ((gridYMax - gridYMin) / static_cast<double>(gridNy - 1)) : 1.0;
+      gridPitchX = g2.has("pitch_mm") ? g2.at("pitch_mm").asDouble(defaultPitchX) : defaultPitchX;
+      gridPitchY = g2.has("pitch_mm") ? g2.at("pitch_mm").asDouble(defaultPitchY) : defaultPitchY;
+      if (!(gridPitchX > 0.0) || !(gridPitchY > 0.0)) {
+        throw std::runtime_error("Invalid grid_2d pitch_mm in G4 v2 raytrace JSON");
+      }
+      gridNodeCenteredX = (gridNx > 1) &&
+          (std::abs(static_cast<double>(gridNx - 1) * gridPitchX - (gridXMax - gridXMin)) <=
+           1e-4 * std::max(1.0, std::abs(gridXMax - gridXMin)));
+      gridNodeCenteredY = (gridNy > 1) &&
+          (std::abs(static_cast<double>(gridNy - 1) * gridPitchY - (gridYMax - gridYMin)) <=
+           1e-4 * std::max(1.0, std::abs(gridYMax - gridYMin)));
+
+      const std::size_t expectedSize =
+          static_cast<std::size_t>(gridNx) * static_cast<std::size_t>(gridNy);
+      const auto& btx = root.at("blocks_tx0");
+
+      auto parseGridArray = [&](const JsonValue& jv) -> std::vector<double> {
+        std::vector<double> flat;
+        if (!jv.isArray()) return flat;
+        if (jv.arr.size() == expectedSize && (expectedSize == 0 || !jv.arr[0].isArray())) {
+          flat.resize(expectedSize, 0.0);
+          for (std::size_t idx = 0; idx < expectedSize; ++idx) {
+            flat[idx] = std::max(0.0, jv.arr[idx].asDouble(0.0));
+          }
+        } else if (jv.arr.size() == static_cast<std::size_t>(gridNy) && !jv.arr.empty() &&
+                   jv.arr[0].isArray()) {
+          flat.assign(expectedSize, 0.0);
+          for (int iy = 0; iy < gridNy; ++iy) {
+            const auto& row = jv.arr[static_cast<std::size_t>(iy)].arr;
+            for (int ix = 0; ix < gridNx && ix < static_cast<int>(row.size()); ++ix) {
+              flat[static_cast<std::size_t>(iy) * static_cast<std::size_t>(gridNx) +
+                   static_cast<std::size_t>(ix)] =
+                  std::max(0.0, row[static_cast<std::size_t>(ix)].asDouble(0.0));
+            }
+          }
+        } else {
+          throw std::runtime_error("blocks_tx0 array size mismatch with grid_2d nx*ny");
+        }
+        return flat;
+      };
+
+      const std::array<std::pair<const char*, int>, kNumSubBlocks> subKeys = {{
+          {"B0_IFT_core", kSB_B0_IFT_core},
+          {"B0_IFT_air", kSB_B0_IFT_air},
+          {"B1_VetoPb", kSB_B1_VetoPb},
+          {"B2_Dip0Trig", kSB_B2_Dip0Trig},
+          {"B3_S1_core", kSB_B3_S1_core},
+          {"B3_S1_air", kSB_B3_S1_air},
+          {"B4_Dip1Air", kSB_B4_Dip1Air},
+          {"B5_S2_core", kSB_B5_S2_core},
+          {"B5_S2_air", kSB_B5_S2_air},
+          {"B6_Dip2Air", kSB_B6_Dip2Air},
+          {"B7_S3_core", kSB_B7_S3_core},
+          {"B7_S3_air", kSB_B7_S3_air},
+      }};
+      for (const auto& [key, sb] : subKeys) {
+        if (btx.has(key)) {
+          grid2DSubBlocks[static_cast<std::size_t>(sb)] = parseGridArray(btx.at(key));
+        }
+      }
+      const std::array<std::pair<const char*, int>, 4> wholeKeys = {{
+          {"B0_IFT", 0}, {"B3_S1", 3}, {"B5_S2", 5}, {"B7_S3", 7},
+      }};
+      for (const auto& [key, blk] : wholeKeys) {
+        if (btx.has(key)) {
+          grid2DWholeBlocks[static_cast<std::size_t>(blk)] = parseGridArray(btx.at(key));
+        }
+      }
+      loaded = !axisSlices.empty();
+      return;
+    }
+
+    // 2b. Legacy v1: Parse the 25 aperture rays for transverse material scaling
     const auto& rArr = root.at("rays").arr;
     for (const auto& rj : rArr) {
       G4RaySummary rs;
@@ -1477,7 +1883,12 @@ class G4MaterialModel {
     loaded = !axisSlices.empty();
   }
 
-  // Find nearest G4 ray summary to (xF, yF)
+  void load(const std::string& path) {
+    JsonValue root = loadJsonFile(path);
+    loadFromJson(root);
+  }
+
+  // Find nearest G4 ray summary to (xF, yF) (legacy v1)
   const G4RaySummary* nearestRay(double xF, double yF) const {
     if (rays.empty()) return nullptr;
     const G4RaySummary* best = &rays[0];
@@ -1494,7 +1905,7 @@ class G4MaterialModel {
     return best;
   }
 
-  // Build physical G4 scatterer slices (z_mm, theta0_rad) for a ray at (xF, yF)
+  // Build physical G4 scatterer slices (z_mm, theta0_rad) at constant transverse (xF, yF)
   // using Lynch-Dahl block-level log factor to eliminate thin-slice log non-additivity bias.
   std::vector<std::pair<double, double>> buildScatterers(double xF, double yF,
                                                          double zStartMm, double zEndMm,
@@ -1503,41 +1914,53 @@ class G4MaterialModel {
                                                          bool includePb = true) const {
     std::vector<std::pair<double, double>> out;
     if (!loaded) return out;
-    const G4RaySummary* nr = nearestRay(xF, yF);
 
-    // Compute per-station transverse scaling ratios relative to on-axis profile
-    double scaleIFT = 1.0, scaleS1 = 1.0, scaleS2 = 1.0, scaleS3 = 1.0;
-    if (nr) {
-      if (axisIFTCoreX0 > 0.0 && nr->x0_I3_ift > 0.0) scaleIFT = nr->x0_I3_ift / axisIFTCoreX0;
-      const double s1Air = 0.00036873;  // I6 internal air
-      if (axisS1CoreX0 > 0.0) {
-        scaleS1 = std::max(0.05, (nr->x0_I6_s1 - s1Air) / axisS1CoreX0);
-      }
-      if (axisS2CoreX0 > 0.0) {
-        scaleS2 = std::max(0.05, (nr->x0_I7_s2_and_air - axisAir12X0 - s1Air) / axisS2CoreX0);
-      }
-      if (axisS3CoreX0 > 0.0) {
-        scaleS3 = std::max(0.05, (nr->x0_I8_s3_and_air - axisAir23X0 - s1Air) / axisS3CoreX0);
-      }
-    }
-
-    // First pass: accumulate block total X/X0 for Lynch-Dahl global block log factor
     std::array<double, 8> blockTotals{};
     std::vector<G4MaterialSlice> active;
     active.reserve(axisSlices.size());
-    for (const auto& sl : axisSlices) {
-      if (sl.z_mm <= zStartMm || sl.z_mm >= zEndMm) continue;
-      if (!includePb && sl.blockId == 1) continue;
-      G4MaterialSlice copy = sl;
-      if (copy.isStationCore) {
-        if (copy.blockId == 0) copy.xOverX0 *= scaleIFT;
-        else if (copy.blockId == 3) copy.xOverX0 *= scaleS1;
-        else if (copy.blockId == 5) copy.xOverX0 *= scaleS2;
-        else if (copy.blockId == 7) copy.xOverX0 *= scaleS3;
+
+    if (is2DGrid) {
+      for (const auto& sl : axisSlices) {
+        if (sl.z_mm <= zStartMm || sl.z_mm >= zEndMm) continue;
+        if (!includePb && sl.blockId == 1) continue;
+        G4MaterialSlice copy = sl;
+        copy.xOverX0 = scaleSlice2D(sl, xF, yF) * pathCorr;
+        blockTotals[static_cast<std::size_t>(copy.blockId)] += copy.xOverX0;
+        active.push_back(copy);
       }
-      copy.xOverX0 *= pathCorr;
-      blockTotals[static_cast<std::size_t>(copy.blockId)] += copy.xOverX0;
-      active.push_back(copy);
+    } else {
+      const G4RaySummary* nr = nearestRay(xF, yF);
+
+      // Compute per-station transverse scaling ratios relative to on-axis profile
+      double scaleIFT = 1.0, scaleS1 = 1.0, scaleS2 = 1.0, scaleS3 = 1.0;
+      if (nr) {
+        if (axisIFTCoreX0 > 0.0 && nr->x0_I3_ift > 0.0) scaleIFT = nr->x0_I3_ift / axisIFTCoreX0;
+        const double s1Air = 0.00036873;  // I6 internal air
+        if (axisS1CoreX0 > 0.0) {
+          scaleS1 = std::max(0.05, (nr->x0_I6_s1 - s1Air) / axisS1CoreX0);
+        }
+        if (axisS2CoreX0 > 0.0) {
+          scaleS2 = std::max(0.05, (nr->x0_I7_s2_and_air - axisAir12X0 - s1Air) / axisS2CoreX0);
+        }
+        if (axisS3CoreX0 > 0.0) {
+          scaleS3 = std::max(0.05, (nr->x0_I8_s3_and_air - axisAir23X0 - s1Air) / axisS3CoreX0);
+        }
+      }
+
+      for (const auto& sl : axisSlices) {
+        if (sl.z_mm <= zStartMm || sl.z_mm >= zEndMm) continue;
+        if (!includePb && sl.blockId == 1) continue;
+        G4MaterialSlice copy = sl;
+        if (copy.isStationCore) {
+          if (copy.blockId == 0) copy.xOverX0 *= scaleIFT;
+          else if (copy.blockId == 3) copy.xOverX0 *= scaleS1;
+          else if (copy.blockId == 5) copy.xOverX0 *= scaleS2;
+          else if (copy.blockId == 7) copy.xOverX0 *= scaleS3;
+        }
+        copy.xOverX0 *= pathCorr;
+        blockTotals[static_cast<std::size_t>(copy.blockId)] += copy.xOverX0;
+        active.push_back(copy);
+      }
     }
 
     // For dipole air gaps (blocks 4 and 6), evaluate the Highland log factor at the
@@ -1545,6 +1968,60 @@ class G4MaterialModel {
     const double specTotalX0 =
         blockTotals[3] + blockTotals[4] + blockTotals[5] + blockTotals[6] + blockTotals[7];
 
+    out.reserve(active.size());
+    for (const auto& sl : active) {
+      double xEff = blockTotals[static_cast<std::size_t>(sl.blockId)];
+      if (sl.blockId == 4 || sl.blockId == 6) xEff = std::max(xEff, specTotalX0);
+      const double th0 = g4BlockSliceTheta0(sl.xOverX0, xEff, pGeV, absQ);
+      if (th0 > 0.0) out.emplace_back(sl.z_mm, th0);
+    }
+    return out;
+  }
+
+  // Stage 15 RK4-tracked G4 scatterer builder:
+  //   - For v2 fine 2D grids (is2DGrid == true), propagates the nominal RK4 state through
+  //     every active slice z_sl via propagateRK4MultiZ and evaluates the 2D grid cell in O(1)
+  //     at the local curved position (x(z_sl), y(z_sl)) with local path length 1/|u_z(z_sl)|.
+  //   - For legacy v1 25-ray files, delegates bit-identically to buildScatterers(x0, y0, ...).
+  template <typename FieldFn>
+  std::vector<std::pair<double, double>> buildScatterersRK4(
+      double zRef, double x0, double tx0, double y0, double ty0,
+      double kappaGeVinv, double zStartMm, double zEndMm,
+      double pGeV, double absQ, const FieldFn& fieldFn, double hMm,
+      bool includePb = true) const {
+    if (!loaded) return {};
+    if (!is2DGrid) {
+      const double pathCorr = std::sqrt(1.0 + tx0 * tx0 + ty0 * ty0);
+      return buildScatterers(x0, y0, zStartMm, zEndMm, pGeV, absQ, pathCorr, includePb);
+    }
+
+    std::vector<G4MaterialSlice> active;
+    std::vector<double> sliceZ;
+    active.reserve(axisSlices.size());
+    sliceZ.reserve(axisSlices.size());
+    for (const auto& sl : axisSlices) {
+      if (sl.z_mm <= zStartMm || sl.z_mm >= zEndMm) continue;
+      if (!includePb && sl.blockId == 1) continue;
+      active.push_back(sl);
+      sliceZ.push_back(sl.z_mm);
+    }
+    if (active.empty()) return {};
+
+    const RayState st0 = stateFromParams(x0, tx0, y0, ty0, zRef);
+    const auto states = propagateRK4MultiZ(st0, sliceZ, kappaGeVinv, fieldFn, hMm);
+
+    std::array<double, 8> blockTotals{};
+    for (std::size_t k = 0; k < active.size(); ++k) {
+      const auto& st = states[k];
+      const double pathCorrLocal = 1.0 / std::max(std::abs(st.u.z), 1e-4);
+      active[k].xOverX0 = scaleSlice2D(active[k], st.r.x, st.r.y) * pathCorrLocal;
+      blockTotals[static_cast<std::size_t>(active[k].blockId)] += active[k].xOverX0;
+    }
+
+    const double specTotalX0 =
+        blockTotals[3] + blockTotals[4] + blockTotals[5] + blockTotals[6] + blockTotals[7];
+
+    std::vector<std::pair<double, double>> out;
     out.reserve(active.size());
     for (const auto& sl : active) {
       double xEff = blockTotals[static_cast<std::size_t>(sl.blockId)];
@@ -1575,6 +2052,7 @@ struct LinearizedSystem {
   Matrix H;            // M x 5 design matrix (mm / theta_unit)
   Matrix J;            // M x (2K) angular propagation matrix (mm / rad)
   std::vector<double> theta0;  // K active scatterer RMS angles (rad)
+  std::vector<double> jKappa;  // M x 1 downstream I4 Pb curvature-jump response (mm / GeV^-1), empty if inactive
   std::vector<RayState> nominalWaferStates;
 };
 
@@ -1610,7 +2088,8 @@ std::pair<LinearizedSystem, LinearizedSystem> buildDualLinearizedSystemsRK4(
     const std::vector<ScattererSpec>& scatsA,
     const std::vector<ScattererSpec>& scatsB,
     const FieldFn& fieldFn,
-    double hMm = 0.5) {
+    double hMm = 0.5,
+    bool computePbElossResponse = false) {
   LinearizedSystem sysA, sysB;
   const std::size_t M = meas.size();
   if (M < 5) return {sysA, sysB};
@@ -1621,6 +2100,8 @@ std::pair<LinearizedSystem, LinearizedSystem> buildDualLinearizedSystemsRK4(
     zMinMeas = std::min(zMinMeas, m.z_mm);
     zMaxMeas = std::max(zMaxMeas, m.z_mm);
   }
+  const bool activePbEloss =
+      computePbElossResponse && (zMinMeas < kZPbCenter - 1e-9) && (kZPbCenter < zMaxMeas - 1e-9);
 
   // Strictly interior scatterers (zMinMeas < z_k < zMaxMeas): any scatterer at or upstream of
   // the first measurement only shifts (x0, tx, y0, ty) rigidly with identically zero effect on
@@ -1639,10 +2120,11 @@ std::pair<LinearizedSystem, LinearizedSystem> buildDualLinearizedSystemsRK4(
   const auto activeB = filterScats(scatsB);
 
   std::vector<double> allZ;
-  allZ.reserve(M + activeA.size() + activeB.size());
+  allZ.reserve(M + activeA.size() + activeB.size() + (activePbEloss ? 1 : 0));
   for (const auto& m : meas) allZ.push_back(m.z_mm);
   for (const auto& sc : activeA) allZ.push_back(sc.z_mm);
   for (const auto& sc : activeB) allZ.push_back(sc.z_mm);
+  if (activePbEloss) allZ.push_back(kZPbCenter);
   std::sort(allZ.begin(), allZ.end());
   std::vector<double> uniqZ;
   uniqZ.reserve(allZ.size());
@@ -1718,6 +2200,48 @@ std::pair<LinearizedSystem, LinearizedSystem> buildDualLinearizedSystemsRK4(
   sysB.H = sysA.H;
   sysB.nominalWaferStates = sysA.nominalWaferStates;
 
+  // Exact downstream curvature-jump response vector j_kappa for I4 Pb energy-loss straggling:
+  // j_kappa[i] = 0 for z_i <= z_Pb; for z_i > z_Pb, central difference +/- dKappa propagated
+  // from the nominal RK4 state at z_Pb = -1694.65 mm and projected onto (phiAxisX, phiAxisY).
+  if (activePbEloss) {
+    const std::size_t pbIdx = findPlaneIdx(kZPbCenter);
+    const RayState& stPb = nomStates[pbIdx];
+    std::vector<double> downAllZ;
+    downAllZ.reserve(M);
+    for (std::size_t i = 0; i < M; ++i) {
+      if (meas[i].z_mm > kZPbCenter + 1e-9) downAllZ.push_back(meas[i].z_mm);
+    }
+    std::sort(downAllZ.begin(), downAllZ.end());
+    std::vector<double> downUniqZ;
+    downUniqZ.reserve(downAllZ.size());
+    for (double z : downAllZ) {
+      if (downUniqZ.empty() || std::abs(z - downUniqZ.back()) > 1e-7) downUniqZ.push_back(z);
+    }
+    sysA.jKappa.assign(M, 0.0);
+    if (!downUniqZ.empty()) {
+      const auto downPlus = propagateRK4MultiZ(stPb, downUniqZ, kappaGeVinv + dKappa, fieldFn, hMm);
+      const auto downMinus = propagateRK4MultiZ(stPb, downUniqZ, kappaGeVinv - dKappa, fieldFn, hMm);
+      const double inv2dk = 0.5 / dKappa;
+      auto findDownIdx = [&](double z) -> std::size_t {
+        auto it = std::lower_bound(downUniqZ.begin(), downUniqZ.end(), z);
+        if (it == downUniqZ.begin()) return 0;
+        if (it == downUniqZ.end()) return downUniqZ.size() - 1;
+        auto prev = std::prev(it);
+        return (std::abs(*prev - z) <= std::abs(*it - z))
+                   ? static_cast<std::size_t>(prev - downUniqZ.begin())
+                   : static_cast<std::size_t>(it - downUniqZ.begin());
+      };
+      for (std::size_t i = 0; i < M; ++i) {
+        if (meas[i].z_mm <= kZPbCenter + 1e-9) continue;
+        const std::size_t di = findDownIdx(meas[i].z_mm);
+        const double dxdk = (downPlus[di].r.x - downMinus[di].r.x) * inv2dk;
+        const double dydk = (downPlus[di].r.y - downMinus[di].r.y) * inv2dk;
+        sysA.jKappa[i] = meas[i].phiAxisX * dxdk + meas[i].phiAxisY * dydk;
+      }
+    }
+    sysB.jKappa = sysA.jKappa;
+  }
+
   auto fillJ = [&](const std::vector<ScattererSpec>& active, LinearizedSystem& dst) {
     const std::size_t K = active.size();
     dst.J = Matrix(M, 2 * K, 0.0);
@@ -1757,16 +2281,21 @@ LinearizedSystem buildLinearizedSystemRK4(double zRef,
                                           const std::vector<MeasurementSpec>& meas,
                                           const std::vector<ScattererSpec>& scats,
                                           const FieldFn& fieldFn,
-                                          double hMm = 0.5) {
+                                          double hMm = 0.5,
+                                          bool computePbElossResponse = false) {
   return buildDualLinearizedSystemsRK4(
-             zRef, x0, tx0, y0, ty0, kappaGeVinv, meas, scats, {}, fieldFn, hMm)
+             zRef, x0, tx0, y0, ty0, kappaGeVinv, meas, scats, {}, fieldFn, hMm,
+             computePbElossResponse)
       .first;
 }
 
-// Build dense total measurement+MS covariance V = diag(sigma^2) + J * Q * J^T
+// Build dense total measurement + MS (+ optional I4 Pb energy-loss straggling) covariance:
+// V = diag(sigma^2) + J * Q_MS * J^T + sigma_kappa_eloss^2 * j_kappa * j_kappa^T
 Matrix buildTotalCovarianceV(const std::vector<double>& sigmaMm,
                              const Matrix& J,
-                             const std::vector<double>& theta0) {
+                             const std::vector<double>& theta0,
+                             const std::vector<double>& jKappa = {},
+                             double sigmaKappaEloss = 0.0) {
   const std::size_t M = sigmaMm.size();
   const std::size_t K = theta0.size();
   Matrix V(M, M, 0.0);
@@ -1782,6 +2311,18 @@ Matrix buildTotalCovarianceV(const std::vector<double>& sigmaMm,
       if (ji0 == 0.0 && ji1 == 0.0) continue;
       for (std::size_t j = i; j < M; ++j) {
         const double inc = qk * (ji0 * J(j, c0) + ji1 * J(j, c1));
+        V(i, j) += inc;
+        if (j != i) V(j, i) += inc;
+      }
+    }
+  }
+  if (std::isfinite(sigmaKappaEloss) && sigmaKappaEloss > 0.0 && jKappa.size() == M) {
+    const double qEloss = sigmaKappaEloss * sigmaKappaEloss;
+    for (std::size_t i = 0; i < M; ++i) {
+      const double ji = jKappa[i];
+      if (ji == 0.0) continue;
+      for (std::size_t j = i; j < M; ++j) {
+        const double inc = qEloss * ji * jKappa[j];
         V(i, j) += inc;
         if (j != i) V(j, i) += inc;
       }
@@ -1809,15 +2350,21 @@ bool solveBilloir(const Matrix& H, const Matrix& V, Mat5& covOut) {
 }
 
 // Solver 2: Sparse General Broken Lines / Breakpoint Information Matrix (Kleinwort 2012)
-// I_GBL = [H^T R^-1 H,       H^T R^-1 J          ]
-//         [J^T R^-1 H,       J^T R^-1 J + Q^-1   ]
+// Augmented to (5 + 2K + 1) x (5 + 2K + 1) when I4 Pb energy-loss straggling is active:
+// I_GBL = [H^T R^-1 H,        H^T R^-1 J,        H^T R^-1 j_kappa              ]
+//         [J^T R^-1 H,        J^T R^-1 J + Q^-1, J^T R^-1 j_kappa              ]
+//         [j_kappa^T R^-1 H,  j_kappa^T R^-1 J,  j_kappa^T R^-1 j_kappa + s^-2 ]
 // C_GBL = [I_GBL^-1]_{0:5, 0:5}
 bool solveGBL(const Matrix& H, const std::vector<double>& sigmaMm,
               const Matrix& J, const std::vector<double>& theta0,
-              Mat5& covOut) {
+              Mat5& covOut,
+              const std::vector<double>& jKappa = {},
+              double sigmaKappaEloss = 0.0) {
   const std::size_t M = H.rows;
   const std::size_t K = theta0.size();
-  const std::size_t N = 5 + 2 * K;
+  const bool hasEloss =
+      std::isfinite(sigmaKappaEloss) && (sigmaKappaEloss > 0.0) && (jKappa.size() == M);
+  const std::size_t N = 5 + 2 * K + (hasEloss ? 1 : 0);
   if (M < 5 || H.cols != 5) return false;
 
   std::vector<double> invR(M, 0.0);
@@ -1865,6 +2412,33 @@ bool solveGBL(const Matrix& H, const std::vector<double>& sigmaMm,
     const double p = 1.0 / (theta0[k] * theta0[k]);
     I(5 + 2 * k, 5 + 2 * k) += p;
     I(5 + 2 * k + 1, 5 + 2 * k + 1) += p;
+  }
+
+  // Optional (5 + 2K)-th nuisance parameter: I4 Pb curvature jump delta_kappa_eloss
+  if (hasEloss) {
+    const std::size_t idxE = 5 + 2 * K;
+    for (std::size_t a = 0; a < 5; ++a) {
+      double s = 0.0;
+      for (std::size_t i = 0; i < M; ++i) {
+        if (jKappa[i] != 0.0) s += H(i, a) * invR[i] * jKappa[i];
+      }
+      I(a, idxE) = s;
+      I(idxE, a) = s;
+    }
+    for (std::size_t c = 0; c < 2 * K; ++c) {
+      double s = 0.0;
+      for (std::size_t i = 0; i < M; ++i) {
+        const double jic = J(i, c);
+        if (jic != 0.0 && jKappa[i] != 0.0) s += jic * invR[i] * jKappa[i];
+      }
+      I(5 + c, idxE) = s;
+      I(idxE, 5 + c) = s;
+    }
+    double diagE = 1.0 / (sigmaKappaEloss * sigmaKappaEloss);
+    for (std::size_t i = 0; i < M; ++i) {
+      if (jKappa[i] != 0.0) diagE += jKappa[i] * invR[i] * jKappa[i];
+    }
+    I(idxE, idxE) = diagE;
   }
 
   Matrix E5(N, 5, 0.0);
@@ -2112,7 +2686,8 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
                                    double hMm,
                                    bool includePb = true,
                                    bool checkGBL = true,
-                                   std::uint64_t mcSeed = 0x51A6E13C2B01D7A5ULL) {
+                                   std::uint64_t mcSeed = 0x51A6E13C2B01D7A5ULL,
+                                   bool enableElossStraggling = false) {
   RayCRLBResult res;
   const std::size_t M = wafers.size();
   if (M < 5 || !(pGeV > 0.0)) return res;
@@ -2132,6 +2707,14 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
     zMaxMeas = std::max(zMaxMeas, meas[i].z_mm);
   }
 
+  // Upstream I4 Pb energy-loss straggling process noise is active strictly on 4-station tracks
+  // traversing z_Pb = -1694.65 mm with includePb enabled (identically inactive on 3-ST!).
+  const bool activePbEloss =
+      enableElossStraggling && includePb &&
+      (zMinMeas < kZPbCenter - 1e-9) && (kZPbCenter < zMaxMeas - 1e-9);
+  const double sigmaKappaElossActs = activePbEloss ? actsI4ElossSigmaKappa(pGeV) : 0.0;
+  const double sigmaKappaElossG4 = activePbEloss ? g4I4ElossSigmaKappa(pGeV) : 0.0;
+
   // 1. Build ACTS and G4 scatterer lists strictly inside (zMinMeas, zMaxMeas) and run ONE
   //    shared 11-sweep RK4 pass (ensuring 3-station tracks never pick up upstream Veto/Pb).
   const double zMinScat = std::max(zRef - 1e-6, zMinMeas + 1e-9);
@@ -2141,25 +2724,27 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
 
   std::vector<ScattererSpec> g4Scats;
   if (g4Mat.loaded) {
-    const double pathCorr = std::sqrt(1.0 + tx0 * tx0 + ty0 * ty0);
-    const auto g4Pairs = g4Mat.buildScatterers(
-        x0, y0, zRef, zMaxMeas, pGeV, absQ, pathCorr, includePb);
+    const auto g4Pairs = g4Mat.buildScatterersRK4(
+        zRef, x0, tx0, y0, ty0, kappa, zRef, zMaxMeas, pGeV, absQ, fieldFn, hMm, includePb);
     g4Scats.reserve(g4Pairs.size());
     for (const auto& pr : g4Pairs) g4Scats.push_back({pr.first, pr.second});
   }
 
   const auto [sysActs, sysG4] = buildDualLinearizedSystemsRK4(
-      zRef, x0, tx0, y0, ty0, kappa, meas, actsScats, g4Scats, fieldFn, hMm);
+      zRef, x0, tx0, y0, ty0, kappa, meas, actsScats, g4Scats, fieldFn, hMm, activePbEloss);
 
   const std::vector<double> sig2a(M, kSigmaPitchMm);
   const std::vector<double> sig2bGlob(M, hitCfg.sigma_hit_mc_um * 1e-3);
   const std::vector<double> zerosM(M, 0.0);
 
-  // Precompute MS-only covariance matrices ONCE (shared across all hit-error models & MC draws)
-  const Matrix sigmaMsActs = buildTotalCovarianceV(zerosM, sysActs.J, sysActs.theta0);
+  // Precompute process-noise covariance matrices (MS + optional I4 Pb straggling) ONCE
+  // (shared across all hit-error models & MC width draws)
+  const Matrix sigmaMsActs = buildTotalCovarianceV(
+      zerosM, sysActs.J, sysActs.theta0, sysActs.jKappa, sigmaKappaElossActs);
   Matrix sigmaMsG4;
   if (g4Mat.loaded) {
-    sigmaMsG4 = buildTotalCovarianceV(zerosM, sysG4.J, sysG4.theta0);
+    sigmaMsG4 = buildTotalCovarianceV(
+        zerosM, sysG4.J, sysG4.theta0, sysG4.jKappa, sigmaKappaElossG4);
   }
 
   auto addDiagVar = [&](const Matrix& baseMs, const std::vector<double>& sigMm) -> Matrix {
@@ -2176,7 +2761,8 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
   }
   if (checkGBL) {
     Mat5 covGbl{};
-    if (solveGBL(sysActs.H, sig2a, sysActs.J, sysActs.theta0, covGbl)) {
+    if (solveGBL(sysActs.H, sig2a, sysActs.J, sysActs.theta0, covGbl,
+                 sysActs.jKappa, sigmaKappaElossActs)) {
       res.rel_diff_billoir_gbl = maxRelDiffMat5(cov2aActs, covGbl);
     }
   }
@@ -2194,6 +2780,16 @@ RayCRLBResult evaluateRayAllLevels(double zRef,
     Mat5 cov2aG4{};
     if (solveBilloir(sysG4.H, V_2a_g4, cov2aG4) && cov2aG4[4][4] > 0.0) {
       res.sigma_2a_g4_qop = std::sqrt(cov2aG4[4][4]);
+      if (checkGBL && activePbEloss) {
+        Mat5 covGblG4{};
+        if (solveGBL(sysG4.H, sig2a, sysG4.J, sysG4.theta0, covGblG4,
+                     sysG4.jKappa, sigmaKappaElossG4)) {
+          const double diffG4 = maxRelDiffMat5(cov2aG4, covGblG4);
+          res.rel_diff_billoir_gbl = std::isfinite(res.rel_diff_billoir_gbl)
+                                         ? std::max(res.rel_diff_billoir_gbl, diffG4)
+                                         : diffG4;
+        }
+      }
     }
 
     const Matrix V_2bGlob_g4 = addDiagVar(sigmaMsG4, sig2bGlob);
@@ -2771,6 +3367,448 @@ int runSelfTests(const std::string& fieldPath, const std::string& outputJson) {
                 pass8 ? 1.0 : 0.0, 1.0, pass8 ? 0.0 : 1.0, 0.0);
   }
 
+  // Check 9: Stage 15 Billoir vs augmented Sparse GBL (< 1e-10) WITH I4 Pb energy-loss straggling
+  // enabled across 10-5000 GeV (both ACTS and G4 straggling models, both zero-field-at-IFT
+  // Sherman-Morrison analytical closure and uniform-field non-collinear j_kappa != H[:,4],
+  // plus strict 3-ST isolation).
+  {
+    // C^2-smooth 3-dipole field that is identically zero for z <= -1580 mm (IFT & Pb),
+    // ensuring RK4 O(h^4) accuracy (< 1e-10) independent of intermediate stop planes.
+    auto smoothDipoleField = [](const Vec3& r) -> Vec3 {
+      auto bump = [](double z, double a, double b, double w) -> double {
+        if (z <= a || z >= b) return 0.0;
+        if (z < a + w) {
+          const double u = (z - a) / w;
+          return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+        }
+        if (z > b - w) {
+          const double u = (b - z) / w;
+          return u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+        }
+        return 1.0;
+      };
+      const double f = bump(r.z, -1580.0, -65.0, 100.0) +
+                       bump(r.z, 137.4, 1137.4, 100.0) +
+                       bump(r.z, 1337.4, 2337.4, 100.0);
+      return {-0.568 * f, 0.0, 0.0};
+    };
+    const auto wafers4 = WaferGeometry::buildNominalWafers(true);
+    std::vector<MeasurementSpec> meas4(wafers4.size());
+    for (std::size_t i = 0; i < wafers4.size(); ++i) {
+      meas4[i] = {wafers4[i].center_F.z, wafers4[i].phiAxis_F.x, wafers4[i].phiAxis_F.y, kSigmaPitchMm};
+    }
+    const std::vector<double> sig4(meas4.size(), kSigmaPitchMm);
+
+    double worstGblDiff = 0.0;
+    double worstSmDiff = 0.0;
+    bool increaseOk = true;
+    for (double p : {10.0, 25.0, 100.0, 1000.0, 5000.0}) {
+      std::vector<ScattererSpec> scats = {
+          {-1885.1075, actsHighlandTheta0(0.008, p, 1.0)},
+          {-1853.6075, actsHighlandTheta0(0.009, p, 1.0)},
+          {-1822.1075, actsHighlandTheta0(0.008, p, 1.0)},
+          {-1790.40, actsHighlandTheta0(0.058257, p, 1.0)},
+          {-1768.90, actsHighlandTheta0(0.058257, p, 1.0)},
+          {kZPbCenter, actsHighlandTheta0(100.0 / 5.611801, p, 1.0)},
+          {-1620.40, actsHighlandTheta0(0.058257, p, 1.0)},
+          {-1598.90, actsHighlandTheta0(0.058257, p, 1.0)},
+          {9.3575, actsHighlandTheta0(0.008, p, 1.0)},
+          {40.8575, actsHighlandTheta0(0.009, p, 1.0)},
+          {72.3575, actsHighlandTheta0(0.008, p, 1.0)},
+          {1199.3575, actsHighlandTheta0(0.008, p, 1.0)},
+          {1230.8575, actsHighlandTheta0(0.009, p, 1.0)},
+          {1262.3575, actsHighlandTheta0(0.008, p, 1.0)},
+          {2389.3575, actsHighlandTheta0(0.008, p, 1.0)},
+          {2420.8575, actsHighlandTheta0(0.009, p, 1.0)},
+          {2452.3575, actsHighlandTheta0(0.008, p, 1.0)},
+      };
+      // Test both zero-field-at-IFT (exact Sherman-Morrison closure) and uniform-field (non-collinear)
+      for (int fMode = 0; fMode < 2; ++fMode) {
+        const auto sys = (fMode == 0)
+            ? buildLinearizedSystemRK4(kZRef4St, 0.0, 0.0, 0.0, 0.0, 1.0 / p, meas4, scats, smoothDipoleField, 0.5, true)
+            : buildLinearizedSystemRK4(kZRef4St, 0.0, 0.0, 0.0, 0.0, 1.0 / p, meas4, scats, uniformField, 2.0, true);
+        const Matrix Vno = buildTotalCovarianceV(sig4, sys.J, sys.theta0);
+        Mat5 covNo{};
+        if (!solveBilloir(sys.H, Vno, covNo)) increaseOk = false;
+
+        for (double sigK : {actsI4ElossSigmaKappa(p), g4I4ElossSigmaKappa(p)}) {
+          const Matrix Vel = buildTotalCovarianceV(sig4, sys.J, sys.theta0, sys.jKappa, sigK);
+          Mat5 covB{}, covG{};
+          const bool okB = solveBilloir(sys.H, Vel, covB);
+          const bool okG = solveGBL(sys.H, sig4, sys.J, sys.theta0, covG, sys.jKappa, sigK);
+          if (!okB || !okG || !(covB[4][4] > covNo[4][4])) increaseOk = false;
+          worstGblDiff = std::max(worstGblDiff, maxRelDiffMat5(covB, covG));
+          if (fMode == 0) {
+            const double expVar = covNo[4][4] + sigK * sigK;
+            const double smTotRel = std::abs(covB[4][4] - expVar) / expVar;
+            worstSmDiff = std::max(worstSmDiff, smTotRel);
+            if (sigK * sigK >= 1e-4 * covNo[4][4]) {
+              const double dVar = covB[4][4] - covNo[4][4];
+              const double smDeltaRel = std::abs(dVar - sigK * sigK) / (sigK * sigK);
+              worstSmDiff = std::max(worstSmDiff, smDeltaRel);
+            }
+          }
+        }
+      }
+    }
+
+    // 3-station tracks never traverse z_Pb = -1694.65 mm -> jKappa must remain empty
+    const auto wafers3 = WaferGeometry::buildNominalWafers(false);
+    std::vector<MeasurementSpec> meas3(wafers3.size());
+    for (std::size_t i = 0; i < wafers3.size(); ++i) {
+      meas3[i] = {wafers3[i].center_F.z, wafers3[i].phiAxis_F.x, wafers3[i].phiAxis_F.y, kSigmaPitchMm};
+    }
+    const auto sys3 = buildLinearizedSystemRK4(
+        kZRef3St, 0.0, 0.0, 0.0, 0.0, 1.0 / 100.0, meas3, {}, smoothDipoleField, 1.0, true);
+    const bool st3Isolated = sys3.jKappa.empty();
+    const bool anchorOk =
+        (std::abs(g4I4ElossRelSigma(10.0) - 0.00309358) < 1e-10) &&
+        (std::abs(g4I4ElossRelSigma(100.0) - 0.00092951) < 1e-10) &&
+        (std::abs(g4I4ElossRelSigma(1000.0) - 0.00077403) < 1e-10) &&
+        (std::abs(g4I4ElossRelSigma(5000.0) - 0.00078365) < 1e-10);
+
+    const bool pass9 =
+        (worstGblDiff < 1e-10) && (worstSmDiff < 1e-8) && increaseOk && st3Isolated && anchorOk;
+    recordCheck("billoir_vs_gbl_4st_with_eloss_straggling", pass9,
+                worstGblDiff, 0.0, std::max(worstGblDiff, worstSmDiff), 1e-10);
+  }
+
+  // Check 10: Stage 15 strict passive surface bounds enforcement:
+  // staggered Trigger vol=20/23 y-bounds & exact 4 mm overlap (y in [-7,-3]),
+  // circular Dipole DiscBounds clip (r <= 100/101 mm incl. square corners (71,71)),
+  // rotated==unrotated parity, and !includePb preserving vol=16..28.
+  {
+    auto buildStage15SyntheticMap = [](bool rotated) -> ActsMaterialMap {
+      std::ostringstream js;
+      js << std::setprecision(10);
+      js << "{\"Surfaces\":{\"entries\":[";
+      bool first = true;
+      auto emitSurface = [&](int vol, int lay, int app, int sens,
+                             double txF, double tyF, double tzF,
+                             double halfX, double halfY, double x0, double thick) {
+        if (!first) js << ",";
+        first = false;
+        js << "{\"volume\":" << vol << ",\"layer\":" << lay;
+        if (app > 0) js << ",\"approach\":" << app;
+        if (sens > 0) js << ",\"sensitive\":" << sens;
+        js << ",\"value\":{\"material\":{\"binUtility\":{\"binningdata\":["
+           << "{\"bins\":2,\"max\":" << halfX << ",\"min\":" << -halfX
+           << ",\"option\":\"open\",\"type\":\"equidistant\",\"value\":\"binX\"},"
+           << "{\"bins\":2,\"max\":" << halfY << ",\"min\":" << -halfY
+           << ",\"option\":\"open\",\"type\":\"equidistant\",\"value\":\"binY\"}],"
+           << "\"transform\":{\"rotation\":";
+        if (rotated) {
+          // r_A = (z_F, y_F, -x_F)
+          js << "[0.0,0.0,1.0,0.0,1.0,0.0,-1.0,0.0,0.0],\"translation\":["
+             << tzF << "," << tyF << "," << -txF << "]";
+        } else {
+          js << "[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],\"translation\":["
+             << txF << "," << tyF << "," << tzF << "]";
+        }
+        js << "}},\"data\":[";
+        for (int iy = 0; iy < 2; ++iy) {
+          if (iy > 0) js << ",";
+          js << "[";
+          for (int ix = 0; ix < 2; ++ix) {
+            if (ix > 0) js << ",";
+            js << "{\"material\":[" << x0 << ",652.47,7.41,3.92,1.5968e-4],\"thickness\":"
+               << thick << "}";
+          }
+          js << "]";
+        }
+        js << "]}}}";
+      };
+
+      const std::array<std::tuple<int, int, double>, 12> appSurfs = {{
+          {2, 2, -1885.1075}, {2, 4, -1853.6075}, {2, 6, -1822.1075},
+          {25, 2, 9.3575}, {25, 4, 40.8575}, {25, 6, 72.3575},
+          {27, 2, 1199.3575}, {27, 4, 1230.8575}, {27, 6, 1262.3575},
+          {29, 2, 2389.3575}, {29, 4, 2420.8575}, {29, 6, 2452.3575},
+      }};
+      for (const auto& [v, l, z] : appSurfs) {
+        emitSurface(v, l, 1, 0, 0.0, 0.0, z, 122.88, 126.09, 93.6628, 0.8357);
+      }
+      // 12 passive surfaces of complete FASERNU-04 map
+      emitSurface(4, 2, 0, 1, 0.0, 0.0, -1790.40, 150.0, 150.0, 360.4688, 21.0);
+      emitSurface(7, 2, 0, 1, 0.0, 0.0, -1768.90, 150.0, 150.0, 360.4688, 21.0);
+      emitSurface(9, 2, 0, 1, 0.0, 0.0, -1694.65, 200.0, 175.0, 5.611801, 100.0);
+      emitSurface(11, 2, 0, 1, 0.0, 0.0, -1620.40, 150.0, 150.0, 360.4688, 21.0);
+      emitSurface(14, 2, 0, 1, 0.0, 0.0, -1598.90, 150.0, 150.0, 360.4688, 21.0);
+      emitSurface(16, 2, 0, 1, 0.0, 0.0, -1565.50, 101.0, 101.0, 238.5327, 0.40);
+      emitSurface(17, 2, 0, 1, 0.0, 0.0, -815.30, 100.0, 100.0, 301519.53, 1561.2);
+      emitSurface(18, 2, 0, 1, 0.0, 0.0, -63.80, 101.0, 101.0, 424.3499, 3.00);
+      emitSurface(20, 2, 0, 1, 0.0, +93.0, -36.65, 200.0, 100.0, 316.5366, 11.0);
+      emitSurface(23, 2, 0, 1, 0.0, -103.0, -21.75, 200.0, 100.0, 316.5366, 11.0);
+      emitSurface(26, 2, 0, 1, 0.0, 0.0, 637.40, 100.0, 100.0, 301519.53, 1095.19);
+      emitSurface(28, 2, 0, 1, 0.0, 0.0, 1837.40, 100.0, 100.0, 301519.53, 1095.19);
+      js << "]}}";
+      const std::string s = js.str();
+      JsonParser parser(s);
+      ActsMaterialMap mm;
+      mm.loadFromJson(parser.parse());
+      return mm;
+    };
+
+    const ActsMaterialMap mRot = buildStage15SyntheticMap(true);
+    const ActsMaterialMap mUnrot = buildStage15SyntheticMap(false);
+    auto findVol = [](const ActsMaterialMap& mm, int vol) -> const ActsSurfaceLayer* {
+      for (const auto& s : mm.layers) {
+        if (s.volume == vol && s.isPassive) return &s;
+      }
+      return nullptr;
+    };
+    const double txTrig = 11.0 / 316.5366;
+    const double txAir17 = 1561.2 / 301519.53;
+    const double txWin16 = 0.40 / 238.5327;
+
+    bool boundsOk = (mRot.layers.size() == 24) && (mRot.countPassiveLayers() == 12) &&
+                    (mUnrot.layers.size() == 24) && (mUnrot.countPassiveLayers() == 12);
+    double maxFrameDiff = 0.0;
+    for (const ActsMaterialMap* mm : {&mRot, &mUnrot}) {
+      const auto* v20 = findVol(*mm, 20);
+      const auto* v23 = findVol(*mm, 23);
+      const auto* v16 = findVol(*mm, 16);
+      const auto* v17 = findVol(*mm, 17);
+      const auto* v26 = findVol(*mm, 26);
+      const auto* v28 = findVol(*mm, 28);
+      if (!v20 || !v23 || !v16 || !v17 || !v26 || !v28) {
+        boundsOk = false;
+        break;
+      }
+      boundsOk = boundsOk && !v20->isDisc && !v23->isDisc &&
+                 v16->isDisc && v17->isDisc && v26->isDisc && v28->isDisc;
+      // Trigger vol=20: y in [-7, +193], vol=23: y in [-203, -3]
+      boundsOk = boundsOk &&
+                 (std::abs(v20->lookupTOverX0(0.0, 93.0, -36.65) - txTrig) < 1e-12) &&
+                 (std::abs(v20->lookupTOverX0(0.0, -5.0, -36.65) - txTrig) < 1e-12) &&
+                 (v20->lookupTOverX0(0.0, -7.01, -36.65) == 0.0) &&
+                 (v20->lookupTOverX0(0.0, -50.0, -36.65) == 0.0) &&
+                 (v20->lookupTOverX0(201.0, 93.0, -36.65) == 0.0) &&
+                 (std::abs(v23->lookupTOverX0(0.0, -103.0, -21.75) - txTrig) < 1e-12) &&
+                 (std::abs(v23->lookupTOverX0(0.0, -5.0, -21.75) - txTrig) < 1e-12) &&
+                 (v23->lookupTOverX0(0.0, -2.99, -21.75) == 0.0) &&
+                 (v23->lookupTOverX0(0.0, +50.0, -21.75) == 0.0) &&
+                 (v23->lookupTOverX0(-201.0, -103.0, -21.75) == 0.0);
+      // 4 mm overlap sum: 1x at +50 and -50, 2x at -5
+      const double sumPos50 = v20->lookupTOverX0(0.0, 50.0, -36.65) +
+                              v23->lookupTOverX0(0.0, 50.0, -21.75);
+      const double sumNeg50 = v20->lookupTOverX0(0.0, -50.0, -36.65) +
+                              v23->lookupTOverX0(0.0, -50.0, -21.75);
+      const double sumOvl = v20->lookupTOverX0(0.0, -5.0, -36.65) +
+                            v23->lookupTOverX0(0.0, -5.0, -21.75);
+      boundsOk = boundsOk &&
+                 (std::abs(sumPos50 - txTrig) < 1e-12) &&
+                 (std::abs(sumNeg50 - txTrig) < 1e-12) &&
+                 (std::abs(sumOvl - 2.0 * txTrig) < 1e-12);
+      // Dipole bore disc clip r <= 100 mm (incl. square corner (71, 71) -> r=100.41 > 100!)
+      boundsOk = boundsOk &&
+                 (std::abs(v17->lookupTOverX0(0.0, 0.0, -815.30) - txAir17) < 1e-12) &&
+                 (std::abs(v17->lookupTOverX0(70.0, 70.0, -815.30) - txAir17) < 1e-12) &&
+                 (v17->lookupTOverX0(71.0, 71.0, -815.30) == 0.0) &&
+                 (v17->lookupTOverX0(100.1, 0.0, -815.30) == 0.0) &&
+                 (v26->lookupTOverX0(105.0, 0.0, 637.40) == 0.0) &&
+                 (v28->lookupTOverX0(0.0, 105.0, 1837.40) == 0.0) &&
+                 (std::abs(v16->lookupTOverX0(100.5, 0.0, -1565.50) - txWin16) < 1e-12) &&
+                 (v16->lookupTOverX0(101.1, 0.0, -1565.50) == 0.0) &&
+                 (v16->lookupTOverX0(72.0, 72.0, -1565.50) == 0.0);
+    }
+    // Check rotated vs unrotated bit-parity on Trigger and Dipole discs
+    const std::array<std::pair<double, double>, 5> parityPts = {
+        {{0.0, 50.0}, {0.0, -5.0}, {0.0, -50.0}, {70.0, 70.0}, {71.0, 71.0}}};
+    for (std::size_t i = 0; i < mRot.layers.size() && i < mUnrot.layers.size(); ++i) {
+      const double z = mRot.layers[i].z_F_mm;
+      for (const auto& [qx, qy] : parityPts) {
+        const double vr = mRot.layers[i].lookupTOverX0(qx, qy, z);
+        const double vu = mUnrot.layers[i].lookupTOverX0(qx, qy, z);
+        maxFrameDiff = std::max(maxFrameDiff, std::abs(vr - vu));
+      }
+    }
+    // Verify !includePb skips ONLY I4 Veto+Pb in (-1805, -1580) and preserves vol=16,17,18,20/23,26,28
+    auto zeroField = [](const Vec3&) -> Vec3 { return {0.0, 0.0, 0.0}; };
+    const auto scNoPbPos50 = buildActsScatterers(
+        mRot, kZRef4St, 0.0, 0.0, 50.0, 0.0, 1.0 / 100.0, 100.0, 1.0,
+        -1900.0, 2460.0, zeroField, 5.0, false);
+    const auto scNoPbOvl = buildActsScatterers(
+        mRot, kZRef4St, 0.0, 0.0, -5.0, 0.0, 1.0 / 100.0, 100.0, 1.0,
+        -1900.0, 2460.0, zeroField, 5.0, false);
+    const auto scNoPbOutBore = buildActsScatterers(
+        mRot, kZRef4St, 0.0, 0.0, 105.0, 0.0, 1.0 / 100.0, 100.0, 1.0,
+        -1900.0, 2460.0, zeroField, 5.0, false);
+    // Expected: (0,+50)->12 SCT+6 passive=18; (0,-5)->12+7=19 (Trigger overlap); (0,+105)->12+1=13 (all 5 Dipole discs clipped!)
+    const bool noPbKeepsDipTrig =
+        (scNoPbPos50.size() == 18) && (scNoPbOvl.size() == 19) && (scNoPbOutBore.size() == 13);
+    const bool pass10 = boundsOk && (maxFrameDiff < 1e-12) && noPbKeepsDipTrig;
+    recordCheck("passive_bounds_trigger_overlap_and_dipole_disc_clip", pass10,
+                static_cast<double>(scNoPbPos50.size()), 18.0, maxFrameDiff, 1e-12);
+  }
+
+  // Check 11: Exact bracketed Newton-Raphson mixIQR68 closure (|G(q)| < 1e-13, scale invariance,
+  // monotonicity, median < mixIQR68 < mean < rms, and 2M IID Monte Carlo cross-check).
+  {
+    const std::vector<double> uniformSig(10, 0.025);
+    const double qUnif = computeGaussianMixtureIQR68(uniformSig);
+    const double unifErr = std::abs(qUnif - 0.025) / 0.025;
+
+    // Bimodal FASER-like mixture: 85% clean (0.015), 15% overlap/hybrid (0.045)
+    std::vector<double> sigmas(1000, 0.015);
+    for (std::size_t i = 850; i < 1000; ++i) sigmas[i] = 0.045;
+    const double qMix = computeGaussianMixtureIQR68(sigmas);
+    const double invSqrt2 = 1.0 / std::sqrt(2.0);
+    const double target = std::erf(invSqrt2);
+    double cdfSum = 0.0;
+    for (double s : sigmas) cdfSum += std::erf((qMix / s) * invSqrt2);
+    const double residualG = std::abs(cdfSum / static_cast<double>(sigmas.size()) - target);
+
+    std::vector<double> scaled = sigmas;
+    for (double& s : scaled) s *= 3.7;
+    const double qScaled = computeGaussianMixtureIQR68(scaled);
+    const double scaleErr = std::abs(qScaled - 3.7 * qMix) / (3.7 * qMix);
+
+    std::vector<double> bumped = sigmas;
+    bumped[0] += 0.005;
+    const double qBumped = computeGaussianMixtureIQR68(bumped);
+
+    const StatSummary st = summarizePositiveValues(sigmas);
+    const bool orderOk = (st.median < qMix) && (qMix < st.mean) && (st.mean < st.rms) &&
+                         (qBumped > qMix);
+
+    // Independent 2,000,000-draw IID Monte Carlo cross-check
+    constexpr std::size_t kNMc = 2000000;
+    std::vector<double> samples(kNMc);
+    std::mt19937_64 rng(20261210ULL);
+    std::normal_distribution<double> norm01(0.0, 1.0);
+    for (std::size_t i = 0; i < kNMc; ++i) {
+      const double s = (i < 1700000) ? 0.015 : 0.045;
+      samples[i] = s * norm01(rng);
+    }
+    const std::size_t idxLo = static_cast<std::size_t>(std::llround(0.15865525393145707 * kNMc));
+    const std::size_t idxHi = static_cast<std::size_t>(std::llround(0.84134474606854293 * kNMc));
+    std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(idxLo), samples.end());
+    const double q16 = samples[idxLo];
+    std::nth_element(samples.begin() + static_cast<std::ptrdiff_t>(idxLo),
+                     samples.begin() + static_cast<std::ptrdiff_t>(idxHi), samples.end());
+    const double q84 = samples[idxHi];
+    const double qMc = 0.5 * (q84 - q16);
+    const double mcRelErr = std::abs(qMc - qMix) / qMix;
+
+    const bool pass11 = (unifErr < 1e-14) && (residualG < 1e-13) && (scaleErr < 1e-14) &&
+                        orderOk && (mcRelErr < 3e-3);
+    recordCheck("mix_iqr68_newton_raphson_and_mc_closure", pass11,
+                qMix, qMc, std::max({residualG, scaleErr, mcRelErr}), 3e-3);
+  }
+
+  // Check 12: Stage 15 v2 fine 2D G4MaterialModel loading, zero Voronoi x=0 aliasing,
+  // 4 mm Trigger overlap resolution, dipole-bore NdFeB yoke radius guard (r >= 100 mm),
+  // and local RK4 (x(z_sl), y(z_sl)) bend sampling.
+  {
+    const int nx = 121, ny = 121;
+    std::ostringstream js;
+    js << std::setprecision(8);
+    js << "{\"schema_version\":2,\"geometry\":\"FASERNU-04\",\"conditions\":\"OFLCOND-FASER-05\","
+       << "\"grid_2d\":{\"x_min_mm\":-120.0,\"x_max_mm\":120.0,\"nx\":121,"
+       << "\"y_min_mm\":-120.0,\"y_max_mm\":120.0,\"ny\":121,\"pitch_mm\":2.0},"
+       << "\"axis_z_profile\":["
+       << "{\"z0_mm\":-1865.0,\"z1_mm\":-1855.0,\"X0\":0.022,\"material\":\"Silicon\"},"
+       << "{\"z0_mm\":-1744.65,\"z1_mm\":-1644.65,\"X0\":17.82,\"material\":\"Lead\"},"
+       << "{\"z0_mm\":-36.65,\"z1_mm\":-21.75,\"X0\":0.050,\"material\":\"Scintillator\"},"
+       << "{\"z0_mm\":40.0,\"z1_mm\":55.0,\"X0\":0.022,\"material\":\"Silicon\"},"
+       << "{\"z0_mm\":137.4,\"z1_mm\":1137.4,\"X0\":0.00363,\"material\":\"Air\"},"
+       << "{\"z0_mm\":1230.0,\"z1_mm\":1245.0,\"X0\":0.022,\"material\":\"Silicon\"},"
+       << "{\"z0_mm\":1337.4,\"z1_mm\":2337.4,\"X0\":0.00363,\"material\":\"Air\"},"
+       << "{\"z0_mm\":2420.0,\"z1_mm\":2435.0,\"X0\":0.022,\"material\":\"Silicon\"}"
+       << "],\"blocks_tx0\":{";
+    auto emitFlatGrid = [&](const char* key, auto fn, bool comma) {
+      js << "\"" << key << "\":[";
+      for (int iy = 0; iy < ny; ++iy) {
+        const double y = -120.0 + 2.0 * static_cast<double>(iy);
+        for (int ix = 0; ix < nx; ++ix) {
+          if (iy > 0 || ix > 0) js << ",";
+          const double x = -120.0 + 2.0 * static_cast<double>(ix);
+          js << fn(x, y);
+        }
+      }
+      js << "]" << (comma ? "," : "");
+    };
+    emitFlatGrid("B0_IFT_core", [](double, double) { return 0.022; }, true);
+    emitFlatGrid("B1_VetoPb", [](double, double) { return 17.82; }, true);
+    emitFlatGrid("B2_Dip0Trig", [](double x, double y) {
+      if (std::hypot(x, y) >= 100.0) return 75.0;  // Solid NdFeB magnet yoke
+      return (y >= -7.0 && y <= -3.0) ? 0.085 : 0.050;
+    }, true);
+    emitFlatGrid("B3_S1_core", [](double, double) { return 0.022; }, true);
+    emitFlatGrid("B4_Dip1Air", [](double x, double y) {
+      return (std::hypot(x, y) >= 100.0) ? 75.0 : 0.00363;
+    }, true);
+    emitFlatGrid("B5_S2_core", [](double x, double y) {
+      if (std::abs(x) < 0.5) return 0.042;
+      if (y < -20.0) return 0.055;
+      return 0.022;
+    }, true);
+    emitFlatGrid("B6_Dip2Air", [](double x, double y) {
+      return (std::hypot(x, y) >= 100.0) ? 75.0 : 0.00363;
+    }, true);
+    emitFlatGrid("B7_S3_core", [](double, double) { return 0.022; }, false);
+    js << "}}";
+    const std::string jsonStr = js.str();
+    JsonParser parser(jsonStr);
+    G4MaterialModel g4v2;
+    g4v2.loadFromJson(parser.parse());
+
+    const bool metaOk = g4v2.loaded && g4v2.is2DGrid && (g4v2.schemaVersion == 2);
+    const bool voronoiOk =
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B5_S2_core, 0.0, 0.0) - 0.042) < 1e-12) &&
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B5_S2_core, 2.0, 0.0) - 0.022) < 1e-12) &&
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B5_S2_core, 25.0, 0.0) - 0.022) < 1e-12);
+    const bool trigOk =
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B2_Dip0Trig, 25.0, -5.0) - 0.085) < 1e-12) &&
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B2_Dip0Trig, 25.0, -2.0) - 0.050) < 1e-12) &&
+        (std::abs(g4v2.lookup2DSubBlock(G4MaterialModel::kSB_B2_Dip0Trig, 25.0, -8.0) - 0.050) < 1e-12);
+
+    // Dipole-bore yoke guard: zero 75 X0 NdFeB pickup at (71.1, -70.1) (r=99.84 mm snapping trap)
+    // and (0.0, -115.0) (10 GeV deflected track), while preserving y in [-7, -3] Trigger overlap at (98.0, -5.0).
+    G4MaterialSlice slB2{-29.2, 0.050, 2, false};
+    G4MaterialSlice slB4{637.4, 0.00363, 4, false};
+    G4MaterialSlice slB6{1837.4, 0.00363, 6, false};
+    const bool yokeGuardOk =
+        (std::abs(g4v2.scaleSlice2D(slB4, 71.1, -70.1) - 0.00363) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB4, 0.0, -115.0) - 0.00363) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB6, 71.1, -70.1) - 0.00363) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB6, 0.0, -115.0) - 0.00363) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB2, 71.1, -70.1) - 0.050) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB2, 0.0, -115.0) - 0.050) < 1e-12) &&
+        (std::abs(g4v2.scaleSlice2D(slB2, 98.0, -5.0) - 0.085) < 1e-12);
+
+    // Local RK4 bend test: at p=10 GeV in uniform -0.55 T field starting from (25, 0) at z=-1915,
+    // track bends to y(S2) ~ -82 mm < -20 mm -> picks up 0.055 S2 slice, AND bends past -100 mm
+    // inside B6_Dip2Air without ever sampling the 75 X0 NdFeB yoke!
+    // At p=5000 GeV, y(S2) ~ -0.16 mm >= -20 mm -> picks up 0.022 S2 slice!
+    const auto scLowP = g4v2.buildScatterersRK4(
+        kZRef4St, 25.0, 0.0, 0.0, 0.0, 1.0 / 10.0, kZRef4St, 2450.0, 10.0, 1.0, uniformField, 2.0, true);
+    const auto scHighP = g4v2.buildScatterersRK4(
+        kZRef4St, 25.0, 0.0, 0.0, 0.0, 1.0 / 5000.0, kZRef4St, 2450.0, 5000.0, 1.0, uniformField, 2.0, true);
+    double thS2Low = 0.0, thS2High = 0.0;
+    double maxDipAirThLow = 0.0;
+    for (const auto& [z, th] : scLowP) {
+      if (std::abs(z - 1237.5) < 5.0) thS2Low = th;
+      if ((z > 100.0 && z < 1180.0) || (z > 1290.0 && z < 2370.0)) {
+        maxDipAirThLow = std::max(maxDipAirThLow, th);
+      }
+    }
+    for (const auto& [z, th] : scHighP) {
+      if (std::abs(z - 1237.5) < 5.0) thS2High = th;
+    }
+    const double expLowMin = actsHighlandTheta0(0.055, 10.0, 1.0);
+    const double expLowClean = actsHighlandTheta0(0.022, 10.0, 1.0);
+    const double expHigh = actsHighlandTheta0(0.022, 5000.0, 1.0);
+    const bool rk4BendOk =
+        (thS2Low >= expLowMin * 0.999) && (thS2Low > 1.5 * expLowClean) &&
+        (maxDipAirThLow > 0.0) && (maxDipAirThLow < 1.0e-3) &&
+        (std::abs(thS2High - expHigh) / expHigh < 1e-4);
+    const bool pass12 = metaOk && voronoiOk && trigOk && yokeGuardOk && rk4BendOk;
+    recordCheck("g4_2d_grid_local_rk4_lookup", pass12,
+                thS2Low, expLowMin, std::abs(thS2High - expHigh) / expHigh, 1e-4);
+  }
+
   report << "\n  ],\n  \"all_pass\": " << (allPass ? "true" : "false") << "\n}\n";
   if (!outputJson.empty()) {
     std::ofstream ofs(outputJson);
@@ -2799,8 +3837,10 @@ struct RayCoord {
 
 // Deterministic uniform-area Vogel / Fibonacci disk quadrature matching FaserParticleGun(radius=-R).
 // Eliminates x=0 / y=0 module-overlap axis aliasing and non-uniform radial weighting.
-std::vector<RayCoord> buildDiskRays(double maxRmm) {
-  const std::size_t nRays = (maxRmm <= 55.0) ? 64 : 100;
+std::vector<RayCoord> buildDiskRays(double maxRmm, std::size_t nVogelRays = 100,
+                                    bool nVogelExplicit = false) {
+  const std::size_t nRays =
+      nVogelExplicit ? nVogelRays : ((maxRmm <= 55.0) ? 64 : nVogelRays);
   const double goldenAngle = kPi * (3.0 - std::sqrt(5.0));
   std::vector<RayCoord> pts;
   pts.reserve(nRays);
@@ -2813,13 +3853,36 @@ std::vector<RayCoord> buildDiskRays(double maxRmm) {
   return pts;
 }
 
+template <typename FieldFn>
+bool rayStaysInBore(double zRef, double x0, double y0, double kappaGeVinv,
+                    bool fourStation, double boreRadiusMm,
+                    const FieldFn& fieldFn, double hMm) {
+  const std::vector<double> zChecks =
+      fourStation
+          ? std::vector<double>{-1565.5, -815.3, -63.8, kZ_S1, 637.4, kZ_S2, 1837.4, kZ_S3}
+          : std::vector<double>{kZ_S1, 637.4, kZ_S2, 1837.4, kZ_S3};
+  const RayState st0 = stateFromParams(x0, 0.0, y0, 0.0, zRef);
+  const auto states = propagateRK4MultiZ(st0, zChecks, kappaGeVinv, fieldFn, hMm);
+  for (const auto& st : states) {
+    if (!std::isfinite(st.r.x) || !std::isfinite(st.r.y) ||
+        std::hypot(st.r.x, st.r.y) > boreRadiusMm) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int runGridMode(const std::string& fieldPath,
                 const std::string& waferGeomPath,
                 const std::string& actsMatPath,
                 const std::string& g4RaytracePath,
                 const HitErrorConfig& hitCfg,
                 double hMm,
-                const std::string& outputJson) {
+                const std::string& outputJson,
+                std::size_t nVogelRays = 100,
+                bool nVogelExplicit = false,
+                const std::string& apertureStat = "rms",
+                bool enableElossStraggling = true) {
   FaserFieldTable fmap;
   fmap.load(fieldPath);
   auto fieldFn = [&](const Vec3& r) { return fmap.getField(r); };
@@ -2845,34 +3908,45 @@ int runGridMode(const std::string& fieldPath,
     bool fourStation;
     bool includePb;
     bool deduplicate;
+    bool requireInBore;
+    double boreRadiusMm;
     std::vector<RayCoord> coords;
   };
+  const auto diskR50 = buildDiskRays(50.0, nVogelRays, nVogelExplicit);
+  const auto diskR85 = buildDiskRays(85.0, nVogelRays, nVogelExplicit);
   const std::vector<RaySetDef> raySets = {
-      {"3st_on_axis_non_overlap", false, true, true, {{25.0, 0.0}}},
-      {"3st_on_axis_overlap", false, true, false, {{0.0, 0.0}}},
-      {"3st_inner_bore_r50", false, true, true, buildDiskRays(50.0)},
-      {"3st_full_bore_r85", false, true, false, buildDiskRays(85.0)},
-      {"4st_on_axis_non_overlap", true, true, true, {{25.0, 0.0}}},
-      {"4st_on_axis_overlap", true, true, false, {{0.0, 0.0}}},
-      {"4st_inner_bore_r50", true, true, true, buildDiskRays(50.0)},
-      {"4st_full_bore_r85", true, true, false, buildDiskRays(85.0)},
-      {"4st_no_pb_non_overlap", true, false, true, {{25.0, 0.0}}},
-      {"4st_no_pb_full_bore_r85", true, false, false, buildDiskRays(85.0)},
+      {"3st_on_axis_non_overlap", false, true, true, false, 100.0, {{25.0, 0.0}}},
+      {"3st_on_axis_overlap", false, true, false, false, 100.0, {{0.0, 0.0}}},
+      {"3st_inner_bore_r50", false, true, true, false, 100.0, diskR50},
+      {"3st_full_bore_r85", false, true, false, false, 100.0, diskR85},
+      {"4st_on_axis_non_overlap", true, true, true, false, 100.0, {{25.0, 0.0}}},
+      {"4st_on_axis_overlap", true, true, false, false, 100.0, {{0.0, 0.0}}},
+      {"4st_inner_bore_r50", true, true, true, false, 100.0, diskR50},
+      {"4st_full_bore_r85", true, true, false, false, 100.0, diskR85},
+      {"4st_no_pb_non_overlap", true, false, true, false, 100.0, {{25.0, 0.0}}},
+      {"4st_no_pb_full_bore_r85", true, false, false, false, 100.0, diskR85},
+      {"3st_in_bore_r85", false, true, false, true, 100.0, diskR85},
+      {"4st_in_bore_r85", true, true, false, true, 100.0, diskR85},
+      {"4st_no_pb_in_bore_r85", true, false, false, true, 100.0, diskR85},
   };
   constexpr std::size_t kIdx3StAperture = 3;
   constexpr std::size_t kIdx4StPbAperture = 7;
   constexpr std::size_t kIdx4StNoPbAperture = 9;
+  constexpr std::size_t kIdx3StInBore = 10;
+  constexpr std::size_t kIdx4StPbInBore = 11;
+  constexpr std::size_t kIdx4StNoPbInBore = 12;
 
   struct AggPoint {
     double p_GeV{0.0};
-    double l2a_acts_mean{0.0}, l2a_acts_rms{0.0};
-    double l2a_g4_mean{0.0}, l2a_g4_rms{0.0};
-    double l2b_global_acts_mean{0.0}, l2b_global_acts_rms{0.0};
-    double l2b_global_g4_mean{0.0}, l2b_global_g4_rms{0.0};
-    double l2b_width_acts_mean{0.0}, l2b_width_acts_rms{0.0};
-    double l2b_width_g4_mean{0.0}, l2b_width_g4_rms{0.0};
-    double l2b_sandwich_acts_mean{0.0}, l2b_sandwich_acts_rms{0.0};
-    double l2b_sandwich_g4_mean{0.0}, l2b_sandwich_g4_rms{0.0};
+    std::size_t n_rays_used{0};
+    StatSummary l2a_acts;
+    StatSummary l2a_g4;
+    StatSummary l2b_global_acts;
+    StatSummary l2b_global_g4;
+    StatSummary l2b_width_acts;
+    StatSummary l2b_width_g4;
+    StatSummary l2b_sandwich_acts;
+    StatSummary l2b_sandwich_g4;
     double max_billoir_gbl_reldiff{0.0};
   };
 
@@ -2904,23 +3978,39 @@ int runGridMode(const std::string& fieldPath,
       const auto& def = raySets[rs];
       const double zRef = def.fourStation ? kZRef4St : kZRef3St;
 
-      auto acc = [](double& sum, double& sum2, int& cnt, double val) {
-        if (std::isfinite(val) && val > 0.0) {
-          sum += val;
-          sum2 += val * val;
-          ++cnt;
-        }
-      };
+      const std::size_t nC = def.coords.size();
+      std::vector<double> v2aA;
+      std::vector<double> v2aG;
+      std::vector<double> v2bGA;
+      std::vector<double> v2bGG;
+      std::vector<double> v2bWA;
+      std::vector<double> v2bWG;
+      std::vector<double> vSandA;
+      std::vector<double> vSandG;
+      v2aA.reserve(nC);
+      v2aG.reserve(nC);
+      v2bGA.reserve(nC);
+      v2bGG.reserve(nC);
+      v2bWA.reserve(nC);
+      v2bWG.reserve(nC);
+      vSandA.reserve(nC);
+      vSandG.reserve(nC);
 
-      double s2aA = 0, s2aA2 = 0, s2aG = 0, s2aG2 = 0;
-      double s2bGA = 0, s2bGA2 = 0, s2bGG = 0, s2bGG2 = 0;
-      double s2bWA = 0, s2bWA2 = 0, s2bWG = 0, s2bWG2 = 0;
-      double sSandA = 0, sSandA2 = 0, sSandG = 0, sSandG2 = 0;
-      int c2aA = 0, c2aG = 0, c2bGA = 0, c2bGG = 0, c2bWA = 0, c2bWG = 0, cSandA = 0, cSandG = 0;
       double maxDiff = 0.0;
+      std::size_t nUsed = 0;
+      bool checkedGbl = false;
 
-      for (std::size_t r = 0; r < def.coords.size(); ++r) {
-        const bool doGbl = (r == 0);  // Verify Billoir == GBL at every momentum point
+      for (std::size_t r = 0; r < nC; ++r) {
+        if (def.requireInBore) {
+          if (!rayStaysInBore(zRef, def.coords[r].x_mm, def.coords[r].y_mm, 1.0 / p,
+                              def.fourStation, def.boreRadiusMm, fieldFn, hMm)) {
+            continue;
+          }
+        }
+        const bool doGbl = !checkedGbl;  // Verify Billoir == GBL at every momentum point
+        checkedGbl = true;
+        ++nUsed;
+
         // Deterministic SplitMix64-mixed seed per (raySet, pIdx, rayIdx): OpenMP-schedule invariant
         std::uint64_t seed =
             (static_cast<std::uint64_t>(rs) * 0x9E3779B97F4A7C15ULL) ^
@@ -2935,43 +4025,33 @@ int runGridMode(const std::string& fieldPath,
         const RayCRLBResult res = evaluateRayAllLevels(
             zRef, def.coords[r].x_mm, 0.0, def.coords[r].y_mm, 0.0,
             p, +1.0, rayWafers[rs][r], {}, actsMat, g4Mat, hitCfg,
-            fieldFn, hMm, def.includePb, doGbl, seed);
+            fieldFn, hMm, def.includePb, doGbl, seed, enableElossStraggling);
 
         // Convert sigma(q/p) [GeV^-1] -> dimensionless delta = p * sigma(q/p)
-        acc(s2aA, s2aA2, c2aA, p * res.sigma_2a_acts_qop);
-        acc(s2aG, s2aG2, c2aG, p * res.sigma_2a_g4_qop);
-        acc(s2bGA, s2bGA2, c2bGA, p * res.sigma_2b_global_acts_qop);
-        acc(s2bGG, s2bGG2, c2bGG, p * res.sigma_2b_global_g4_qop);
-        acc(s2bWA, s2bWA2, c2bWA, p * res.sigma_2b_width_acts_qop);
-        acc(s2bWG, s2bWG2, c2bWG, p * res.sigma_2b_width_g4_qop);
-        acc(sSandA, sSandA2, cSandA, p * res.sigma_2b_sandwich_acts_qop);
-        acc(sSandG, sSandG2, cSandG, p * res.sigma_2b_sandwich_g4_qop);
+        v2aA.push_back(p * res.sigma_2a_acts_qop);
+        v2aG.push_back(p * res.sigma_2a_g4_qop);
+        v2bGA.push_back(p * res.sigma_2b_global_acts_qop);
+        v2bGG.push_back(p * res.sigma_2b_global_g4_qop);
+        v2bWA.push_back(p * res.sigma_2b_width_acts_qop);
+        v2bWG.push_back(p * res.sigma_2b_width_g4_qop);
+        vSandA.push_back(p * res.sigma_2b_sandwich_acts_qop);
+        vSandG.push_back(p * res.sigma_2b_sandwich_g4_qop);
         if (std::isfinite(res.rel_diff_billoir_gbl)) {
           maxDiff = std::max(maxDiff, res.rel_diff_billoir_gbl);
         }
       }
 
-      auto finishMean = [](double s, int c) { return (c > 0) ? (s / c) : 0.0; };
-      auto finishRms = [](double s2, int c) { return (c > 0) ? std::sqrt(s2 / c) : 0.0; };
-
       AggPoint ap;
       ap.p_GeV = p;
-      ap.l2a_acts_mean = finishMean(s2aA, c2aA);
-      ap.l2a_acts_rms = finishRms(s2aA2, c2aA);
-      ap.l2a_g4_mean = finishMean(s2aG, c2aG);
-      ap.l2a_g4_rms = finishRms(s2aG2, c2aG);
-      ap.l2b_global_acts_mean = finishMean(s2bGA, c2bGA);
-      ap.l2b_global_acts_rms = finishRms(s2bGA2, c2bGA);
-      ap.l2b_global_g4_mean = finishMean(s2bGG, c2bGG);
-      ap.l2b_global_g4_rms = finishRms(s2bGG2, c2bGG);
-      ap.l2b_width_acts_mean = finishMean(s2bWA, c2bWA);
-      ap.l2b_width_acts_rms = finishRms(s2bWA2, c2bWA);
-      ap.l2b_width_g4_mean = finishMean(s2bWG, c2bWG);
-      ap.l2b_width_g4_rms = finishRms(s2bWG2, c2bWG);
-      ap.l2b_sandwich_acts_mean = finishMean(sSandA, cSandA);
-      ap.l2b_sandwich_acts_rms = finishRms(sSandA2, cSandA);
-      ap.l2b_sandwich_g4_mean = finishMean(sSandG, cSandG);
-      ap.l2b_sandwich_g4_rms = finishRms(sSandG2, cSandG);
+      ap.n_rays_used = nUsed;
+      ap.l2a_acts = summarizePositiveValues(v2aA);
+      ap.l2a_g4 = summarizePositiveValues(v2aG);
+      ap.l2b_global_acts = summarizePositiveValues(v2bGA);
+      ap.l2b_global_g4 = summarizePositiveValues(v2bGG);
+      ap.l2b_width_acts = summarizePositiveValues(v2bWA);
+      ap.l2b_width_g4 = summarizePositiveValues(v2bWG);
+      ap.l2b_sandwich_acts = summarizePositiveValues(vSandA);
+      ap.l2b_sandwich_g4 = summarizePositiveValues(vSandG);
       ap.max_billoir_gbl_reldiff = maxDiff;
       allResults[rs][pi] = ap;
     } catch (const std::exception& ex) {
@@ -3005,13 +4085,15 @@ int runGridMode(const std::string& fieldPath,
     }
   }
 
+  const bool useMixIqrPrimary = (apertureStat == "mix_iqr68");
+
   // Write JSON output
   std::ofstream ofs(outputJson);
   if (!ofs) throw std::runtime_error("Cannot open output JSON: " + outputJson);
   ofs << std::setprecision(10);
   ofs << "{\n";
   ofs << "  \"label\": \"[THEORETICAL BOUND]\",\n";
-  ofs << "  \"schema_version\": 1,\n";
+  ofs << "  \"schema_version\": 2,\n";
   ofs << "  \"frame\": \"physical_faser_F_mm\",\n";
   ofs << "  \"observable\": \"delta_qop = p_truth * sigma(q/p) [dimensionless]\",\n";
   ofs << "  \"constants\": {\n";
@@ -3032,10 +4114,17 @@ int runGridMode(const std::string& fieldPath,
   ofs << "    \"frac_w2\": " << hitCfg.frac_w2 << ",\n";
   ofs << "    \"frac_w3p\": " << hitCfg.frac_w3p << ",\n";
   ofs << "    \"mc_width_draws\": " << hitCfg.mc_width_draws << ",\n";
+  ofs << "    \"n_vogel_rays\": " << nVogelRays << ",\n";
   ofs << "    \"g4_material_loaded\": " << (g4Mat.loaded ? "true" : "false") << ",\n";
+  ofs << "    \"g4_material_schema_version\": " << g4Mat.schemaVersion << ",\n";
+  ofs << "    \"g4_material_is_2d_grid\": " << (g4Mat.is2DGrid ? "true" : "false") << ",\n";
+  ofs << "    \"eloss_straggling_enabled\": " << (enableElossStraggling ? "true" : "false") << ",\n";
   ofs << "    \"n_acts_material_layers\": " << actsMat.layers.size() << ",\n";
   ofs << "    \"n_acts_passive_layers\": " << actsMat.countPassiveLayers() << ",\n";
-  ofs << "    \"aperture_aggregation\": \"uniform_area_vogel_disk_rms\",\n";
+  ofs << "    \"aperture_stat\": \"" << apertureStat << "\",\n";
+  ofs << "    \"aperture_aggregation\": \""
+      << (useMixIqrPrimary ? "uniform_area_vogel_disk_mix_iqr68" : "uniform_area_vogel_disk_rms")
+      << "\",\n";
   ofs << "    \"primary_l2b_material\": \"" << (g4Mat.loaded ? "G4" : "ACTS") << "\",\n";
   ofs << "    \"max_billoir_gbl_reldiff\": " << globalMaxRelDiff << "\n";
   ofs << "  },\n";
@@ -3089,13 +4178,22 @@ int runGridMode(const std::string& fieldPath,
   writeVec("L1_4st_nopb", l14stNoPb, false);
   ofs << "  },\n";
 
-  // Level 2 ray sets
+  // Level 2 ray sets (emit mean, rms, median, mix_iqr68 for all 8 estimators)
   ofs << "  \"level2\": {\n";
   for (std::size_t rs = 0; rs < raySets.size(); ++rs) {
     ofs << "    \"" << raySets[rs].name << "\": {\n";
     ofs << "      \"n_rays\": " << raySets[rs].coords.size() << ",\n";
     ofs << "      \"four_station\": " << (raySets[rs].fourStation ? "true" : "false") << ",\n";
     ofs << "      \"include_pb\": " << (raySets[rs].includePb ? "true" : "false") << ",\n";
+    ofs << "      \"require_in_bore\": " << (raySets[rs].requireInBore ? "true" : "false") << ",\n";
+    if (raySets[rs].requireInBore) {
+      ofs << "      \"n_in_bore_rays\": [";
+      for (std::size_t i = 0; i < nP; ++i) {
+        if (i > 0) ofs << ", ";
+        ofs << allResults[rs][i].n_rays_used;
+      }
+      ofs << "],\n";
+    }
     auto extract = [&](auto getter) {
       std::vector<double> v(nP);
       for (std::size_t i = 0; i < nP; ++i) v[i] = getter(allResults[rs][i]);
@@ -3109,51 +4207,62 @@ int runGridMode(const std::string& fieldPath,
       }
       ofs << "]" << (comma ? "," : "") << "\n";
     };
-    writeVec6("L2a_ACTS_mean", extract([](const AggPoint& a) { return a.l2a_acts_mean; }), true);
-    writeVec6("L2a_ACTS_rms", extract([](const AggPoint& a) { return a.l2a_acts_rms; }), true);
-    writeVec6("L2a_G4_mean", extract([](const AggPoint& a) { return a.l2a_g4_mean; }), true);
-    writeVec6("L2a_G4_rms", extract([](const AggPoint& a) { return a.l2a_g4_rms; }), true);
-    writeVec6("L2b_global_ACTS_mean", extract([](const AggPoint& a) { return a.l2b_global_acts_mean; }), true);
-    writeVec6("L2b_global_ACTS_rms", extract([](const AggPoint& a) { return a.l2b_global_acts_rms; }), true);
-    writeVec6("L2b_global_G4_mean", extract([](const AggPoint& a) { return a.l2b_global_g4_mean; }), true);
-    writeVec6("L2b_global_G4_rms", extract([](const AggPoint& a) { return a.l2b_global_g4_rms; }), true);
-    writeVec6("L2b_width_ACTS_mean", extract([](const AggPoint& a) { return a.l2b_width_acts_mean; }), true);
-    writeVec6("L2b_width_ACTS_rms", extract([](const AggPoint& a) { return a.l2b_width_acts_rms; }), true);
-    writeVec6("L2b_width_G4_mean", extract([](const AggPoint& a) { return a.l2b_width_g4_mean; }), true);
-    writeVec6("L2b_width_G4_rms", extract([](const AggPoint& a) { return a.l2b_width_g4_rms; }), true);
-    writeVec6("L2b_sandwich_ACTS_mean", extract([](const AggPoint& a) { return a.l2b_sandwich_acts_mean; }), true);
-    writeVec6("L2b_sandwich_ACTS_rms", extract([](const AggPoint& a) { return a.l2b_sandwich_acts_rms; }), true);
-    writeVec6("L2b_sandwich_G4_mean", extract([](const AggPoint& a) { return a.l2b_sandwich_g4_mean; }), true);
-    writeVec6("L2b_sandwich_G4_rms", extract([](const AggPoint& a) { return a.l2b_sandwich_g4_rms; }), true);
+    auto writeStatSuite = [&](const std::string& prefix, auto statGetter) {
+      writeVec6(prefix + "_mean", extract([&](const AggPoint& a) { return statGetter(a).mean; }), true);
+      writeVec6(prefix + "_rms", extract([&](const AggPoint& a) { return statGetter(a).rms; }), true);
+      writeVec6(prefix + "_median", extract([&](const AggPoint& a) { return statGetter(a).median; }), true);
+      writeVec6(prefix + "_mix_iqr68", extract([&](const AggPoint& a) { return statGetter(a).mix_iqr68; }), true);
+    };
+    writeStatSuite("L2a_ACTS", [](const AggPoint& a) -> const StatSummary& { return a.l2a_acts; });
+    writeStatSuite("L2a_G4", [](const AggPoint& a) -> const StatSummary& { return a.l2a_g4; });
+    writeStatSuite("L2b_global_ACTS", [](const AggPoint& a) -> const StatSummary& { return a.l2b_global_acts; });
+    writeStatSuite("L2b_global_G4", [](const AggPoint& a) -> const StatSummary& { return a.l2b_global_g4; });
+    writeStatSuite("L2b_width_ACTS", [](const AggPoint& a) -> const StatSummary& { return a.l2b_width_acts; });
+    writeStatSuite("L2b_width_G4", [](const AggPoint& a) -> const StatSummary& { return a.l2b_width_g4; });
+    writeStatSuite("L2b_sandwich_ACTS", [](const AggPoint& a) -> const StatSummary& { return a.l2b_sandwich_acts; });
+    writeStatSuite("L2b_sandwich_G4", [](const AggPoint& a) -> const StatSummary& { return a.l2b_sandwich_g4; });
     writeVec6("max_billoir_gbl_reldiff", extract([](const AggPoint& a) { return a.max_billoir_gbl_reldiff; }), false);
     ofs << "    }" << (rs + 1 < raySets.size() ? "," : "") << "\n";
   }
   ofs << "  },\n";
 
-  // Convenience structured & flat aliases for direct M6 stage13_analyze / stage13_figures ingestion.
-  // Uses exact frequentist aperture RMS bound sqrt(E[sigma^2]) on uniform-area r<=85 mm Vogel disk,
-  // mapping physical L2b & sandwich curves to true Geant4 material when loaded (ACTS fallback only
-  // when --g4-raytrace is omitted), while keeping L2a_ACTS as the exact KF covariance benchmark.
+  // Convenience structured & flat aliases for direct stage13/14/15 analysis ingestion.
+  // Always emits aperture (following --aperture-stat), aperture_rms, aperture_mix_iqr68,
+  // aperture_in_bore_rms, and aperture_in_bore_mix_iqr68.
   const bool useG4 = g4Mat.loaded;
   auto extractRs = [&](std::size_t rsIdx, auto getter) {
     std::vector<double> v(nP);
     for (std::size_t i = 0; i < nP; ++i) v[i] = getter(allResults[rsIdx][i]);
     return v;
   };
-  auto getL2aActs = [](const AggPoint& a) { return a.l2a_acts_rms; };
-  auto getL2aG4 = [&](const AggPoint& a) { return useG4 ? a.l2a_g4_rms : a.l2a_acts_rms; };
-  auto getL2bGlob = [&](const AggPoint& a) {
-    return useG4 ? a.l2b_global_g4_rms : a.l2b_global_acts_rms;
+  auto pickStat = [](const StatSummary& s, bool mixIqr) { return mixIqr ? s.mix_iqr68 : s.rms; };
+  auto getL2aActs = [&pickStat](bool mixIqr) {
+    return [&pickStat, mixIqr](const AggPoint& a) { return pickStat(a.l2a_acts, mixIqr); };
   };
-  auto getL2bWidth = [&](const AggPoint& a) {
-    return useG4 ? a.l2b_width_g4_rms : a.l2b_width_acts_rms;
+  auto getL2aG4 = [&pickStat, useG4](bool mixIqr) {
+    return [&pickStat, useG4, mixIqr](const AggPoint& a) {
+      return pickStat(useG4 ? a.l2a_g4 : a.l2a_acts, mixIqr);
+    };
   };
-  auto getL2bSand = [&](const AggPoint& a) {
-    return useG4 ? a.l2b_sandwich_g4_rms : a.l2b_sandwich_acts_rms;
+  auto getL2bGlob = [&pickStat, useG4](bool mixIqr) {
+    return [&pickStat, useG4, mixIqr](const AggPoint& a) {
+      return pickStat(useG4 ? a.l2b_global_g4 : a.l2b_global_acts, mixIqr);
+    };
+  };
+  auto getL2bWidth = [&pickStat, useG4](bool mixIqr) {
+    return [&pickStat, useG4, mixIqr](const AggPoint& a) {
+      return pickStat(useG4 ? a.l2b_width_g4 : a.l2b_width_acts, mixIqr);
+    };
+  };
+  auto getL2bSand = [&pickStat, useG4](bool mixIqr) {
+    return [&pickStat, useG4, mixIqr](const AggPoint& a) {
+      return pickStat(useG4 ? a.l2b_sandwich_g4 : a.l2b_sandwich_acts, mixIqr);
+    };
   };
 
-  auto writeApertureBlock = [&](const std::string& blkName, std::size_t rsIdx, bool comma) {
-    ofs << "  \"" << blkName << "\": {\n    \"aperture\": {\n";
+  auto writeSubAperture = [&](const std::string& subName, std::size_t rsIdx,
+                              bool mixIqr, bool comma) {
+    ofs << "    \"" << subName << "\": {\n";
     auto writeA = [&](const std::string& k, const std::vector<double>& v, bool c) {
       ofs << "      \"" << k << "\": [";
       for (std::size_t i = 0; i < v.size(); ++i) {
@@ -3162,33 +4271,46 @@ int runGridMode(const std::string& fieldPath,
       }
       ofs << "]" << (c ? "," : "") << "\n";
     };
-    writeA("L2a_ACTS", extractRs(rsIdx, getL2aActs), true);
-    writeA("L2a_G4", extractRs(rsIdx, getL2aG4), true);
-    writeA("L2b_global", extractRs(rsIdx, getL2bGlob), true);
-    writeA("L2b_width", extractRs(rsIdx, getL2bWidth), true);
-    writeA("L2b_sandwich", extractRs(rsIdx, getL2bSand), false);
-    ofs << "    }\n  }" << (comma ? "," : "") << "\n";
+    writeA("L2a_ACTS", extractRs(rsIdx, getL2aActs(mixIqr)), true);
+    writeA("L2a_G4", extractRs(rsIdx, getL2aG4(mixIqr)), true);
+    writeA("L2b_global", extractRs(rsIdx, getL2bGlob(mixIqr)), true);
+    writeA("L2b_width", extractRs(rsIdx, getL2bWidth(mixIqr)), true);
+    writeA("L2b_sandwich", extractRs(rsIdx, getL2bSand(mixIqr)), false);
+    ofs << "    }" << (comma ? "," : "") << "\n";
   };
-  writeApertureBlock("3st", kIdx3StAperture, true);
-  writeApertureBlock("4st_pb", kIdx4StPbAperture, true);
-  writeApertureBlock("4st_no_pb", kIdx4StNoPbAperture, true);
+
+  auto writeApertureBlock = [&](const std::string& blkName, std::size_t rsFullIdx,
+                                std::size_t rsInBoreIdx, bool comma) {
+    ofs << "  \"" << blkName << "\": {\n";
+    writeSubAperture("aperture", rsFullIdx, useMixIqrPrimary, true);
+    writeSubAperture("aperture_rms", rsFullIdx, false, true);
+    writeSubAperture("aperture_mix_iqr68", rsFullIdx, true, true);
+    writeSubAperture("aperture_in_bore_rms", rsInBoreIdx, false, true);
+    writeSubAperture("aperture_in_bore_mix_iqr68", rsInBoreIdx, true, false);
+    ofs << "  }" << (comma ? "," : "") << "\n";
+  };
+  writeApertureBlock("3st", kIdx3StAperture, kIdx3StInBore, true);
+  writeApertureBlock("4st_pb", kIdx4StPbAperture, kIdx4StPbInBore, true);
+  writeApertureBlock("4st_no_pb", kIdx4StNoPbAperture, kIdx4StNoPbInBore, true);
 
   ofs << "  \"curves_rel_qop\": {\n";
-  writeVec("L2a_ACTS_3st", extractRs(kIdx3StAperture, getL2aActs), true);
-  writeVec("L2a_G4_3st", extractRs(kIdx3StAperture, getL2aG4), true);
-  writeVec("L2b_global_3st", extractRs(kIdx3StAperture, getL2bGlob), true);
-  writeVec("L2b_width_3st", extractRs(kIdx3StAperture, getL2bWidth), true);
-  writeVec("L2b_sandwich_3st", extractRs(kIdx3StAperture, getL2bSand), true);
-  writeVec("L2b_width_4st_pb", extractRs(kIdx4StPbAperture, getL2bWidth), true);
-  writeVec("L2a_4st_no_pb", extractRs(kIdx4StNoPbAperture, getL2aG4), true);
-  writeVec("crlb_2a_acts_qop", extractRs(kIdx3StAperture, getL2aActs), true);
-  writeVec("crlb_2a_g4_qop", extractRs(kIdx3StAperture, getL2aG4), true);
-  writeVec("crlb_2b_global_qop", extractRs(kIdx3StAperture, getL2bGlob), true);
-  writeVec("crlb_2b_width_qop", extractRs(kIdx3StAperture, getL2bWidth), true);
-  writeVec("crlb_2b_sandwich_qop", extractRs(kIdx3StAperture, getL2bSand), false);
+  writeVec("L2a_ACTS_3st", extractRs(kIdx3StAperture, getL2aActs(useMixIqrPrimary)), true);
+  writeVec("L2a_G4_3st", extractRs(kIdx3StAperture, getL2aG4(useMixIqrPrimary)), true);
+  writeVec("L2b_global_3st", extractRs(kIdx3StAperture, getL2bGlob(useMixIqrPrimary)), true);
+  writeVec("L2b_width_3st", extractRs(kIdx3StAperture, getL2bWidth(useMixIqrPrimary)), true);
+  writeVec("L2b_sandwich_3st", extractRs(kIdx3StAperture, getL2bSand(useMixIqrPrimary)), true);
+  writeVec("L2b_width_4st_pb", extractRs(kIdx4StPbAperture, getL2bWidth(useMixIqrPrimary)), true);
+  writeVec("L2a_4st_no_pb", extractRs(kIdx4StNoPbAperture, getL2aG4(useMixIqrPrimary)), true);
+  writeVec("crlb_2a_acts_qop", extractRs(kIdx3StAperture, getL2aActs(useMixIqrPrimary)), true);
+  writeVec("crlb_2a_g4_qop", extractRs(kIdx3StAperture, getL2aG4(useMixIqrPrimary)), true);
+  writeVec("crlb_2b_global_qop", extractRs(kIdx3StAperture, getL2bGlob(useMixIqrPrimary)), true);
+  writeVec("crlb_2b_width_qop", extractRs(kIdx3StAperture, getL2bWidth(useMixIqrPrimary)), true);
+  writeVec("crlb_2b_sandwich_qop", extractRs(kIdx3StAperture, getL2bSand(useMixIqrPrimary)), false);
   ofs << "  }\n}\n";
   std::cout << "[stage13_crlb_engine] Grid complete (" << nP << " energies x " << raySets.size()
-            << " ray sets), max Billoir-vs-GBL rel diff = " << std::scientific
+            << " ray sets, n_vogel=" << nVogelRays << ", stat=" << apertureStat
+            << ", eloss_straggling=" << (enableElossStraggling ? "on" : "off")
+            << "), max Billoir-vs-GBL rel diff = " << std::scientific
             << globalMaxRelDiff << std::defaultfloat << "\n";
   return (globalMaxRelDiff < 1e-9) ? 0 : 2;
 }
@@ -3217,7 +4339,9 @@ int runPerTrackMode(const std::string& tracksRootPath,
                     const std::string& actsMatPath,
                     const std::string& g4RaytracePath,
                     const HitErrorConfig& hitCfg,
-                    double hMm) {
+                    double hMm,
+                    bool enableElossStraggling = true,
+                    const std::string& summaryJsonPath = "") {
   FaserFieldTable fmap;
   fmap.load(fieldPath);
   auto fieldFn = [&](const Vec3& r) { return fmap.getField(r); };
@@ -3422,7 +4546,8 @@ int runPerTrackMode(const std::string& tracksRootPath,
       results[static_cast<std::size_t>(i)] = evaluateRayAllLevels(
           job.z_ref, job.x_ref, job.tx, job.y_ref, job.ty,
           job.p_truth_GeV, job.q_true, job.wafers, job.hitSigmasWidthUm,
-          actsMat, g4Mat, hitCfg, fieldFn, hMm, true, checkGbl);
+          actsMat, g4Mat, hitCfg, fieldFn, hMm, true, checkGbl,
+          0x51A6E13C2B01D7A5ULL, enableElossStraggling);
     } catch (...) {
       ++ompTrackErrors;
       results[static_cast<std::size_t>(i)] = RayCRLBResult{};
@@ -3470,6 +4595,15 @@ int runPerTrackMode(const std::string& tracksRootPath,
   double maxGblDiff = 0.0;
   Long64_t worstGblEntry = -1;
   Long64_t nValid = 0;
+  std::vector<double> d2aActs, d2aG4, d2bGlob, d2bWidth, d2bSand;
+  if (!summaryJsonPath.empty()) {
+    const std::size_t cap = static_cast<std::size_t>(nEntries);
+    d2aActs.reserve(cap);
+    d2aG4.reserve(cap);
+    d2bGlob.reserve(cap);
+    d2bWidth.reserve(cap);
+    d2bSand.reserve(cap);
+  }
   for (Long64_t i = 0; i < nEntries; ++i) {
     inTree->GetEntry(i);
     const auto& r = results[static_cast<std::size_t>(i)];
@@ -3485,7 +4619,17 @@ int runPerTrackMode(const std::string& tracksRootPath,
     out_2b_width_g4 = r.sigma_2b_width_g4_qop;
     out_2b_sand_g4 = r.sigma_2b_sandwich_g4_qop;
     out_reldiff = r.rel_diff_billoir_gbl;
-    if (std::isfinite(out_2a_acts)) ++nValid;
+    if (std::isfinite(out_2a_acts)) {
+      ++nValid;
+      if (!summaryJsonPath.empty()) {
+        const double pT = jobs[static_cast<std::size_t>(i)].p_truth_GeV;
+        d2aActs.push_back(pT * out_2a_acts);
+        d2aG4.push_back(pT * out_2a_g4);
+        d2bGlob.push_back(pT * out_2b_glob);
+        d2bWidth.push_back(pT * out_2b_width);
+        d2bSand.push_back(pT * out_2b_sand);
+      }
+    }
     if (std::isfinite(out_reldiff) && out_reldiff > maxGblDiff) {
       maxGblDiff = out_reldiff;
       worstGblEntry = i;
@@ -3501,6 +4645,32 @@ int runPerTrackMode(const std::string& tracksRootPath,
   }
   outFile.Close();
   inFile.Close();
+
+  if (!summaryJsonPath.empty()) {
+    std::ofstream sfs(summaryJsonPath);
+    if (!sfs) throw std::runtime_error("Cannot open per-track summary JSON: " + summaryJsonPath);
+    sfs << std::setprecision(10);
+    auto writeStatObj = [&](const char* name, const StatSummary& st, bool comma) {
+      sfs << "    \"" << name << "\": {\"per_track_mix_iqr68\": " << st.mix_iqr68
+          << ", \"median\": " << st.median << ", \"mean\": " << st.mean
+          << ", \"rms\": " << st.rms << "}" << (comma ? "," : "") << "\n";
+    };
+    sfs << "{\n"
+        << "  \"mode\": \"per-track\",\n"
+        << "  \"n_entries\": " << nEntries << ",\n"
+        << "  \"n_valid\": " << nValid << ",\n"
+        << "  \"g4_material_schema_version\": " << g4Mat.schemaVersion << ",\n"
+        << "  \"g4_material_is_2d_grid\": " << (g4Mat.is2DGrid ? "true" : "false") << ",\n"
+        << "  \"eloss_straggling_enabled\": " << (enableElossStraggling ? "true" : "false") << ",\n"
+        << "  \"max_billoir_gbl_reldiff\": " << maxGblDiff << ",\n"
+        << "  \"delta_qop_summary\": {\n";
+    writeStatObj("L2a_ACTS", summarizePositiveValues(d2aActs), true);
+    writeStatObj("L2a_G4", summarizePositiveValues(d2aG4), true);
+    writeStatObj("L2b_global", summarizePositiveValues(d2bGlob), true);
+    writeStatObj("L2b_width", summarizePositiveValues(d2bWidth), true);
+    writeStatObj("L2b_sandwich", summarizePositiveValues(d2bSand), false);
+    sfs << "  }\n}\n";
+  }
 
   std::cout << "[stage13_crlb_engine] Per-track complete: " << nValid << "/" << nEntries
             << " valid tracks, max sampled Billoir-vs-GBL rel diff = "
@@ -3542,12 +4712,14 @@ void printUsage(const char* prog) {
       << "Usage:\n"
       << "  " << prog << " --self-test [--field-map <path>] [--output <json>]\n"
       << "  " << prog << " --mode grid --field-map <root> --wafer-geom <json> "
-      << "--acts-material <json.gz> --g4-raytrace <json> "
+      << "--acts-material <json.gz> --g4-raytrace <json[.gz]> "
       << "--sigma-hit-mc-um <v> --sigma-w1-um <v> --sigma-w2-um <v> --sigma-w3p-um <v> "
-      << "--output <crlb_grid.json> [--step-mm 0.5] [--threads 8]\n"
+      << "--output <crlb_grid.json> [--n-vogel-rays 100] [--aperture-stat rms|mix_iqr68] "
+      << "[--eloss-straggling|--no-eloss-straggling] [--step-mm 0.5] [--threads 8]\n"
       << "  " << prog << " --mode per-track --tracks-root <in.root> --output-root <out.root> "
       << "--field-map <root> --wafer-geom <json> --acts-material <json.gz> "
-      << "[--g4-raytrace <json>] --sigma-hit-mc-um <v> --sigma-by-width <w1,w2,w3p> "
+      << "[--g4-raytrace <json[.gz]>] --sigma-hit-mc-um <v> --sigma-by-width <w1,w2,w3p> "
+      << "[--eloss-straggling|--no-eloss-straggling] [--summary-json <path>] "
       << "[--step-mm 0.5] [--threads 8]\n";
 }
 
@@ -3564,9 +4736,14 @@ int main(int argc, char** argv) {
   std::string tracksRootPath;
   std::string outputJson;
   std::string outputRoot;
+  std::string summaryJsonPath;
   HitErrorConfig hitCfg;
   double hMm = 0.5;
   int nThreads = 0;
+  std::size_t nVogelRays = 100;
+  bool nVogelExplicit = false;
+  std::string apertureStat = "rms";
+  bool enableElossStraggling = true;
 
   try {
     for (int i = 1; i < argc; ++i) {
@@ -3584,6 +4761,7 @@ int main(int argc, char** argv) {
       else if (arg == "--tracks-root") tracksRootPath = needVal(arg);
       else if (arg == "--output") outputJson = needVal(arg);
       else if (arg == "--output-root") outputRoot = needVal(arg);
+      else if (arg == "--summary-json") summaryJsonPath = needVal(arg);
       else if (arg == "--sigma-hit-mc-um") hitCfg.sigma_hit_mc_um = std::stod(needVal(arg));
       else if (arg == "--sigma-w1-um") hitCfg.sigma_w1_um = std::stod(needVal(arg));
       else if (arg == "--sigma-w2-um") hitCfg.sigma_w2_um = std::stod(needVal(arg));
@@ -3594,7 +4772,18 @@ int main(int argc, char** argv) {
       else if (arg == "--frac-w2") hitCfg.frac_w2 = std::stod(needVal(arg));
       else if (arg == "--frac-w3p") hitCfg.frac_w3p = std::stod(needVal(arg));
       else if (arg == "--mc-width-draws") hitCfg.mc_width_draws = std::stoi(needVal(arg));
-      else if (arg == "--step-mm") hMm = std::stod(needVal(arg));
+      else if (arg == "--n-vogel-rays") {
+        const long long v = std::stoll(needVal(arg));
+        if (v < 1) throw std::runtime_error("--n-vogel-rays must be >= 1");
+        nVogelRays = static_cast<std::size_t>(v);
+        nVogelExplicit = true;
+      } else if (arg == "--aperture-stat") {
+        apertureStat = needVal(arg);
+      } else if (arg == "--eloss-straggling") {
+        enableElossStraggling = true;
+      } else if (arg == "--no-eloss-straggling") {
+        enableElossStraggling = false;
+      } else if (arg == "--step-mm") hMm = std::stod(needVal(arg));
       else if (arg == "--threads") nThreads = std::stoi(needVal(arg));
       else if (arg == "-h" || arg == "--help") {
         printUsage(argv[0]);
@@ -3623,6 +4812,9 @@ int main(int argc, char** argv) {
     if (hitCfg.mc_width_draws < 1) {
       throw std::runtime_error("--mc-width-draws must be >= 1");
     }
+    if (apertureStat != "rms" && apertureStat != "mix_iqr68") {
+      throw std::runtime_error("--aperture-stat must be 'rms' or 'mix_iqr68'");
+    }
     if (nThreads < 0) {
       throw std::runtime_error("--threads must be >= 0");
     }
@@ -3641,7 +4833,8 @@ int main(int argc, char** argv) {
         throw std::runtime_error("--mode grid requires --acts-material and --output");
       }
       return runGridMode(fieldPath, waferGeomPath, actsMatPath, g4RaytracePath,
-                         hitCfg, hMm, outputJson);
+                         hitCfg, hMm, outputJson, nVogelRays, nVogelExplicit,
+                         apertureStat, enableElossStraggling);
     }
     if (mode == "per-track") {
       if (tracksRootPath.empty() || outputRoot.empty() ||
@@ -3650,7 +4843,8 @@ int main(int argc, char** argv) {
             "--mode per-track requires --tracks-root, --output-root, --wafer-geom, --acts-material");
       }
       return runPerTrackMode(tracksRootPath, outputRoot, fieldPath, waferGeomPath,
-                             actsMatPath, g4RaytracePath, hitCfg, hMm);
+                             actsMatPath, g4RaytracePath, hitCfg, hMm,
+                             enableElossStraggling, summaryJsonPath);
     }
 
     printUsage(argv[0]);
