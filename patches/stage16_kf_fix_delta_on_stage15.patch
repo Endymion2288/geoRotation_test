@@ -1,0 +1,144 @@
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+index 57e77c6..2c2311e 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+@@ -379,10 +379,6 @@ KalmanFitterTool::fit(const EventContext &ctx, const Acts::GeometryContext &gctx
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+   auto trackParameters = getParametersFromTrack(gctx, frontParams, inputVector, origin, srcSurface);
+-  // Inflate the covariance of the starting track parameters
+-  if(trackParameters.covariance().has_value()){
+-    trackParameters.covariance() = (trackParameters.covariance().value())*10;
+-  }
+ 
+   ATH_MSG_DEBUG("trackParameters: " << trackParameters.parameters().transpose());
+   ATH_MSG_DEBUG("position: " << trackParameters.position(gctx).transpose());
+@@ -622,8 +618,15 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+       gctx, *effectiveSrcSurface, *pSurface, frontPos, dirUnit, qOverP, ds,
+       srcCov, cov);
+ 
+-  for (int i = 0; i < 6; ++i) {
+-    cov(i, i) = m_seedCovarianceScale * cov(i, i);
++  // Inflate the full transported covariance matrix so off-diagonal
++  // correlations (e.g. phi-theta and loc-angle couplings) and positive
++  // definiteness are preserved.
++  const double covScale = m_seedCovarianceScale.value();
++  if (std::isfinite(covScale) && covScale > 0.0) {
++    cov *= covScale;
++  } else {
++    ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
++                    << covScale << "; keeping unscaled covariance.");
+   }
+ 
+   return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceTransport_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceTransport_test.cxx
+index a6dc927..ab83be4 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceTransport_test.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceTransport_test.cxx
+@@ -291,6 +291,98 @@ void testRotatedUnrotatedSpatialEquivalenceAndUnits() {
+           "Straight-line transport must preserve q/p variance exactly");
+ }
+ 
++void testWholeMatrixCovarianceInflationPreservesCorrelations() {
++  auto verifyInflation = [](const Acts::BoundSquareMatrix& cov, const std::string& label) {
++    Eigen::SelfAdjointEigenSolver<Acts::BoundSquareMatrix> eigOrig(cov);
++    require(eigOrig.info() == Eigen::Success && eigOrig.eigenvalues().minCoeff() > 0.0,
++            label + ": base covariance must be strictly positive definite");
++
++    for (const double scale : {1.0, 10.0, 100.0}) {
++      Acts::BoundSquareMatrix inflated = cov;
++      inflated *= scale;
++
++      require((inflated - inflated.transpose()).cwiseAbs().maxCoeff() < 1e-14,
++              label + ": whole-matrix inflated covariance must remain symmetric");
++
++      Eigen::SelfAdjointEigenSolver<Acts::BoundSquareMatrix> eigInf(inflated);
++      require(eigInf.info() == Eigen::Success && eigInf.eigenvalues().minCoeff() > 0.0,
++              label + ": whole-matrix inflated covariance must remain strictly positive definite");
++      const double expectedMaxEig = scale * eigOrig.eigenvalues().maxCoeff();
++      for (int k = 0; k < 6; ++k) {
++        const double expectedEig = scale * eigOrig.eigenvalues()[k];
++        const double normErr = std::abs(eigInf.eigenvalues()[k] - expectedEig) / expectedMaxEig;
++        require(normErr < 1e-13,
++                label + ": eigenvalue must scale linearly by SeedCovarianceScale");
++      }
++
++      for (int i = 0; i < 6; ++i) {
++        require(cov(i, i) > 0.0 && inflated(i, i) > 0.0,
++                label + ": diagonal variances must be strictly positive");
++        for (int j = 0; j < 6; ++j) {
++          const double rhoOrig = cov(i, j) / std::sqrt(cov(i, i) * cov(j, j));
++          const double rhoInf = inflated(i, j) / std::sqrt(inflated(i, i) * inflated(j, j));
++          require(std::abs(rhoInf - rhoOrig) < 1e-14,
++                  label + ": whole-matrix inflation must preserve correlation rho_ij to < 1e-14");
++        }
++      }
++    }
++
++    // Contrast against legacy diagonal-only inflation (scale = 10), which divides all
++    // off-diagonal correlation coefficients rho_ij by scale.
++    constexpr double kDiagScale = 10.0;
++    Acts::BoundSquareMatrix diagOnly = cov;
++    for (int i = 0; i < 6; ++i) {
++      diagOnly(i, i) *= kDiagScale;
++    }
++    int checkedNonTrivial = 0;
++    for (int i = 0; i < 6; ++i) {
++      for (int j = i + 1; j < 6; ++j) {
++        const double rhoOrig = cov(i, j) / std::sqrt(cov(i, i) * cov(j, j));
++        const double rhoDiag = diagOnly(i, j) / std::sqrt(diagOnly(i, i) * diagOnly(j, j));
++        require(std::abs(rhoDiag - rhoOrig / kDiagScale) < 1e-14,
++                label + ": diagonal-only inflation should divide off-diagonal rho_ij by scale");
++        if (std::abs(rhoOrig) > 1e-2) {
++          ++checkedNonTrivial;
++        }
++      }
++    }
++    require(checkedNonTrivial > 0,
++            label + ": test covariance must contain non-trivial off-diagonal correlations");
++  };
++
++  // 1. Direct non-diagonal SPD test covariance
++  const Acts::BoundSquareMatrix baseCov = makeTestCovariance();
++  verifyInflation(baseCov, "baseCov");
++
++  // 2. Transported wafer -> target covariance in both rotated and unrotated frames,
++  //    including a near-pole unrotated track (theta_F ~ 1.4 mrad) where phi-theta /
++  //    loc-angle correlations are strong and essential for refit stability.
++  const double zWafer = -1885.1075;
++  const double origin = -1909.5;
++  const Acts::Vector3 srcPosFaser(5.0, -7.5, zWafer);
++  const Acts::Vector3 dirFaser = Acts::Vector3(0.001, -0.001, 1.0).normalized();
++  const double qop = -0.04;  // -25 GeV
++  for (const bool rotated : {true, false}) {
++    FaserActsGeometryContext fgctx;
++    fgctx.geometryRotation = rotated;
++    const Acts::GeometryContext gctx = fgctx.context();
++    auto waferSurf = makeStereoWaferSurface(
++        Acts::Vector3(0.0, 0.0, zWafer), 0.020, false, false, rotated);
++    auto targetSurf = FaserActs::makeTargetPlaneSurface(origin, rotated);
++    const Acts::Vector3 srcPosAct = FaserActs::toActiveFrame(srcPosFaser, rotated);
++    const Acts::Vector3 dirAct = FaserActs::toActiveFrame(dirFaser, rotated);
++    const double dirBeam = rotated ? dirAct.x() : dirAct.z();
++    const double ds = (origin - zWafer) / dirBeam;
++
++    Acts::BoundSquareMatrix targetCov = Acts::BoundSquareMatrix::Zero();
++    const bool ok = FaserActsKalman::transportBoundCovarianceStraightLine(
++        gctx, *waferSurf, *targetSurf, srcPosAct, dirAct, qop, ds,
++        baseCov, targetCov);
++    require(ok, "Near-pole wafer -> target covariance transport failed");
++    verifyInflation(targetCov, rotated ? "transported_rotated" : "transported_unrotated");
++  }
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -300,6 +392,7 @@ int main() {
+     testWaferToTargetRoundTripAndFiniteDiff(true);
+     testWaferToTargetRoundTripAndFiniteDiff(false);
+     testRotatedUnrotatedSpatialEquivalenceAndUnits();
++    testWholeMatrixCovarianceInflationPreservesCorrelations();
+     std::cout << "KalmanFitterCovarianceTransport_test: ALL CHECKS PASSED\n";
+     return 0;
+   } catch (const std::exception& error) {
