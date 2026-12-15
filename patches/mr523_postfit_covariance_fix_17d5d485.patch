@@ -1,0 +1,479 @@
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+index 53e27c39..c878e1eb 100755
+--- a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+@@ -106,6 +106,13 @@ atlas_add_test( CircleFitTrackSeedFixes_test
+     POST_EXEC_SCRIPT nopost.sh
+ )
+ 
++atlas_add_test( KalmanFitterCovarianceInflation_test
++    SOURCES test/KalmanFitterCovarianceInflation_test.cxx
++    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
++    LINK_LIBRARIES ActsCore ${EIGEN_LIBRARIES}
++    POST_EXEC_SCRIPT nopost.sh
++)
++
+ # atlas_install_headers(FaserActsKalmanFilter)
+ atlas_install_python_modules( python/*.py )
+ atlas_install_scripts( test/*.py )
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
+new file mode 100644
+index 00000000..f29d1f0c
+--- /dev/null
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
+@@ -0,0 +1,47 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++#ifndef FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
++#define FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
++
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
++
++#include <cmath>
++
++namespace FaserActsKalman {
++
++/// Convert an Athena 5x5 bound covariance (q/p in 1/MeV) to an ACTS 6x6
++/// BoundSquareMatrix (q/p in 1/GeV, time variance = 1.0).
++/// Returns Identity() when atlasCov is nullptr.
++inline Acts::BoundSquareMatrix convertAtlas5x5ToActsBoundCovariance(
++    const Eigen::Matrix<double, 5, 5>* atlasCov) noexcept {
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  if (atlasCov == nullptr) {
++    return cov;
++  }
++  cov.topLeftCorner<5, 5>() = *atlasCov;
++  constexpr int kQOverP = static_cast<int>(Acts::eBoundQOverP);
++  for (int i = 0; i < 5; ++i) {
++    cov(i, kQOverP) /= Acts::UnitConstants::MeV;
++  }
++  for (int i = 0; i < 5; ++i) {
++    cov(kQOverP, i) /= Acts::UnitConstants::MeV;
++  }
++  return cov;
++}
++
++/// Uniformly inflate a full 6x6 ACTS bound covariance matrix by a positive finite
++/// scalar, preserving symmetry, strict positive definiteness, and all
++/// off-diagonal correlation coefficients rho_ij.
++/// Returns false and leaves cov unmodified when scale is non-finite or <= 0.
++inline bool scaleSeedCovariance(Acts::BoundSquareMatrix& cov,
++                                double scale) noexcept {
++  if (!(std::isfinite(scale) && scale > 0.0)) {
++    return false;
++  }
++  cov *= scale;
++  return true;
++}
++
++}  // namespace FaserActsKalman
++
++#endif  // FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+index 3b26af21..6f0e5333 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+@@ -14,6 +14,11 @@
+ 
+ #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
+ 
++// Must remain after KalmanFitterTool.h so EventPrimitives Eigen plugins load first.
++#include "KalmanFitterHelpers.h"
++
++#include <cmath>
++
+ 
+ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& name, const IInterface* parent) :
+     AthAlgTool(type, name, parent) {}
+@@ -342,10 +347,6 @@ KalmanFitterTool::fit(const EventContext &ctx, const Acts::GeometryContext &gctx
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+   auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
+-  // Inflate the covariance of the starting track parameters
+-  if(trackParameters.covariance().has_value()){
+-    trackParameters.covariance() = (trackParameters.covariance().value())*10;
+-  }
+ 
+   ATH_MSG_DEBUG("trackParameters: " << trackParameters.parameters().transpose());
+   ATH_MSG_DEBUG("position: " << trackParameters.position(gctx).transpose());
+@@ -539,18 +540,15 @@ KalmanFitterTool::getParametersFromTrack(const Trk::TrackParameters *inputParame
+   } else {
+     params = inputVector;
+   }
+-  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
+-  cov.topLeftCorner(5, 5) = *inputParameters->covariance();
+-
+-  // Convert q/p covariance row/column from Athena 1/MeV back to ACTS 1/GeV (indices 0..4)
+-  for (int i = 0; i < 5; ++i) {
+-    cov(i, 4) = cov(i, 4) / 1_MeV;
+-  }
+-  for (int i = 0; i < 5; ++i) {
+-    cov(4, i) = cov(4, i) / 1_MeV;
+-  }
+-  for (int i = 0; i < 6; ++i) {
+-    cov(i, i) = m_seedCovarianceScale * cov(i, i);
++  Acts::BoundSquareMatrix cov =
++      FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(
++          inputParameters->covariance());
++  // Uniformly inflate the full covariance matrix so off-diagonal correlations
++  // (e.g. phi-theta and loc-angle couplings) and positive definiteness are preserved.
++  const double covScale = m_seedCovarianceScale.value();
++  if (!FaserActsKalman::scaleSeedCovariance(cov, covScale)) {
++    ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
++                    << covScale << "; keeping unscaled covariance.");
+   }
+ 
+   return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
+new file mode 100644
+index 00000000..12dbb5ed
+--- /dev/null
++++ b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
+@@ -0,0 +1,347 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Unit tests for KalmanFitterHelpers (Athena 5x5 -> ACTS 6x6 covariance conversion
++// and whole-matrix SeedCovarianceScale inflation).
++
++#include "../src/KalmanFitterHelpers.h"
++
++#include <Eigen/Eigenvalues>
++
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++void require(bool condition, const std::string& message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++Acts::BoundSquareMatrix makeDenseSpdCovariance() {
++  // Strictly SPD 5x5 correlation matrix built from Cholesky factor L with all
++  // off-diagonal |rho_ij| in [0.1, 0.8] (including all q/p couplings).
++  Eigen::Matrix<double, 5, 5> chol = Eigen::Matrix<double, 5, 5>::Zero();
++  chol <<  1.00,  0.00,  0.00,  0.00,  0.00,
++           0.35,  0.90,  0.00,  0.00,  0.00,
++          -0.45,  0.55,  0.70,  0.00,  0.00,
++           0.55, -0.35, -0.25,  0.72,  0.00,
++          -0.30,  0.45,  0.40, -0.45,  0.60;
++  const Eigen::Matrix<double, 5, 5> gram = chol * chol.transpose();
++  Eigen::Matrix<double, 5, 5> corr = Eigen::Matrix<double, 5, 5>::Zero();
++  for (int i = 0; i < 5; ++i) {
++    for (int j = 0; j < 5; ++j) {
++      corr(i, j) = gram(i, j) / std::sqrt(gram(i, i) * gram(j, j));
++    }
++  }
++  corr = 0.5 * (corr + corr.transpose());
++  for (int i = 0; i < 5; ++i) {
++    corr(i, i) = 1.0;
++  }
++
++  // Realistic ACTS bound sigmas: loc0 [mm], loc1 [mm], phi [rad], theta [rad], q/p [1/GeV]
++  const std::array<double, 5> sigmas = {0.08, 0.25, 2.0e-3, 1.5e-3, 5.0e-4};
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  for (int i = 0; i < 5; ++i) {
++    for (int j = 0; j < 5; ++j) {
++      cov(i, j) = corr(i, j) * sigmas[i] * sigmas[j];
++    }
++  }
++  cov = 0.5 * (cov + cov.transpose());
++  cov(Acts::eBoundTime, Acts::eBoundTime) = 1.0;
++  for (int i = 0; i < 5; ++i) {
++    cov(i, Acts::eBoundTime) = 0.0;
++    cov(Acts::eBoundTime, i) = 0.0;
++  }
++  return cov;
++}
++
++Acts::BoundSquareMatrix makeNearPoleUnrotatedCovariance(double& outTx,
++                                                        double& outTy,
++                                                        double& outSigmaTy) {
++  // Analytical near-pole unrotated FASER track at (tx, ty) = (1e-3, -1e-3)
++  // (theta_F ~ 1.414 mrad) with 35:1 stereo slope resolution:
++  //   sigma_tx = 3.5e-4, sigma_ty = 1.0e-5 -> |rho_{phi,theta}| ~ 0.99837.
++  outTx = 1.0e-3;
++  outTy = -1.0e-3;
++  const double sigmaTx = 3.5e-4;
++  outSigmaTy = 1.0e-5;
++
++  const double r2 = outTx * outTx + outTy * outTy;
++  const double r = std::sqrt(r2);
++  const double onePlusR2 = 1.0 + r2;
++
++  // Exact Jacobian J = d(phi_F, theta_F) / d(tx, ty)
++  Eigen::Matrix2d jac;
++  jac(0, 0) = -outTy / r2;
++  jac(0, 1) = outTx / r2;
++  jac(1, 0) = outTx / (r * onePlusR2);
++  jac(1, 1) = outTy / (r * onePlusR2);
++
++  Eigen::Matrix2d slopeCov = Eigen::Matrix2d::Zero();
++  slopeCov(0, 0) = sigmaTx * sigmaTx;
++  slopeCov(1, 1) = outSigmaTy * outSigmaTy;
++
++  Eigen::Matrix2d phiThetaCov = jac * slopeCov * jac.transpose();
++  phiThetaCov = 0.5 * (phiThetaCov + phiThetaCov.transpose());
++
++  // Coupled SPD sub-block for (loc0, loc1, q/p) so all non-time parameters are realistic
++  // while the (phi, theta) 2x2 block preserves the exact analytical near-pole covariance.
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  const std::array<int, 3> idxOther = {
++      static_cast<int>(Acts::eBoundLoc0),
++      static_cast<int>(Acts::eBoundLoc1),
++      static_cast<int>(Acts::eBoundQOverP),
++  };
++  const std::array<double, 3> sigOther = {0.06, 0.20, 4.0e-4};
++  Eigen::Matrix3d corrOther;
++  corrOther <<  1.00,  0.35, -0.40,
++                0.35,  1.00,  0.30,
++               -0.40,  0.30,  1.00;
++  for (int a = 0; a < 3; ++a) {
++    for (int b = 0; b < 3; ++b) {
++      cov(idxOther[a], idxOther[b]) = corrOther(a, b) * sigOther[a] * sigOther[b];
++    }
++  }
++  static_assert(Acts::eBoundTheta == Acts::eBoundPhi + 1,
++                "Expected eBoundTheta to follow eBoundPhi contiguously");
++  cov.block<2, 2>(Acts::eBoundPhi, Acts::eBoundPhi) = phiThetaCov;
++  cov(Acts::eBoundTime, Acts::eBoundTime) = 1.0;
++  cov = 0.5 * (cov + cov.transpose());
++  return cov;
++}
++
++void testNullCovarianceFallback() {
++  const Acts::BoundSquareMatrix cov =
++      FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(nullptr);
++  const Acts::BoundSquareMatrix expected = Acts::BoundSquareMatrix::Identity();
++  require(cov == expected,
++          "convertAtlas5x5ToActsBoundCovariance(nullptr) must return exact Identity()");
++}
++
++void testAtlasToActsUnitConversionRoundTrip() {
++  const Acts::BoundSquareMatrix denseCov = makeDenseSpdCovariance();
++  constexpr int kQOverP = static_cast<int>(Acts::eBoundQOverP);
++
++  // Apply CreateTrkTrackTool::ConvertActsTrackParameterToATLAS forward scaling
++  // (ACTS 1/GeV -> Athena 1/MeV: multiply q/p col and row by Acts::UnitConstants::MeV).
++  Eigen::Matrix<double, 5, 5> atlasCov = denseCov.topLeftCorner<5, 5>();
++  for (int i = 0; i < 5; ++i) {
++    atlasCov(i, kQOverP) *= Acts::UnitConstants::MeV;
++  }
++  for (int i = 0; i < 5; ++i) {
++    atlasCov(kQOverP, i) *= Acts::UnitConstants::MeV;
++  }
++
++  const Acts::BoundSquareMatrix roundTrip =
++      FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(&atlasCov);
++
++  // (0..3, 0..3) untouched and bit-identical
++  for (int i = 0; i < 4; ++i) {
++    for (int j = 0; j < 4; ++j) {
++      require(roundTrip(i, j) == denseCov(i, j),
++              "Non-q/p 4x4 block must be bit-identical after Atlas->ACTS conversion");
++    }
++  }
++
++  // (i, 4) and (4, i) for i < 4 restored within rel < 1e-14 (1e3x factor)
++  for (int i = 0; i < 4; ++i) {
++    require(std::abs(denseCov(i, kQOverP)) > 0.0,
++            "Test denseCov must have non-zero q/p off-diagonal entries");
++    const double relCol =
++        std::abs(roundTrip(i, kQOverP) - denseCov(i, kQOverP)) / std::abs(denseCov(i, kQOverP));
++    const double relRow =
++        std::abs(roundTrip(kQOverP, i) - denseCov(kQOverP, i)) / std::abs(denseCov(kQOverP, i));
++    require(relCol < 1e-14 && relRow < 1e-14,
++            "q/p off-diagonal round-trip must match within 1e-14 relative");
++    const double ratioCol = roundTrip(i, kQOverP) / atlasCov(i, kQOverP);
++    const double ratioRow = roundTrip(kQOverP, i) / atlasCov(kQOverP, i);
++    require(std::abs(ratioCol - 1.0e3) < 1e-11 && std::abs(ratioRow - 1.0e3) < 1e-11,
++            "q/p off-diagonal Atlas->ACTS conversion factor must equal 1e3");
++  }
++
++  // (4, 4) restored within rel < 1e-14 (1e6x factor)
++  const double relDiag =
++      std::abs(roundTrip(kQOverP, kQOverP) - denseCov(kQOverP, kQOverP)) /
++      std::abs(denseCov(kQOverP, kQOverP));
++  require(relDiag < 1e-14, "q/p variance round-trip must match within 1e-14 relative");
++  const double ratioDiag = roundTrip(kQOverP, kQOverP) / atlasCov(kQOverP, kQOverP);
++  require(std::abs(ratioDiag - 1.0e6) < 1e-8,
++          "q/p variance Atlas->ACTS conversion factor must equal 1e6");
++
++  // Time variance == 1.0 and time off-diagonals == 0.0
++  require(roundTrip(Acts::eBoundTime, Acts::eBoundTime) == 1.0,
++          "Converted ACTS time variance must equal 1.0");
++  for (int i = 0; i < 5; ++i) {
++    require(roundTrip(i, Acts::eBoundTime) == 0.0 && roundTrip(Acts::eBoundTime, i) == 0.0,
++            "Converted ACTS time off-diagonals must equal 0.0");
++  }
++
++  // Symmetry and strict SPD
++  require((roundTrip - roundTrip.transpose()).cwiseAbs().maxCoeff() < 1e-15,
++          "Converted ACTS covariance must be symmetric to < 1e-15");
++  Eigen::SelfAdjointEigenSolver<Acts::BoundSquareMatrix> eig(roundTrip);
++  require(eig.info() == Eigen::Success && eig.eigenvalues().minCoeff() > 0.0,
++          "Converted ACTS covariance must remain strictly positive definite");
++}
++
++void verifyWholeMatrixInflationAndDiagCollapse(const Acts::BoundSquareMatrix& cov,
++                                               const std::string& label) {
++  Eigen::SelfAdjointEigenSolver<Acts::BoundSquareMatrix> eigOrig(cov);
++  require(eigOrig.info() == Eigen::Success && eigOrig.eigenvalues().minCoeff() > 0.0,
++          label + ": base covariance must be strictly positive definite");
++
++  for (const double scale : {1.0, 10.0, 100.0}) {
++    Acts::BoundSquareMatrix inflated = cov;
++    const bool ok = FaserActsKalman::scaleSeedCovariance(inflated, scale);
++    require(ok, label + ": scaleSeedCovariance must return true for positive finite scale");
++
++    require((inflated - inflated.transpose()).cwiseAbs().maxCoeff() < 1e-14,
++            label + ": inflated covariance must remain symmetric (< 1e-14)");
++
++    Eigen::SelfAdjointEigenSolver<Acts::BoundSquareMatrix> eigInf(inflated);
++    require(eigInf.info() == Eigen::Success && eigInf.eigenvalues().minCoeff() > 0.0,
++            label + ": inflated covariance must remain strictly positive definite");
++
++    const double expectedMaxEig = scale * eigOrig.eigenvalues().maxCoeff();
++    for (int k = 0; k < 6; ++k) {
++      const double expectedEig = scale * eigOrig.eigenvalues()[k];
++      const double normErr = std::abs(eigInf.eigenvalues()[k] - expectedEig) / expectedMaxEig;
++      require(normErr < 1e-13,
++              label + ": eigenvalues must scale linearly by scale (< 1e-13)");
++    }
++
++    for (int i = 0; i < 6; ++i) {
++      require(cov(i, i) > 0.0 && inflated(i, i) > 0.0,
++              label + ": diagonal variances must be strictly positive");
++      for (int j = 0; j < 6; ++j) {
++        const double rhoOrig = cov(i, j) / std::sqrt(cov(i, i) * cov(j, j));
++        const double rhoInf = inflated(i, j) / std::sqrt(inflated(i, i) * inflated(j, j));
++        require(std::abs(rhoInf - rhoOrig) < 1e-14,
++                label + ": whole-matrix inflation must preserve all rho_ij (< 1e-14)");
++      }
++    }
++  }
++
++  // Contrast against legacy diagonal-only scaling (kDiagScale = 10.0),
++  // which divides every off-diagonal correlation coefficient rho_ij by 10.
++  constexpr double kDiagScale = 10.0;
++  Acts::BoundSquareMatrix diagOnly = cov;
++  for (int i = 0; i < 6; ++i) {
++    diagOnly(i, i) *= kDiagScale;
++  }
++  int nonTrivialCount = 0;
++  for (int i = 0; i < 6; ++i) {
++    for (int j = i + 1; j < 6; ++j) {
++      const double rhoOrig = cov(i, j) / std::sqrt(cov(i, i) * cov(j, j));
++      const double rhoDiag = diagOnly(i, j) / std::sqrt(diagOnly(i, i) * diagOnly(j, j));
++      require(std::abs(rhoDiag - rhoOrig / kDiagScale) < 1e-14,
++              label + ": legacy diagonal-only scaling must divide off-diagonal rho_ij by 10");
++      if (std::abs(rhoOrig) > 1e-2) {
++        ++nonTrivialCount;
++      }
++    }
++  }
++  require(nonTrivialCount > 0,
++          label + ": test covariance must contain non-trivial off-diagonal correlations");
++}
++
++void testWholeMatrixInflationAndLegacyCollapseContrast() {
++  // 1. Dense general SPD 6x6 matrix with |rho_ij| in [0.1, 0.8] across all (0..4)
++  const Acts::BoundSquareMatrix denseCov = makeDenseSpdCovariance();
++  for (int i = 0; i < 5; ++i) {
++    for (int j = i + 1; j < 5; ++j) {
++      const double rho =
++          std::abs(denseCov(i, j) / std::sqrt(denseCov(i, i) * denseCov(j, j)));
++      require(rho >= 0.1 && rho <= 0.8,
++              "denseCov off-diagonal |rho_ij| across 0..4 must lie in [0.1, 0.8]");
++    }
++  }
++  verifyWholeMatrixInflationAndDiagCollapse(denseCov, "denseCov");
++
++  // 2. Analytical near-pole unrotated FASER covariance (|rho_{phi,theta}| ~ 0.99837)
++  double tx = 0.0;
++  double ty = 0.0;
++  double sigmaTy = 0.0;
++  const Acts::BoundSquareMatrix nearPoleCov =
++      makeNearPoleUnrotatedCovariance(tx, ty, sigmaTy);
++  const double rhoPhiTheta =
++      nearPoleCov(Acts::eBoundPhi, Acts::eBoundTheta) /
++      std::sqrt(nearPoleCov(Acts::eBoundPhi, Acts::eBoundPhi) *
++                nearPoleCov(Acts::eBoundTheta, Acts::eBoundTheta));
++  require(std::abs(rhoPhiTheta) > 0.995,
++          "nearPoleUnrotCov must exhibit strong near-pole |rho_{phi,theta}| > 0.995");
++  verifyWholeMatrixInflationAndDiagCollapse(nearPoleCov, "nearPoleUnrotCov");
++
++  // Bending-slope projection v = d(t_y) / d(bound_params) where t_y = tan(theta_F) * sin(phi_F):
++  //   d(t_y)/d(phi_F)   = tan(theta_F) * cos(phi_F) = t_x
++  //   d(t_y)/d(theta_F) = sec^2(theta_F) * sin(phi_F) = (1 + r^2) * t_y / r
++  const double r2 = tx * tx + ty * ty;
++  const double r = std::sqrt(r2);
++  Acts::BoundVector v = Acts::BoundVector::Zero();
++  v(Acts::eBoundPhi) = tx;
++  v(Acts::eBoundTheta) = (1.0 + r2) * ty / r;
++
++  const double varBase = v.dot(nearPoleCov * v);
++  const double expectedVarBase = sigmaTy * sigmaTy;
++  require(std::abs(varBase - expectedVarBase) / expectedVarBase < 1e-11,
++          "Base bending-slope variance v^T Sigma v must match sigma_ty^2");
++
++  // Whole-matrix inflation by 10.0 scales bending-slope variance by exact 10x
++  Acts::BoundSquareMatrix inflated10 = nearPoleCov;
++  require(FaserActsKalman::scaleSeedCovariance(inflated10, 10.0),
++          "scaleSeedCovariance(10.0) must succeed on nearPoleUnrotCov");
++  const double varInflated10 = v.dot(inflated10 * v);
++  require(std::abs(varInflated10 / varBase - 10.0) / 10.0 < 1e-11,
++          "Whole-matrix inflation by 10x must scale v^T Sigma v by exact 10x (< 1e-11 rel)");
++
++  // Legacy diagonal-only *10 explodes v^T Sigma v by > 1000x (~5518x),
++  // and combined with legacy fit() *10 explodes by > 5e4x (~55180x).
++  Acts::BoundSquareMatrix diagOnly10 = nearPoleCov;
++  for (int i = 0; i < 6; ++i) {
++    diagOnly10(i, i) *= 10.0;
++  }
++  const double varDiagOnly10 = v.dot(diagOnly10 * v);
++  require(varDiagOnly10 / varBase > 1000.0,
++          "Legacy diagonal-only *10 must explode near-pole bending-slope variance by > 1000x");
++
++  const Acts::BoundSquareMatrix legacyFit100 = diagOnly10 * 10.0;
++  const double varLegacyFit100 = v.dot(legacyFit100 * v);
++  require(varLegacyFit100 / varBase > 5.0e4,
++          "Legacy diagonal-only *10 + fit() *10 must explode bending-slope variance by > 5e4x");
++}
++
++void testInvalidScalesRejectedWithoutMutation() {
++  const Acts::BoundSquareMatrix orig = makeDenseSpdCovariance();
++  const double qnan = std::numeric_limits<double>::quiet_NaN();
++  const double pinf = std::numeric_limits<double>::infinity();
++  const std::array<double, 8> badScales = {
++      0.0, -0.0, -1.0, -10.0, qnan, -qnan, pinf, -pinf,
++  };
++  for (const double s : badScales) {
++    Acts::BoundSquareMatrix copy = orig;
++    const bool ok = FaserActsKalman::scaleSeedCovariance(copy, s);
++    require(!ok, "scaleSeedCovariance must return false for non-positive or non-finite scale");
++    require(copy == orig,
++            "scaleSeedCovariance must leave covariance bit-for-bit unmodified on invalid scale");
++  }
++}
++
++}  // namespace
++
++int main() {
++  try {
++    testNullCovarianceFallback();
++    testAtlasToActsUnitConversionRoundTrip();
++    testWholeMatrixInflationAndLegacyCollapseContrast();
++    testInvalidScalesRejectedWithoutMutation();
++    std::cout << "KalmanFitterCovarianceInflation_test: ALL CHECKS PASSED\n";
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "KalmanFitterCovarianceInflation_test FAILED: " << error.what() << "\n";
++    return 1;
++  }
++}
