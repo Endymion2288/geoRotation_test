@@ -78,9 +78,47 @@ from analysis.stage15_charge_misid_figures import (  # noqa: E402
     _onesided_ul95_zero,
     _safe_float,
     _safe_int,
-    _save_fig,
     _stamp,
 )
+
+# Polish Fix 1 & 2 frozen publication constants (#712 §C.2)
+LEGEND_HANDLELENGTH: float = 2.8
+MIN_BONFERRONI_LB_K_NUM: int = 3
+MIN_BONFERRONI_LB_VAL: float = 0.2
+
+
+def _save_fig(
+    fig: plt.Figure,
+    out_dir: Path,
+    pdf_report: PdfPages | None,
+    fig_id: str,
+    title: str,
+    reference: str,
+    idx_rows: list[dict[str, Any]],
+    tracker: ReconciliationTracker,
+) -> None:
+    """Save PNG + PDF (+ optional multi-page report page) recording relative filenames (`Polish Fix #3`)."""
+    png_p = out_dir / f"{fig_id}.png"
+    pdf_p = out_dir / f"{fig_id}.pdf"
+    fig.savefig(png_p, dpi=300, bbox_inches="tight", facecolor="white")
+    fig.savefig(pdf_p, bbox_inches="tight", facecolor="white")
+    if pdf_report is not None:
+        pdf_report.savefig(fig, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    idx_rows.append(
+        {
+            "fig_id": fig_id,
+            "title": title,
+            "reference": reference,
+            "png": png_p.name,
+            "pdf": pdf_p.name,
+            "n_curves_reconciled": len(tracker.curves),
+            "points_checked": int(tracker.n_checked),
+            "reconciliation_points_checked": int(tracker.n_checked),
+            "max_rel_diff": float(tracker.max_rel_diff),
+            "reconciliation_max_rel_diff": float(tracker.max_rel_diff),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +261,10 @@ DATASET_TITLES: dict[str, tuple[str, str]] = {
         "Official MC24 FLUKA Muons (100047/100048, Pre-W p_gen)",
         "Official MC24 Muons (1.1 m W), Backward PRL2412",
     ),
+    "mc24_muon_eloss": (
+        "Official MC24 FLUKA Muons (100047/100048, Eloss-Corrected p_corr)",
+        "Official MC24 Muons (Post-W p_corr), Backward PRL2412",
+    ),
     "private_electron": (
         "Private Gun Electrons (Air Gap, FASERNU-04)",
         "Private Gun Electrons, Forward Post-KF1, Full-St Good95",
@@ -243,6 +285,73 @@ Y_LABEL_MISID = r"$P_{\mathrm{misID}} = P(q_{\mathrm{reco}} \neq q_{\mathrm{true
 Y_LABEL_EFF = r"Charge-ID Efficiency $\varepsilon_{\mathrm{CID}} = 1 - P_{\mathrm{misID}}$ [%]"
 
 LOG_P_TICKS_DEFAULT: tuple[float, ...] = (10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0)
+
+DIRECTION_DISPLAY_NAMES: dict[str, str] = {
+    "bwd": "Backward",
+    "fwd": "Forward",
+    "merge": "Merged",
+}
+
+
+def _get_dataset_title_and_desc(ds_id: str, direction: str, selection: str) -> tuple[str, str]:
+    """Return `(title, single_line_desc)` with dynamic per-direction label for `mc24_muon_eloss`."""
+    if ds_id == "mc24_muon_eloss":
+        dir_lbl = DIRECTION_DISPLAY_NAMES.get(direction, direction.upper())
+        sel_lbl = "PRL2412" if selection == "prl2412_matched" else selection
+        return (
+            "Official MC24 FLUKA Muons (100047/100048, Eloss-Corrected p_corr)",
+            f"Official MC24 Muons (Post-W p_corr), {dir_lbl} {sel_lbl}",
+        )
+    return DATASET_TITLES.get(ds_id, (ds_id, f"{ds_id} ({direction}, {selection})"))
+
+
+def _detect_available_directions(summary: Mapping[str, Any]) -> list[str]:
+    """Return canonical ordered available directions present in `summary`."""
+    raw = summary.get("available_directions")
+    if isinstance(raw, (list, tuple)) and raw:
+        found = [str(d) for d in raw if str(d)]
+        ordered = [d for d in ("bwd", "fwd", "merge") if d in found]
+        for d in found:
+            if d not in ordered:
+                ordered.append(d)
+        if ordered:
+            return ordered
+    dirs_seen: set[str] = set()
+    for cnode in (summary.get("curves") or {}).values():
+        if isinstance(cnode, Mapping):
+            by_d = cnode.get("by_direction")
+            if isinstance(by_d, Mapping):
+                dirs_seen.update(str(k) for k in by_d.keys())
+    ordered = [d for d in ("bwd", "fwd", "merge") if d in dirs_seen]
+    for d in sorted(dirs_seen):
+        if d not in ordered:
+            ordered.append(d)
+    if not ordered:
+        return [str(summary.get("primary_direction", "bwd"))]
+    return ordered
+
+
+def _compute_global_shared_ylims(
+    summary: Mapping[str, Any],
+    directions: Sequence[str],
+    selection: str,
+    xlim: tuple[float, float],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Compute ONE global `res_ylim` and ONE global `misid_ylim` across all directions."""
+    res_lo, res_hi = float("inf"), 0.0
+    mis_lo, mis_hi = float("inf"), 0.0
+    for d in directions:
+        rlo, rhi = _compute_shared_resolution_ylim(summary, str(d), selection, xlim)
+        mlo, mhi = _compute_shared_misid_ylim(summary, str(d), selection, xlim)
+        res_lo = min(res_lo, rlo)
+        res_hi = max(res_hi, rhi)
+        mis_lo = min(mis_lo, mlo)
+        mis_hi = max(mis_hi, mhi)
+    if not math.isfinite(res_lo) or res_lo <= 0.0:
+        res_lo, res_hi = (2.0e-3, 2.0)
+    if not math.isfinite(mis_lo) or mis_lo <= 0.0:
+        mis_lo, mis_hi = (1.0e-2, 65.0)
+    return (res_lo, res_hi), (mis_lo, mis_hi)
 
 
 # ---------------------------------------------------------------------------
@@ -744,7 +853,7 @@ def _render_resolution_figure(
     ds_id = str(summary.get("dataset_id", "unknown"))
     has_4st_emp = bool(summary.get("has_4st_empirical", False))
     truth_lbl = str(summary.get("truth_p_label", "p_true"))
-    ds_title, ds_desc = DATASET_TITLES.get(ds_id, (ds_id, f"{ds_id} ({direction}, {selection})"))
+    ds_title, ds_desc = _get_dataset_title_and_desc(ds_id, direction, selection)
     assert "\n" not in ds_desc, f"draw_faser_label desc must be single-line, got {ds_desc!r}"
 
     curves_in_layout = LAYOUT_CURVES[layout]
@@ -833,6 +942,7 @@ def _render_resolution_figure(
             fontsize=7.3,
             columnspacing=0.9,
             handletextpad=0.45,
+            handlelength=LEGEND_HANDLELENGTH,
         )
 
     _stamp(
@@ -1042,6 +1152,7 @@ def _render_resolution_figure(
             fontsize=6.9,
             columnspacing=0.8,
             handletextpad=0.4,
+            handlelength=LEGEND_HANDLELENGTH,
         )
 
     _format_log_p_axis(ax_bot, xlim, LOG_P_TICKS_DEFAULT)
@@ -1098,7 +1209,7 @@ def _render_misid_figure(
     ds_id = str(summary.get("dataset_id", "unknown"))
     has_4st_emp = bool(summary.get("has_4st_empirical", False))
     truth_lbl = str(summary.get("truth_p_label", "p_true"))
-    ds_title, ds_desc = DATASET_TITLES.get(ds_id, (ds_id, f"{ds_id} ({direction}, {selection})"))
+    ds_title, ds_desc = _get_dataset_title_and_desc(ds_id, direction, selection)
     assert "\n" not in ds_desc, f"draw_faser_label desc must be single-line, got {ds_desc!r}"
 
     curves_in_layout = LAYOUT_CURVES[layout]
@@ -1277,6 +1388,7 @@ def _render_misid_figure(
             fontsize=7.1,
             columnspacing=0.85,
             handletextpad=0.45,
+            handlelength=LEGEND_HANDLELENGTH,
         )
 
     _stamp(
@@ -1398,6 +1510,7 @@ def _render_misid_figure(
                 ]
             )
 
+        total_lb_suppressed = 0
         for rkey, lbl, col, mk, ls, mfc, lb_xs in pair_plot_defs:
             rows = paired_node.get(rkey) or []
             fin_x: list[float] = []
@@ -1406,6 +1519,7 @@ def _render_misid_figure(
             fin_ehi: list[float] = []
             lb_x: list[float] = []
             lb_y: list[float] = []
+            lb_suppressed_count = 0
             for rec in rows:
                 x = _safe_float(rec.get("p_center_GeV"))
                 rat = _safe_float(rec.get("ratio"))
@@ -1423,8 +1537,11 @@ def _render_misid_figure(
                     fin_elo.append(max(0.0, rat - r_lo) if (r_lo is not None and r_lo > 0.0) else 0.0)
                     fin_ehi.append(max(0.0, r_hi - rat) if (r_hi is not None and r_hi >= rat) else 0.0)
                 elif k_den == 0 and k_num > 0 and lb95 is not None and lb95 > 0.0:
-                    lb_x.append(float(x))
-                    lb_y.append(float(lb95))
+                    if k_num >= MIN_BONFERRONI_LB_K_NUM and lb95 >= MIN_BONFERRONI_LB_VAL:
+                        lb_x.append(float(x))
+                        lb_y.append(float(lb95))
+                    else:
+                        lb_suppressed_count += 1
 
             used_l = False
             if fin_x:
@@ -1492,12 +1609,15 @@ def _render_misid_figure(
                 ratio_vals_seen.extend((ly + arr_up).tolist())
                 any_lb_drawn = True
 
+            total_lb_suppressed += lb_suppressed_count
             fig_table["ratios"][rkey] = {
                 "fin_x": fin_x,
                 "fin_y": fin_y,
                 "lb_x": lb_x,
                 "lb_y": lb_y,
+                "lb_suppressed_count": lb_suppressed_count,
             }
+        fig_table["lb_suppressed_count"] = total_lb_suppressed
         ax_bot.set_ylabel("Paired Mis-ID Ratio")
 
     _draw_ratio_panel_limits(ax_bot, ratio_vals_seen, log_scale=True)
@@ -1520,6 +1640,7 @@ def _render_misid_figure(
             fontsize=6.8,
             columnspacing=0.8,
             handletextpad=0.4,
+            handlelength=LEGEND_HANDLELENGTH,
         )
 
     _format_log_p_axis(ax_bot, xlim, LOG_P_TICKS_DEFAULT)
@@ -1555,6 +1676,9 @@ def render_dataset_suite(
     direction: str | None = None,
     selection: str | None = None,
     allow_style_fallback: bool = False,
+    shared_res_ylim: tuple[float, float] | None = None,
+    shared_misid_ylim: tuple[float, float] | None = None,
+    report_pdf_name: str | None = None,
 ) -> dict[str, Any]:
     """Render all 9 figures + 9-page PDF + `figures_index.json` + `bin_counts.json` for one dataset."""
     use_fms = _apply_style(allow_fallback=allow_style_fallback)
@@ -1570,10 +1694,18 @@ def render_dataset_suite(
     use_sel = str(selection or summary.get("primary_selection", "full_station_good95"))
 
     xlim = _dataset_xlim(summary)
-    res_ylim = _compute_shared_resolution_ylim(summary, use_dir, use_sel, xlim)
-    misid_ylim = _compute_shared_misid_ylim(summary, use_dir, use_sel, xlim)
+    res_ylim = (
+        (float(shared_res_ylim[0]), float(shared_res_ylim[1]))
+        if shared_res_ylim is not None
+        else _compute_shared_resolution_ylim(summary, use_dir, use_sel, xlim)
+    )
+    misid_ylim = (
+        (float(shared_misid_ylim[0]), float(shared_misid_ylim[1]))
+        if shared_misid_ylim is not None
+        else _compute_shared_misid_ylim(summary, use_dir, use_sel, xlim)
+    )
 
-    report_pdf = out_dir / f"stage16_{ds_id}_report.pdf"
+    report_pdf = out_dir / (report_pdf_name or f"stage16_{ds_id}_report.pdf")
     idx_rows: list[dict[str, Any]] = []
     bin_counts_out: dict[str, Any] = {
         "schema_version": summary.get("schema_version", "stage16_matrix_v1"),
@@ -1633,8 +1765,8 @@ def render_dataset_suite(
         "dataset_id": ds_id,
         "direction": use_dir,
         "selection": use_sel,
-        "output_dir": str(out_dir),
-        "report_pdf": str(report_pdf),
+        "output_dir": out_dir.name,
+        "report_pdf": report_pdf.name,
         "faser_mpl_style_active": bool(use_fms),
         "n_figures": len(idx_rows),
         "reconciliation_ok": reconciliation_ok,
@@ -1649,11 +1781,604 @@ def render_dataset_suite(
     _atomic_write_json(out_dir / "figures_index.json", figures_index)
     _atomic_write_json(out_dir / "bin_counts.json", bin_counts_out)
     print(
-        f"[stage16_matrix_figures] Rendered {ds_id}: {len(idx_rows)} figs -> {report_pdf} "
+        f"[stage16_matrix_figures] Rendered {ds_id} ({use_dir}): {len(idx_rows)} figs -> {report_pdf} "
         f"(fms={use_fms}, recon_ok={reconciliation_ok}, max_rel_diff={max_diff:.2e}, pts={tot_pts})",
         flush=True,
     )
     return figures_index
+
+
+def render_eloss_direction_compare(
+    summary: Mapping[str, Any],
+    out_dir: Path,
+    *,
+    directions: Sequence[str] | None = None,
+    selection: str | None = None,
+    allow_style_fallback: bool = False,
+    shared_res_ylim: tuple[float, float] | None = None,
+    shared_misid_ylim: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Render 3-panel `fig10_eloss_direction_compare.{png,pdf}` comparing BWD vs FWD vs MERGE."""
+    use_fms = _apply_style(allow_fallback=allow_style_fallback)
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ds_id = str(summary.get("dataset_id", "mc24_muon_eloss"))
+    use_sel = str(selection or summary.get("primary_selection", "prl2412_matched"))
+    truth_lbl = str(summary.get("truth_p_label", "p_corr"))
+    use_dirs = list(directions) if directions else _detect_available_directions(summary)
+    xlim = _dataset_xlim(summary)
+
+    if shared_res_ylim is None or shared_misid_ylim is None:
+        g_res, g_mis = _compute_global_shared_ylims(summary, use_dirs, use_sel, xlim)
+        res_ylim = shared_res_ylim if shared_res_ylim is not None else g_res
+        misid_ylim = shared_misid_ylim if shared_misid_ylim is not None else g_mis
+    else:
+        res_ylim = shared_res_ylim
+        misid_ylim = shared_misid_ylim
+
+    compare_curves: tuple[str, ...] = ("s16_rot_3st", "s16_rot_4st", "master_3st")
+    dir_styles: dict[str, dict[str, Any]] = {
+        "bwd": {"ls": "--", "marker": "o", "filled": False, "ms": 4.8, "lw": 1.55, "z": 8, "ul_shift": 0.96, "short": "BWD"},
+        "fwd": {"ls": ":", "marker": "^", "filled": False, "ms": 4.9, "lw": 1.50, "z": 7, "ul_shift": 1.00, "short": "FWD"},
+        "merge": {"ls": "-", "marker": "s", "filled": True, "ms": 5.0, "lw": 1.95, "z": 11, "ul_shift": 1.04, "short": "MERGE"},
+    }
+    curve_ul_base: dict[str, float] = {
+        "s16_rot_3st": 0.97,
+        "s16_rot_4st": 1.00,
+        "master_3st": 1.03,
+    }
+
+    tracker = ReconciliationTracker()
+    fig_id = "fig10_eloss_direction_compare"
+    fig, (ax_a, ax_a_rat, ax_b, ax_c) = plt.subplots(
+        4,
+        1,
+        figsize=(10.2, 12.0),
+        sharex=True,
+        gridspec_kw={"height_ratios": [0.30, 0.13, 0.27, 0.30], "hspace": 0.08},
+    )
+
+    fig_table: dict[str, Any] = {
+        "directions": list(use_dirs),
+        "curves": {},
+        "iqr68_ratios": {},
+        "yield_recovery": {},
+    }
+
+    # Cache extracted series per (ckey, dir)
+    iqr_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    gauss_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    misid_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for ckey in compare_curves:
+        fig_table["curves"][ckey] = {}
+        for d in use_dirs:
+            pts = _get_curve_points(summary, ckey, d, use_sel)
+            iqr_s = _extract_resolution_series(pts, "iqr68")
+            gau_s = _extract_resolution_series(pts, "gauss")
+            mis_s = _extract_misid_series(pts)
+            iqr_cache[(ckey, d)] = iqr_s
+            gauss_cache[(ckey, d)] = gau_s
+            misid_cache[(ckey, d)] = mis_s
+            fig_table["curves"][ckey][d] = {
+                "iqr68": iqr_s["rows"],
+                "gauss": gau_s["rows"],
+                "misid": mis_s["rows"],
+                "total_n_iqr68": iqr_s["total_n"],
+                "total_n_misid": mis_s["total_n"],
+                "total_k_misid": mis_s["total_k"],
+            }
+
+    # ---- Theory reference guides on Panels A, B, C ----
+    for topo in ("3st", "4st"):
+        th_spec = CURVE_REGISTRY[f"theory_{topo}"]
+        tx_r, ty_r = _extract_theory_arrays(summary, topo, "iqr68", xlim)
+        if tx_r.size >= 2:
+            ln_a = ax_a.plot(
+                tx_r,
+                ty_r,
+                color=th_spec["color"],
+                ls=th_spec["ls"],
+                lw=1.55,
+                alpha=0.72,
+                zorder=4,
+                label=th_spec["label"],
+            )
+            tracker.record_line(f"{fig_id}_panelA_theory_{topo}", ln_a, tx_r, ty_r)
+
+            ln_b = ax_b.plot(
+                tx_r,
+                ty_r,
+                color=th_spec["color"],
+                ls=th_spec["ls"],
+                lw=1.55,
+                alpha=0.72,
+                zorder=4,
+                label=th_spec["label"],
+            )
+            tracker.record_line(f"{fig_id}_panelB_theory_{topo}", ln_b, tx_r, ty_r)
+
+        tx_m, ty_m = _extract_theory_arrays(summary, topo, "misid", xlim)
+        if tx_m.size > 0:
+            vis = (ty_m * 100.0) >= misid_ylim[0]
+            if int(np.sum(vis)) >= 2:
+                ln_c = ax_c.plot(
+                    tx_m[vis],
+                    ty_m[vis] * 100.0,
+                    color=th_spec["color"],
+                    ls=th_spec["ls"],
+                    lw=1.55,
+                    alpha=0.72,
+                    zorder=4,
+                    label=f"{th_spec['label']} (Gauss)",
+                )
+                tracker.record_line(f"{fig_id}_panelC_theory_{topo}", ln_c, tx_m[vis], ty_m[vis], y_scale=100.0)
+
+    # ---- Plot Empirical BWD vs FWD vs MERGE on Panels A (IQR68), B (Gauss), C (Mis-ID) ----
+    any_ul_c = False
+    for ckey in compare_curves:
+        cspec = CURVE_REGISTRY[ckey]
+        col = cspec["color"]
+        for d in use_dirs:
+            dspec = dir_styles.get(
+                d, {"ls": "-", "marker": "d", "filled": True, "ms": 4.8, "lw": 1.6, "z": 9, "ul_shift": 1.0, "short": d.upper()}
+            )
+            mfc = col if dspec["filled"] else "white"
+            lbl = f"{cspec['short']} {dspec['short']}"
+
+            # Panel A: IQR68
+            s_a = iqr_cache[(ckey, d)]
+            if s_a["px"].size > 0:
+                eb_a = ax_a.errorbar(
+                    s_a["px"],
+                    s_a["py"],
+                    yerr=[s_a["elo"].tolist(), s_a["ehi"].tolist()],
+                    fmt=f"{dspec['marker']}{dspec['ls']}",
+                    color=col,
+                    mfc=mfc,
+                    mec=col,
+                    mew=1.15,
+                    ms=dspec["ms"],
+                    lw=dspec["lw"],
+                    elinewidth=0.95,
+                    capsize=2.0,
+                    zorder=dspec["z"],
+                    label=f"{lbl} (N={s_a['total_n']:,})",
+                )
+                tracker.record_line(
+                    f"{fig_id}_panelA_{ckey}_{d}",
+                    eb_a,
+                    s_a["px"],
+                    s_a["py"],
+                    ref_err_lo=s_a["elo"],
+                    ref_err_hi=s_a["ehi"],
+                )
+
+            # Panel B: Gaussian fit sigma
+            s_b = gauss_cache[(ckey, d)]
+            if s_b["px"].size > 0:
+                eb_b = ax_b.errorbar(
+                    s_b["px"],
+                    s_b["py"],
+                    yerr=[s_b["elo"].tolist(), s_b["ehi"].tolist()],
+                    fmt=f"{dspec['marker']}{dspec['ls']}",
+                    color=col,
+                    mfc=mfc,
+                    mec=col,
+                    mew=1.15,
+                    ms=dspec["ms"],
+                    lw=dspec["lw"],
+                    elinewidth=0.95,
+                    capsize=2.0,
+                    zorder=dspec["z"],
+                    label=lbl,
+                )
+                tracker.record_line(
+                    f"{fig_id}_panelB_{ckey}_{d}",
+                    eb_b,
+                    s_b["px"],
+                    s_b["py"],
+                    ref_err_lo=s_b["elo"],
+                    ref_err_hi=s_b["ehi"],
+                )
+
+            # Panel C: Charge Mis-ID [%]
+            s_c = misid_cache[(ckey, d)]
+            used_c_lbl = False
+            if s_c["px"].size > 0:
+                eb_c = ax_c.errorbar(
+                    s_c["px"],
+                    s_c["py"] * 100.0,
+                    yerr=[(s_c["elo"] * 100.0).tolist(), (s_c["ehi"] * 100.0).tolist()],
+                    fmt=f"{dspec['marker']}{dspec['ls']}",
+                    color=col,
+                    mfc=mfc,
+                    mec=col,
+                    mew=1.15,
+                    ms=dspec["ms"],
+                    lw=dspec["lw"],
+                    elinewidth=0.95,
+                    capsize=2.0,
+                    zorder=dspec["z"],
+                    label=lbl,
+                )
+                tracker.record_line(
+                    f"{fig_id}_panelC_{ckey}_{d}_pos",
+                    eb_c,
+                    s_c["px"],
+                    s_c["py"],
+                    ref_err_lo=s_c["elo"],
+                    ref_err_hi=s_c["ehi"],
+                    y_scale=100.0,
+                )
+                used_c_lbl = True
+
+            if s_c["ux"].size > 0:
+                xs = float(curve_ul_base.get(ckey, 1.0)) * float(dspec["ul_shift"])
+                arrow_len = s_c["uy"] * 0.36
+                eb_ul = ax_c.errorbar(
+                    s_c["ux"] * xs,
+                    s_c["uy"] * 100.0,
+                    yerr=arrow_len * 100.0,
+                    uplims=True,
+                    fmt="_",
+                    color=col,
+                    ecolor=col,
+                    ms=4.5,
+                    mew=1.2,
+                    elinewidth=1.0,
+                    capsize=2.3,
+                    alpha=0.88,
+                    zorder=max(2, dspec["z"] - 1),
+                    label=(None if used_c_lbl else lbl),
+                )
+                tracker.record_line(
+                    f"{fig_id}_panelC_{ckey}_{d}_ul95",
+                    eb_ul,
+                    s_c["ux"],
+                    s_c["uy"],
+                    ref_err_lo=arrow_len,
+                    ref_err_hi=np.zeros_like(arrow_len),
+                    x_scale=xs,
+                    y_scale=100.0,
+                )
+                any_ul_c = True
+
+    # ---- Panel A Ratio Sub-panel: MERGE / BWD (or FWD / BWD fallback) IQR68 Ratio ----
+    num_dir = "merge" if ("merge" in use_dirs and "bwd" in use_dirs) else (
+        "fwd" if ("fwd" in use_dirs and "bwd" in use_dirs) else (use_dirs[-1] if len(use_dirs) >= 2 else use_dirs[0])
+    )
+    den_dir = "bwd" if "bwd" in use_dirs else use_dirs[0]
+    rat_label_prefix = f"{num_dir.upper()} / {den_dir.upper()}"
+
+    ax_a_rat.axhline(1.0, color=COLOR_DARK_SLATE, ls="--", lw=1.1, zorder=2, label="Reference (1.0)")
+    rat_vals_seen: list[float] = []
+    if num_dir != den_dir:
+        for ckey in compare_curves:
+            sn = iqr_cache.get((ckey, num_dir))
+            sd = iqr_cache.get((ckey, den_dir))
+            if sn is None or sd is None or sn["px"].size == 0 or sd["px"].size == 0:
+                continue
+            den_by_k = {
+                bk: (float(sd["px"][i]), float(sd["py"][i]), float(sd["elo"][i]), float(sd["ehi"][i]))
+                for i, bk in enumerate(sd["bin_keys"])
+            }
+            rx_l: list[float] = []
+            ry_l: list[float] = []
+            relo_l: list[float] = []
+            rehi_l: list[float] = []
+            for i, bk in enumerate(sn["bin_keys"]):
+                if bk not in den_by_k:
+                    continue
+                _, dy, delo, dehi = den_by_k[bk]
+                ny = float(sn["py"][i])
+                nelo = float(sn["elo"][i])
+                nehi = float(sn["ehi"][i])
+                if dy <= 0.0 or ny <= 0.0:
+                    continue
+                r = ny / dy
+                r_lo = r * math.hypot(nelo / ny, dehi / dy)
+                r_hi = r * math.hypot(nehi / ny, delo / dy)
+                rx_l.append(float(sn["px"][i]))
+                ry_l.append(r)
+                relo_l.append(r_lo)
+                rehi_l.append(r_hi)
+            if rx_l:
+                rx = np.asarray(rx_l, dtype=np.float64)
+                ry = np.asarray(ry_l, dtype=np.float64)
+                relo = np.asarray(relo_l, dtype=np.float64)
+                rehi = np.asarray(rehi_l, dtype=np.float64)
+                cspec = CURVE_REGISTRY[ckey]
+                eb_r = ax_a_rat.errorbar(
+                    rx,
+                    ry,
+                    yerr=[relo.tolist(), rehi.tolist()],
+                    fmt=f"{cspec['marker']}-",
+                    color=cspec["color"],
+                    mfc=cspec["color"],
+                    mec=cspec["color"],
+                    mew=1.1,
+                    ms=4.5,
+                    lw=1.5,
+                    elinewidth=0.95,
+                    capsize=2.0,
+                    zorder=8,
+                    label=f"{cspec['short']} ({rat_label_prefix})",
+                )
+                tracker.record_line(
+                    f"{fig_id}_panelArat_{ckey}_{num_dir}_over_{den_dir}",
+                    eb_r,
+                    rx,
+                    ry,
+                    ref_err_lo=relo,
+                    ref_err_hi=rehi,
+                )
+                rat_vals_seen.extend((ry - relo).tolist())
+                rat_vals_seen.extend((ry + rehi).tolist())
+                fig_table["iqr68_ratios"][f"{ckey}_{num_dir}_over_{den_dir}"] = {
+                    "x": rx.tolist(),
+                    "y": ry.tolist(),
+                    "elo": relo.tolist(),
+                    "ehi": rehi.tolist(),
+                }
+
+    # ---- Formatting, Legends (ALL handlelength=2.8!), Stamp & Recovery Callout ----
+    ax_a.set_yscale("log")
+    ax_a.set_ylim(*res_ylim)
+    ax_a.set_ylabel(r"$\mathrm{IQR}_{68}$ of $r_{q/p}$")
+    ax_a.set_title(
+        "Official MC24 FLUKA Muons (Eloss-Corrected p_corr): Direction Comparison (BWD vs FWD vs MERGE)\n"
+        f"Selection: {use_sel} | Curves: 3ST Rot, 4ST Rot, 3ST Master | Truth: {truth_lbl}",
+        pad=8,
+    )
+    ax_a.grid(True, which="major", alpha=0.25)
+    ax_a.grid(True, which="minor", alpha=0.09)
+    ha, la = ax_a.get_legend_handles_labels()
+    if ha:
+        ax_a.legend(
+            ha,
+            la,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.94,
+            edgecolor="#cbd5e1",
+            loc="upper left",
+            ncol=2 if len(ha) <= 6 else 3,
+            fontsize=6.6,
+            columnspacing=0.75,
+            handletextpad=0.4,
+            handlelength=LEGEND_HANDLELENGTH,
+        )
+    compare_desc = "Official MC24 Muons (Post-W p_corr), BWD vs FWD vs MERGE"
+    assert "\n" not in compare_desc
+    _stamp(ax_a, use_fms, status="Simulation Internal", desc=compare_desc, loc="lower right", fontsize=7.4)
+
+    _draw_ratio_panel_limits(ax_a_rat, rat_vals_seen, log_scale=False)
+    ax_a_rat.set_ylabel(f"IQR68\n{rat_label_prefix}")
+    ax_a_rat.grid(True, which="major", alpha=0.25)
+    hr, lr = ax_a_rat.get_legend_handles_labels()
+    if hr:
+        ax_a_rat.legend(
+            hr,
+            lr,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.92,
+            edgecolor="#cbd5e1",
+            loc="best",
+            ncol=2 if len(hr) <= 4 else 4,
+            fontsize=6.5,
+            columnspacing=0.75,
+            handletextpad=0.35,
+            handlelength=LEGEND_HANDLELENGTH,
+        )
+
+    ax_b.set_yscale("log")
+    ax_b.set_ylim(*res_ylim)
+    ax_b.set_ylabel(r"Gauss Fit $\sigma$ of $r_{q/p}$")
+    ax_b.grid(True, which="major", alpha=0.25)
+    ax_b.grid(True, which="minor", alpha=0.09)
+    hb, lb = ax_b.get_legend_handles_labels()
+    if hb:
+        ax_b.legend(
+            hb,
+            lb,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.94,
+            edgecolor="#cbd5e1",
+            loc="upper left",
+            ncol=3 if len(hb) > 6 else 2,
+            fontsize=6.6,
+            columnspacing=0.75,
+            handletextpad=0.4,
+            handlelength=LEGEND_HANDLELENGTH,
+        )
+
+    for g_pct in (1.0, 10.0):
+        if misid_ylim[0] <= g_pct <= misid_ylim[1]:
+            ax_c.axhline(g_pct, color="#64748b", ls="--", lw=0.8, alpha=0.5, zorder=1)
+    ax_c.set_yscale("log")
+    ax_c.set_ylim(*misid_ylim)
+    ax_c.set_ylabel(Y_LABEL_MISID)
+    ax_c.grid(True, which="major", alpha=0.25)
+    ax_c.grid(True, which="minor", alpha=0.09)
+
+    ax_c_right = ax_c.twinx()
+    ax_c_right.set_yscale("log")
+    ax_c_right.set_ylim(ax_c.get_ylim())
+    eff_defs = (
+        (0.001, "99.999%"),
+        (0.01, "99.99%"),
+        (0.1, "99.9%"),
+        (1.0, "99%"),
+        (10.0, "90%"),
+        (30.0, "70%"),
+    )
+    ylo_c, yhi_c = ax_c.get_ylim()
+    ax_c_right.set_yticks([p for p, _ in eff_defs if ylo_c <= p <= yhi_c])
+    ax_c_right.set_yticklabels([lbl for p, lbl in eff_defs if ylo_c <= p <= yhi_c])
+    ax_c_right.yaxis.set_minor_formatter(NullFormatter())
+    ax_c_right.tick_params(axis="y", which="minor", length=0)
+    ax_c_right.set_ylabel(Y_LABEL_EFF)
+
+    hc, lc = ax_c.get_legend_handles_labels()
+    if any_ul_c:
+        hc.append(Line2D([], [], color=COLOR_GRAY, marker=r"$\downarrow$", linestyle="None", ms=6.8, mew=0.6))
+        lc.append("95% CL UL (k = 0)")
+    if hc:
+        ax_c.legend(
+            hc,
+            lc,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.94,
+            edgecolor="#cbd5e1",
+            loc="upper left",
+            ncol=3 if len(hc) > 6 else 2,
+            fontsize=6.5,
+            columnspacing=0.75,
+            handletextpad=0.38,
+            handlelength=LEGEND_HANDLELENGTH,
+        )
+
+    # N_merge / N_bwd (or N_num / N_den) recovery callout box on Panel C
+    rec_lines: list[str] = [f"Yield Recovery (N_{num_dir} / N_{den_dir}):"]
+    for ckey in compare_curves:
+        n_num = int(iqr_cache.get((ckey, num_dir), {}).get("total_n", 0))
+        n_den = int(iqr_cache.get((ckey, den_dir), {}).get("total_n", 0))
+        ratio_n = (float(n_num) / float(n_den)) if n_den > 0 else None
+        fig_table["yield_recovery"][ckey] = {
+            f"n_{num_dir}": n_num,
+            f"n_{den_dir}": n_den,
+            "ratio": ratio_n,
+        }
+        r_str = f"{ratio_n:.4f}x" if ratio_n is not None else "n/a"
+        rec_lines.append(f"  {CURVE_REGISTRY[ckey]['short']}: {n_num:,} / {n_den:,} = {r_str}")
+    ax_c.text(
+        0.985,
+        0.05,
+        "\n".join(rec_lines),
+        transform=ax_c.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=6.9,
+        color="#1e293b",
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8fafc", "edgecolor": "#94a3b8", "alpha": 0.94},
+        zorder=15,
+    )
+
+    _format_log_p_axis(ax_c, xlim, LOG_P_TICKS_DEFAULT)
+    ax_c.set_xlabel(f"Truth Momentum {truth_lbl} [GeV]")
+
+    if tracker.max_rel_diff > RECONCILIATION_TOL:
+        raise AssertionError(
+            f"Reconciliation tolerance exceeded in {fig_id}: max_rel_diff={tracker.max_rel_diff:.3e}"
+        )
+
+    idx_rows: list[dict[str, Any]] = []
+    _save_fig(
+        fig,
+        out_dir,
+        None,
+        fig_id,
+        "Official MC24 FLUKA Muons (Eloss-Corrected p_corr) - BWD vs FWD vs MERGE Comparison",
+        f"Stage 16 {ds_id} ({','.join(use_dirs)}, {use_sel})",
+        idx_rows,
+        tracker,
+    )
+
+    max_diff = max((float(r["max_rel_diff"]) for r in idx_rows), default=0.0)
+    tot_pts = sum(int(r["points_checked"]) for r in idx_rows)
+    reconciliation_ok = bool(len(idx_rows) == 1 and max_diff <= RECONCILIATION_TOL)
+
+    figures_index: dict[str, Any] = {
+        "schema_version": summary.get("schema_version", "stage16_matrix_v1"),
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "dataset_id": ds_id,
+        "directions": list(use_dirs),
+        "selection": use_sel,
+        "output_dir": out_dir.name,
+        "report_pdf": f"{fig_id}.pdf",
+        "faser_mpl_style_active": bool(use_fms),
+        "n_figures": len(idx_rows),
+        "reconciliation_ok": reconciliation_ok,
+        "reconciliation_tol": RECONCILIATION_TOL,
+        "max_rel_diff": max_diff,
+        "total_points_checked": tot_pts,
+        "shared_resolution_ylim": list(res_ylim),
+        "shared_misid_ylim_pct": list(misid_ylim),
+        "figures": idx_rows,
+    }
+    bin_counts_out: dict[str, Any] = {
+        "schema_version": summary.get("schema_version", "stage16_matrix_v1"),
+        "dataset_id": ds_id,
+        "directions": list(use_dirs),
+        "selection": use_sel,
+        "shared_resolution_ylim": list(res_ylim),
+        "shared_misid_ylim_pct": list(misid_ylim),
+        "figures": {fig_id: fig_table},
+    }
+    _atomic_write_json(out_dir / "figures_index.json", figures_index)
+    _atomic_write_json(out_dir / "bin_counts.json", bin_counts_out)
+    print(
+        f"[stage16_matrix_figures] Rendered comparison {fig_id} -> {out_dir} "
+        f"(fms={use_fms}, recon_ok={reconciliation_ok}, max_rel_diff={max_diff:.2e}, pts={tot_pts})",
+        flush=True,
+    )
+    return figures_index
+
+
+def render_multi_direction_suite(
+    summary: Mapping[str, Any],
+    parent_out_dir: Path,
+    *,
+    directions: Sequence[str] | None = None,
+    selection: str | None = None,
+    allow_style_fallback: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Render non-overwriting per-direction suites with ONE global shared ylim (+ fig10 for mc24_muon_eloss)."""
+    parent_out_dir = Path(parent_out_dir).resolve()
+    parent_out_dir.mkdir(parents=True, exist_ok=True)
+
+    ds_id = str(summary.get("dataset_id", "dataset"))
+    use_sel = str(selection or summary.get("primary_selection", "prl2412_matched"))
+    avail_dirs = _detect_available_directions(summary)
+    use_dirs = [str(d) for d in directions] if directions else avail_dirs
+    if not use_dirs:
+        raise ValueError(f"No directions resolved for multi-direction render of {ds_id!r}")
+
+    xlim = _dataset_xlim(summary)
+    global_res_ylim, global_misid_ylim = _compute_global_shared_ylims(summary, use_dirs, use_sel, xlim)
+
+    out_indices: dict[str, dict[str, Any]] = {}
+    for d in use_dirs:
+        sub_name = f"{ds_id}_{d}"
+        sub_dir = parent_out_dir / sub_name
+        out_indices[sub_name] = render_dataset_suite(
+            summary,
+            sub_dir,
+            direction=d,
+            selection=use_sel,
+            allow_style_fallback=allow_style_fallback,
+            shared_res_ylim=global_res_ylim,
+            shared_misid_ylim=global_misid_ylim,
+            report_pdf_name=f"stage16_{ds_id}_{d}_report.pdf",
+        )
+
+    if ds_id == "mc24_muon_eloss" and len(use_dirs) >= 2:
+        cmp_name = "mc24_muon_eloss_compare"
+        out_indices[cmp_name] = render_eloss_direction_compare(
+            summary,
+            parent_out_dir / cmp_name,
+            directions=use_dirs,
+            selection=use_sel,
+            allow_style_fallback=allow_style_fallback,
+            shared_res_ylim=global_res_ylim,
+            shared_misid_ylim=global_misid_ylim,
+        )
+    return out_indices
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1669,7 +2394,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     grp.add_argument("--dataset-json", type=Path, help="Single `stage16_dataset_summary.json` path.")
     grp.add_argument("--matrix-json", type=Path, help="Unified `stage16_matrix_summary.json` path.")
     ap.add_argument("--output-dir", type=Path, required=True, help="Output directory for rendered figures.")
-    ap.add_argument("--direction", type=str, default=None, help="Optional direction override (`fwd` or `bwd`).")
+    ap.add_argument("--direction", type=str, default=None, help="Optional direction override (`fwd`, `bwd`, or `merge`).")
+    ap.add_argument(
+        "--directions",
+        type=str,
+        default=None,
+        help="Optional comma-separated directions to render in separate subdirectories (e.g. `bwd,fwd,merge`).",
+    )
+    ap.add_argument(
+        "--all-directions",
+        action="store_true",
+        help="Render all available directions in separate subdirectories with global shared y-limits.",
+    )
     ap.add_argument("--selection", type=str, default=None, help="Optional selection override.")
     ap.add_argument(
         "--allow-style-fallback",
@@ -1680,22 +2416,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def _resolve_dataset_summary_path(matrix_path: Path, ds_id: str, raw_path_str: str) -> Path:
-    """Resolve per-dataset summary JSON path, handling local-SSD -> EOS directory relocation."""
+    """Resolve per-dataset summary JSON path (relative to `matrix_path.parent` first, absolute backward-compatible)."""
     cand = Path(raw_path_str)
+    if not cand.is_absolute():
+        rel_cand = matrix_path.parent / cand
+        if rel_cand.is_file():
+            return rel_cand
     if cand.is_file():
         return cand
     relocated = matrix_path.parent / ds_id / "stage16_dataset_summary.json"
     if relocated.is_file():
         return relocated
     raise FileNotFoundError(
-        f"Dataset summary JSON for {ds_id!r} not found at {cand} or relocated path {relocated}"
+        f"Dataset summary JSON for {ds_id!r} not found at {matrix_path.parent / cand}, {cand}, or {relocated}"
     )
+
+
+def _parse_directions_csv(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    parsed = [tok.strip() for tok in str(raw).split(",") if tok.strip()]
+    return parsed if parsed else None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    explicit_dirs = _parse_directions_csv(getattr(args, "directions", None))
+    all_dirs_flag = bool(getattr(args, "all_directions", False))
 
     src_path: Path
     force_single = False
@@ -1709,6 +2458,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     payload = json.loads(src_path.read_text(encoding="utf-8"))
     if force_single or "dataset_summary_paths" not in payload:
+        if all_dirs_flag or explicit_dirs is not None:
+            render_multi_direction_suite(
+                payload,
+                out_dir,
+                directions=explicit_dirs,
+                selection=args.selection,
+                allow_style_fallback=args.allow_style_fallback,
+            )
+            return 0
         render_dataset_suite(
             payload,
             out_dir,
@@ -1726,20 +2484,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     for ds_id, path_str in ds_paths.items():
         resolved_p = _resolve_dataset_summary_path(src_path, str(ds_id), str(path_str))
         summary = json.loads(resolved_p.read_text(encoding="utf-8"))
-        ds_out = out_dir / str(ds_id)
-        all_indices[str(ds_id)] = render_dataset_suite(
-            summary,
-            ds_out,
-            direction=args.direction,
-            selection=args.selection,
-            allow_style_fallback=args.allow_style_fallback,
-        )
+        if str(ds_id) == "mc24_muon_eloss" or all_dirs_flag or explicit_dirs is not None:
+            sub_indices = render_multi_direction_suite(
+                summary,
+                out_dir,
+                directions=explicit_dirs,
+                selection=args.selection,
+                allow_style_fallback=args.allow_style_fallback,
+            )
+            all_indices.update(sub_indices)
+        else:
+            ds_out = out_dir / str(ds_id)
+            all_indices[str(ds_id)] = render_dataset_suite(
+                summary,
+                ds_out,
+                direction=args.direction,
+                selection=args.selection,
+                allow_style_fallback=args.allow_style_fallback,
+            )
 
     master_index = {
         "schema_version": payload.get("schema_version", "stage16_matrix_v1"),
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "matrix_json": str(src_path),
-        "output_dir": str(out_dir),
+        "matrix_json": src_path.name,
+        "output_dir": ".",
         "n_datasets": len(all_indices),
         "total_figures": sum(int(v["n_figures"]) for v in all_indices.values()),
         "all_reconciliation_ok": all(bool(v["reconciliation_ok"]) for v in all_indices.values()),

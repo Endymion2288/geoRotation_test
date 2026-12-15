@@ -1,6 +1,6 @@
 // Stage 16 Official MC Fast C++17 PHYS Reducer
 //
-// Supports two explicit modes via --mode:
+// Supports three explicit modes via --mode:
 //
 //   1) --mode mc24_mu_refresh
 //      Reads a configurable subset of builds (--builds, default: s16_unrot,s16_rot;
@@ -25,6 +25,16 @@
 //        - `official_e_truth`  (23 branches)
 //        - `official_e_tracks` (29 branches)
 //      plus atomic summary.json with primary electron & per-stream Good95 closure counts.
+//
+//   3) --mode mc24_mu_merge
+//      Reads configurable builds (default: official_master,s16_unrot,s16_rot;
+//      canary adds 3=s16_unrot_unmod_merge, 4=s16_rot_unmod_merge) with per-build
+//      merge collections:
+//        - build_id == 0 (official_master): 4=3st_merge ONLY (matches --noIFT, avoids BUG-M1)
+//        - build_id in {1,2,3,4}:           4=3st_merge AND 5=4st_merge
+//      Writes `mc24_events` (23 branches) + `mc24_tracks` (30 branches: 28 Stage 15
+//      branches + z0_mm/F + z1_mm/F) into Zstd-9 compressed compact.root + atomic
+//      summary.json with n_is_forward_tracks / n_is_backward_tracks per stream.
 
 #include <Compression.h>
 #include <Rtypes.h>
@@ -56,6 +66,7 @@ enum class ReduceMode {
     None,
     Mc24MuRefresh,
     OfficialE,
+    Mc24MuMerge,
 };
 
 struct BuildSpec {
@@ -66,6 +77,11 @@ struct BuildSpec {
 struct ColSpec {
     int col_id = -1;
     std::string name;
+};
+
+struct StreamSpec {
+    BuildSpec build;
+    ColSpec col;
 };
 
 const std::vector<ColSpec> kColsMuRefresh = {
@@ -79,6 +95,9 @@ const std::vector<ColSpec> kColsOfficialE = {
     {0, "3st_bwd"},
     {1, "3st_fwd"},
 };
+
+const ColSpec kCol3StMerge = {4, "3st_merge"};
+const ColSpec kCol4StMerge = {5, "4st_merge"};
 
 // HitSet bit layout from NtupleDumperAlg.cxx:
 //   hitSet.set(23 - (station * 6 + layer * 2 + side))
@@ -143,9 +162,41 @@ int canonicalBuildId(const std::string& name) {
     if (name == "s16_rot") {
         return 2;
     }
+    if (name == "s16_unrot_unmod_merge") {
+        return 3;
+    }
+    if (name == "s16_rot_unmod_merge") {
+        return 4;
+    }
     throw std::runtime_error(
         "Unsupported build name '" + name +
-        "'; expected one of official_master, s16_unrot, s16_rot");
+        "'; expected one of official_master, s16_unrot, s16_rot, "
+        "s16_unrot_unmod_merge, s16_rot_unmod_merge");
+}
+
+std::vector<StreamSpec> buildStreamList(const CliOptions& opt) {
+    std::vector<StreamSpec> streams;
+    if (opt.mode == ReduceMode::Mc24MuRefresh) {
+        for (const auto& bspec : opt.builds) {
+            for (const auto& cspec : kColsMuRefresh) {
+                streams.push_back(StreamSpec{bspec, cspec});
+            }
+        }
+    } else if (opt.mode == ReduceMode::OfficialE) {
+        for (const auto& bspec : opt.builds) {
+            for (const auto& cspec : kColsOfficialE) {
+                streams.push_back(StreamSpec{bspec, cspec});
+            }
+        }
+    } else if (opt.mode == ReduceMode::Mc24MuMerge) {
+        for (const auto& bspec : opt.builds) {
+            streams.push_back(StreamSpec{bspec, kCol3StMerge});
+            if (bspec.build_id != 0) {
+                streams.push_back(StreamSpec{bspec, kCol4StMerge});
+            }
+        }
+    }
+    return streams;
 }
 
 std::vector<BuildSpec> parseBuildsCsv(const std::string& csv) {
@@ -187,10 +238,12 @@ CliOptions parseArgs(int argc, char** argv) {
                 opt.mode = ReduceMode::Mc24MuRefresh;
             } else if (opt.mode_str == "official_e") {
                 opt.mode = ReduceMode::OfficialE;
+            } else if (opt.mode_str == "mc24_mu_merge") {
+                opt.mode = ReduceMode::Mc24MuMerge;
             } else {
                 throw std::runtime_error(
                     "Unknown --mode '" + opt.mode_str +
-                    "' (expected mc24_mu_refresh or official_e)");
+                    "' (expected mc24_mu_refresh, official_e, or mc24_mu_merge)");
             }
         } else if (arg == "--builds") {
             opt.builds_csv = requireVal(arg);
@@ -215,7 +268,7 @@ CliOptions parseArgs(int argc, char** argv) {
         } else if (arg == "-h" || arg == "--help") {
             std::cout
                 << "Usage: stage16_official_reduce"
-                << " --mode <mc24_mu_refresh|official_e>"
+                << " --mode <mc24_mu_refresh|official_e|mc24_mu_merge>"
                 << " [--builds <csv>]"
                 << " --dataset-id <int> --file-id <int> --skip <int>"
                 << " --n-events <int> --n-subchunks <int>"
@@ -228,7 +281,8 @@ CliOptions parseArgs(int argc, char** argv) {
     }
 
     if (opt.mode == ReduceMode::None) {
-        throw std::runtime_error("--mode is required (mc24_mu_refresh or official_e)");
+        throw std::runtime_error(
+            "--mode is required (mc24_mu_refresh, official_e, or mc24_mu_merge)");
     }
     if (opt.builds_csv.empty()) {
         opt.builds_csv = (opt.mode == ReduceMode::Mc24MuRefresh)
@@ -236,6 +290,14 @@ CliOptions parseArgs(int argc, char** argv) {
                              : "official_master,s16_unrot,s16_rot";
     }
     opt.builds = parseBuildsCsv(opt.builds_csv);
+    if (opt.mode != ReduceMode::Mc24MuMerge) {
+        for (const auto& b : opt.builds) {
+            if (b.build_id >= 3) {
+                throw std::runtime_error(
+                    "Build '" + b.name + "' is only supported in --mode mc24_mu_merge");
+            }
+        }
+    }
 
     if (opt.dataset_id <= 0) {
         throw std::runtime_error("--dataset-id must be > 0");
@@ -382,6 +444,8 @@ struct PhysReader {
     std::vector<double>* Track_r_atMaxRadius = nullptr;
     std::vector<double>* Track_X_atVetoNu = nullptr;
     std::vector<double>* Track_Y_atVetoNu = nullptr;
+    std::vector<double>* Track_z0 = nullptr;
+    std::vector<double>* Track_z1 = nullptr;
     std::vector<bool>* Track_isForward = nullptr;
 
     HitSetVecKind hitset_kind = HitSetVecKind::None;
@@ -599,6 +663,10 @@ struct PhysReader {
         bindBranch("Track_r_atMaxRadius", &Track_r_atMaxRadius, true);
         bindBranch("Track_X_atVetoNu", &Track_X_atVetoNu, false);
         bindBranch("Track_Y_atVetoNu", &Track_Y_atVetoNu, false);
+        if (mode == ReduceMode::Mc24MuMerge) {
+            bindBranch("Track_z0", &Track_z0, false);
+            bindBranch("Track_z1", &Track_z1, false);
+        }
         bindBranch("Track_isForward", &Track_isForward, false);
 
         // Track truth match
@@ -931,12 +999,14 @@ std::vector<PrimaryElectronTruth> extractPrimaryElectrons(const PhysReader& r) {
 struct StreamStats {
     int64_t n_events_with_tracks = 0;
     int64_t n_tracks_total = 0;
-    // mc24_mu_refresh counters
+    // mc24_mu_refresh / mc24_mu_merge counters
     int64_t n_prl_good = 0;
     int64_t n_prl_flip = 0;
     int64_t n_prl_full4st_good = 0;
     int64_t n_prl_full4st_flip = 0;
     int64_t n_in_st0_nonzero = 0;
+    int64_t n_is_forward_tracks = 0;
+    int64_t n_is_backward_tracks = 0;
     // official_e counters
     int64_t n_good95_matched = 0;
     int64_t n_good95_flip = 0;
@@ -1043,14 +1113,24 @@ void validateTrackVectorLengths(const PhysReader& r, size_t n_tracks, Int_t even
     }
 }
 
-int runMc24MuRefresh(
+int runMc24Mu(
     const CliOptions& opt,
-    const std::vector<ColSpec>& cols,
+    const std::vector<StreamSpec>& streams,
     const std::vector<Long64_t>& subchunk_entries,
     const std::string& manifest_raw) {
     const size_t n_builds = opt.builds.size();
-    const size_t n_cols = cols.size();
-    const size_t n_streams = n_builds * n_cols;
+    const size_t n_streams = streams.size();
+    const bool is_merge_mode = (opt.mode == ReduceMode::Mc24MuMerge);
+
+    size_t clus_reader_idx = 0;
+    if (is_merge_mode) {
+        for (size_t s_idx = 0; s_idx < n_streams; ++s_idx) {
+            if (streams[s_idx].build.build_id != 0) {
+                clus_reader_idx = s_idx;
+                break;
+            }
+        }
+    }
 
     const Int_t comp_settings =
         ROOT::CompressionSettings(ROOT::RCompressionSetting::EAlgorithm::kZSTD, 9);
@@ -1061,7 +1141,9 @@ int runMc24MuRefresh(
     }
 
     // TTree 1: mc24_events (BIT-IDENTICAL 23-branch schema to Stage 15)
-    TTree* ev_tree = new TTree("mc24_events", "Stage 16 MC24 muon refresh events");
+    TTree* ev_tree = new TTree(
+        "mc24_events",
+        is_merge_mode ? "Stage 16 MC24 muon merge events" : "Stage 16 MC24 muon refresh events");
     Int_t ev_dataset_id = opt.dataset_id;
     Int_t ev_file_id = opt.file_id;
     Int_t ev_source_entry = 0;
@@ -1110,8 +1192,11 @@ int runMc24MuRefresh(
     ev_tree->Branch("n_clus_2", &ev_n_clus_2, "n_clus_2/I");
     ev_tree->Branch("n_clus_3", &ev_n_clus_3, "n_clus_3/I");
 
-    // TTree 2: mc24_tracks (BIT-IDENTICAL 28-branch schema to Stage 15)
-    TTree* trk_tree = new TTree("mc24_tracks", "Stage 16 MC24 muon refresh tracks");
+    // TTree 2: mc24_tracks (28-branch Stage 15 schema for mc24_mu_refresh;
+    // +2 optional z0_mm/z1_mm branches = 30 branches in mc24_mu_merge mode)
+    TTree* trk_tree = new TTree(
+        "mc24_tracks",
+        is_merge_mode ? "Stage 16 MC24 muon merge tracks" : "Stage 16 MC24 muon refresh tracks");
     Int_t trk_event_row = 0;
     Int_t trk_source_entry = 0;
     Char_t trk_build_id = 0;
@@ -1140,6 +1225,8 @@ int runMc24MuRefresh(
     Int_t trk_truth_bc = -1;
     Int_t trk_truth_pdg = 0;
     Float_t trk_truth_hit_ratio = -1.0f;
+    Float_t trk_z0_mm = std::numeric_limits<float>::quiet_NaN();
+    Float_t trk_z1_mm = std::numeric_limits<float>::quiet_NaN();
 
     trk_tree->Branch("event_row", &trk_event_row, "event_row/I");
     trk_tree->Branch("source_entry", &trk_source_entry, "source_entry/I");
@@ -1169,6 +1256,10 @@ int runMc24MuRefresh(
     trk_tree->Branch("track_truth_bc", &trk_truth_bc, "track_truth_bc/I");
     trk_tree->Branch("track_truth_pdg", &trk_truth_pdg, "track_truth_pdg/I");
     trk_tree->Branch("truth_hit_ratio", &trk_truth_hit_ratio, "truth_hit_ratio/F");
+    if (is_merge_mode) {
+        trk_tree->Branch("z0_mm", &trk_z0_mm, "z0_mm/F");
+        trk_tree->Branch("z1_mm", &trk_z1_mm, "z1_mm/F");
+    }
 
     std::vector<StreamStats> stream_stats(n_streams);
     double max_align_dp_MeV = 0.0;
@@ -1181,14 +1272,11 @@ int runMc24MuRefresh(
 
     for (int c = 0; c < opt.n_subchunks; ++c) {
         std::vector<PhysReader> readers(n_streams);
-        for (size_t bi = 0; bi < n_builds; ++bi) {
-            for (size_t ci = 0; ci < n_cols; ++ci) {
-                const size_t s_idx = bi * n_cols + ci;
-                const std::string fpath =
-                    opt.work_dir + "/sub_c" + std::to_string(c) + "_" + opt.builds[bi].name +
-                    "/phys_" + cols[ci].name + ".root";
-                readers[s_idx].open(fpath, opt.mode);
-            }
+        for (size_t s_idx = 0; s_idx < n_streams; ++s_idx) {
+            const std::string fpath =
+                opt.work_dir + "/sub_c" + std::to_string(c) + "_" +
+                streams[s_idx].build.name + "/phys_" + streams[s_idx].col.name + ".root";
+            readers[s_idx].open(fpath, opt.mode);
         }
 
         const Long64_t n_local = subchunk_entries[static_cast<size_t>(c)];
@@ -1263,128 +1351,147 @@ int runMc24MuRefresh(
             ev_p_st2_GeV = pt0.p_st_GeV[2];
             ev_p_st3_GeV = pt0.p_st_GeV[3];
             ev_theta_st1_rad = pt0.theta_st1_rad;
-            ev_n_clus_0 = readers[0].has_nClusters[0] ? readers[0].nClusters[0] : 0;
-            ev_n_clus_1 = readers[0].has_nClusters[1] ? readers[0].nClusters[1] : 0;
-            ev_n_clus_2 = readers[0].has_nClusters[2] ? readers[0].nClusters[2] : 0;
-            ev_n_clus_3 = readers[0].has_nClusters[3] ? readers[0].nClusters[3] : 0;
+            ev_n_clus_0 =
+                readers[clus_reader_idx].has_nClusters[0] ? readers[clus_reader_idx].nClusters[0] : 0;
+            ev_n_clus_1 =
+                readers[clus_reader_idx].has_nClusters[1] ? readers[clus_reader_idx].nClusters[1] : 0;
+            ev_n_clus_2 =
+                readers[clus_reader_idx].has_nClusters[2] ? readers[clus_reader_idx].nClusters[2] : 0;
+            ev_n_clus_3 =
+                readers[clus_reader_idx].has_nClusters[3] ? readers[clus_reader_idx].nClusters[3] : 0;
             ev_tree->Fill();
 
-            for (size_t bi = 0; bi < n_builds; ++bi) {
-                const int bid = opt.builds[bi].build_id;
-                for (size_t ci = 0; ci < n_cols; ++ci) {
-                    const int cid = cols[ci].col_id;
-                    const size_t s_idx = bi * n_cols + ci;
-                    const PhysReader& r = readers[s_idx];
-                    StreamStats& st = stream_stats[s_idx];
+            const float qnan_f = std::numeric_limits<float>::quiet_NaN();
+            for (size_t s_idx = 0; s_idx < n_streams; ++s_idx) {
+                const int bid = streams[s_idx].build.build_id;
+                const int cid = streams[s_idx].col.col_id;
+                const PhysReader& r = readers[s_idx];
+                StreamStats& st = stream_stats[s_idx];
 
-                    const size_t n_tracks = r.Track_p0->size();
-                    validateTrackVectorLengths(r, n_tracks, event_row);
+                const size_t n_tracks = r.Track_p0->size();
+                validateTrackVectorLengths(r, n_tracks, event_row);
 
-                    if (n_tracks > 0) {
-                        st.n_events_with_tracks += 1;
-                        st.n_tracks_total += static_cast<int64_t>(n_tracks);
+                if (n_tracks > 0) {
+                    st.n_events_with_tracks += 1;
+                    st.n_tracks_total += static_cast<int64_t>(n_tracks);
+                }
+
+                const std::vector<Short_t> n_meas_vec = resolveNMeasurements(r, n_tracks, st);
+                const Char_t default_fwd =
+                    (cid == 4 || cid == 5)
+                        ? static_cast<Char_t>(-1)
+                        : ((cid == 1 || cid == 3) ? static_cast<Char_t>(1)
+                                                  : static_cast<Char_t>(0));
+
+                for (size_t i = 0; i < n_tracks; ++i) {
+                    trk_event_row = event_row;
+                    trk_source_entry = ev_source_entry;
+                    trk_build_id = static_cast<Char_t>(bid);
+                    trk_col_id = static_cast<Char_t>(cid);
+                    trk_long_tracks = clampShort(r.longTracks);
+                    trk_track_idx = clampShort(static_cast<long long>(i));
+
+                    const int q_raw = (*r.Track_charge)[i];
+                    trk_q_reco = (q_raw > 0)
+                                     ? static_cast<Char_t>(1)
+                                     : ((q_raw < 0) ? static_cast<Char_t>(-1)
+                                                    : static_cast<Char_t>(0));
+
+                    trk_p0_GeV = static_cast<Float_t>((*r.Track_p0)[i] * kMeVToGeV);
+                    trk_p1_GeV = static_cast<Float_t>((*r.Track_p1)[i] * kMeVToGeV);
+                    trk_px0_GeV = static_cast<Float_t>((*r.Track_px0)[i] * kMeVToGeV);
+                    trk_py0_GeV = static_cast<Float_t>((*r.Track_py0)[i] * kMeVToGeV);
+                    trk_pz0_GeV = static_cast<Float_t>((*r.Track_pz0)[i] * kMeVToGeV);
+                    trk_chi2 = static_cast<Float_t>((*r.Track_Chi2)[i]);
+                    const double ndof_d = (*r.Track_nDoF)[i];
+                    trk_ndof = std::isfinite(ndof_d) ? clampShort(std::llround(ndof_d))
+                                                     : static_cast<Short_t>(0);
+                    trk_n_meas = n_meas_vec[i];
+                    trk_n_layers = clampShort(static_cast<long long>((*r.Track_nLayers)[i]));
+                    trk_in_st0 = clampShort(static_cast<long long>((*r.Track_InStation[0])[i]));
+                    trk_in_st1 = clampShort(static_cast<long long>((*r.Track_InStation[1])[i]));
+                    trk_in_st2 = clampShort(static_cast<long long>((*r.Track_InStation[2])[i]));
+                    trk_in_st3 = clampShort(static_cast<long long>((*r.Track_InStation[3])[i]));
+                    trk_r_max_mm = static_cast<Float_t>((*r.Track_r_atMaxRadius)[i]);
+                    trk_x_vetonu_mm = (r.Track_X_atVetoNu && i < r.Track_X_atVetoNu->size())
+                                          ? static_cast<Float_t>((*r.Track_X_atVetoNu)[i])
+                                          : kSentinelLarge;
+                    trk_y_vetonu_mm = (r.Track_Y_atVetoNu && i < r.Track_Y_atVetoNu->size())
+                                          ? static_cast<Float_t>((*r.Track_Y_atVetoNu)[i])
+                                          : kSentinelLarge;
+                    trk_is_forward =
+                        (r.Track_isForward && i < r.Track_isForward->size())
+                            ? ((*r.Track_isForward)[i] ? static_cast<Char_t>(1)
+                                                       : static_cast<Char_t>(0))
+                            : default_fwd;
+                    trk_prop_err =
+                        r.has_propError ? clampChar(r.propError) : static_cast<Char_t>(0);
+                    trk_truth_bc =
+                        (r.t_barcode && i < r.t_barcode->size()) ? (*r.t_barcode)[i] : -1;
+                    trk_truth_pdg = (r.t_pdg && i < r.t_pdg->size()) ? (*r.t_pdg)[i] : 0;
+                    trk_truth_hit_ratio =
+                        (r.t_truthHitRatio && i < r.t_truthHitRatio->size())
+                            ? static_cast<Float_t>((*r.t_truthHitRatio)[i])
+                            : -1.0f;
+                    if (is_merge_mode) {
+                        trk_z0_mm = (r.Track_z0 && i < r.Track_z0->size())
+                                        ? static_cast<Float_t>((*r.Track_z0)[i])
+                                        : qnan_f;
+                        trk_z1_mm = (r.Track_z1 && i < r.Track_z1->size())
+                                        ? static_cast<Float_t>((*r.Track_z1)[i])
+                                        : qnan_f;
                     }
 
-                    const std::vector<Short_t> n_meas_vec = resolveNMeasurements(r, n_tracks, st);
-                    const Char_t default_fwd =
-                        (cid == 1 || cid == 3) ? static_cast<Char_t>(1) : static_cast<Char_t>(0);
+                    trk_tree->Fill();
 
-                    for (size_t i = 0; i < n_tracks; ++i) {
-                        trk_event_row = event_row;
-                        trk_source_entry = ev_source_entry;
-                        trk_build_id = static_cast<Char_t>(bid);
-                        trk_col_id = static_cast<Char_t>(cid);
-                        trk_long_tracks = clampShort(r.longTracks);
-                        trk_track_idx = clampShort(static_cast<long long>(i));
+                    if (trk_is_forward == 1) {
+                        st.n_is_forward_tracks += 1;
+                    } else if (trk_is_forward == 0) {
+                        st.n_is_backward_tracks += 1;
+                    }
 
-                        const int q_raw = (*r.Track_charge)[i];
-                        trk_q_reco = (q_raw > 0)
-                                         ? static_cast<Char_t>(1)
-                                         : ((q_raw < 0) ? static_cast<Char_t>(-1)
-                                                        : static_cast<Char_t>(0));
+                    if (trk_in_st0 > 0) {
+                        st.n_in_st0_nonzero += 1;
+                    }
 
-                        trk_p0_GeV = static_cast<Float_t>((*r.Track_p0)[i] * kMeVToGeV);
-                        trk_p1_GeV = static_cast<Float_t>((*r.Track_p1)[i] * kMeVToGeV);
-                        trk_px0_GeV = static_cast<Float_t>((*r.Track_px0)[i] * kMeVToGeV);
-                        trk_py0_GeV = static_cast<Float_t>((*r.Track_py0)[i] * kMeVToGeV);
-                        trk_pz0_GeV = static_cast<Float_t>((*r.Track_pz0)[i] * kMeVToGeV);
-                        trk_chi2 = static_cast<Float_t>((*r.Track_Chi2)[i]);
-                        const double ndof_d = (*r.Track_nDoF)[i];
-                        trk_ndof = std::isfinite(ndof_d) ? clampShort(std::llround(ndof_d))
-                                                         : static_cast<Short_t>(0);
-                        trk_n_meas = n_meas_vec[i];
-                        trk_n_layers = clampShort(static_cast<long long>((*r.Track_nLayers)[i]));
-                        trk_in_st0 = clampShort(static_cast<long long>((*r.Track_InStation[0])[i]));
-                        trk_in_st1 = clampShort(static_cast<long long>((*r.Track_InStation[1])[i]));
-                        trk_in_st2 = clampShort(static_cast<long long>((*r.Track_InStation[2])[i]));
-                        trk_in_st3 = clampShort(static_cast<long long>((*r.Track_InStation[3])[i]));
-                        trk_r_max_mm = static_cast<Float_t>((*r.Track_r_atMaxRadius)[i]);
-                        trk_x_vetonu_mm = (r.Track_X_atVetoNu && i < r.Track_X_atVetoNu->size())
-                                              ? static_cast<Float_t>((*r.Track_X_atVetoNu)[i])
-                                              : kSentinelLarge;
-                        trk_y_vetonu_mm = (r.Track_Y_atVetoNu && i < r.Track_Y_atVetoNu->size())
-                                              ? static_cast<Float_t>((*r.Track_Y_atVetoNu)[i])
-                                              : kSentinelLarge;
-                        trk_is_forward =
-                            (r.Track_isForward && i < r.Track_isForward->size())
-                                ? ((*r.Track_isForward)[i] ? static_cast<Char_t>(1)
-                                                           : static_cast<Char_t>(0))
-                                : default_fwd;
-                        trk_prop_err =
-                            r.has_propError ? clampChar(r.propError) : static_cast<Char_t>(0);
-                        trk_truth_bc =
-                            (r.t_barcode && i < r.t_barcode->size()) ? (*r.t_barcode)[i] : -1;
-                        trk_truth_pdg = (r.t_pdg && i < r.t_pdg->size()) ? (*r.t_pdg)[i] : 0;
-                        trk_truth_hit_ratio =
-                            (r.t_truthHitRatio && i < r.t_truthHitRatio->size())
-                                ? static_cast<Float_t>((*r.t_truthHitRatio)[i])
-                                : -1.0f;
+                    // Exact Stage 15 PRL 2412.03186 Charge-ID + primary-match closure count
+                    const bool vetonu_ok =
+                        std::isfinite(trk_x_vetonu_mm) && std::isfinite(trk_y_vetonu_mm) &&
+                        std::fabs(trk_x_vetonu_mm) < 1.0e5f &&
+                        std::fabs(trk_y_vetonu_mm) < 1.0e5f &&
+                        std::hypot(static_cast<double>(trk_x_vetonu_mm),
+                                   static_cast<double>(trk_y_vetonu_mm)) < 120.0;
+                    const bool angle_ok =
+                        std::isfinite(trk_px0_GeV) && std::isfinite(trk_py0_GeV) &&
+                        std::isfinite(trk_pz0_GeV) && std::fabs(trk_pz0_GeV) > 0.0f &&
+                        (std::hypot(static_cast<double>(trk_px0_GeV),
+                                    static_cast<double>(trk_py0_GeV)) /
+                         std::fabs(static_cast<double>(trk_pz0_GeV))) < 0.025;
+                    const bool chi2_ok =
+                        trk_ndof > 0 && std::isfinite(trk_chi2) &&
+                        (static_cast<double>(trk_chi2) / static_cast<double>(trk_ndof)) < 25.0;
+                    const bool rmax_ok =
+                        std::isfinite(trk_r_max_mm) && (trk_r_max_mm >= 0.0f) &&
+                        (trk_r_max_mm < 95.0f);
+                    const bool base_prl =
+                        (trk_long_tracks == 1) && chi2_ok && (trk_n_layers >= 7) &&
+                        (trk_n_meas >= 14) && rmax_ok && vetonu_ok && angle_ok &&
+                        (trk_in_st1 > 0) && (trk_in_st2 > 0) && (trk_in_st3 > 0);
+                    const bool primary_ok =
+                        (ev_primary_barcode > 0) &&
+                        (trk_truth_bc == ev_primary_barcode) &&
+                        ((trk_truth_hit_ratio < 0.0f) || (trk_truth_hit_ratio >= kMinPurityF32));
+                    const bool valid_q = (trk_q_reco != 0 && ev_q_true != 0);
 
-                        trk_tree->Fill();
-
-                        if (trk_in_st0 > 0) {
-                            st.n_in_st0_nonzero += 1;
+                    if (base_prl && primary_ok && valid_q) {
+                        ++st.n_prl_good;
+                        if (trk_q_reco != ev_q_true) {
+                            ++st.n_prl_flip;
                         }
-
-                        // Exact Stage 15 PRL 2412.03186 Charge-ID + primary-match closure count
-                        const bool vetonu_ok =
-                            std::isfinite(trk_x_vetonu_mm) && std::isfinite(trk_y_vetonu_mm) &&
-                            std::fabs(trk_x_vetonu_mm) < 1.0e5f &&
-                            std::fabs(trk_y_vetonu_mm) < 1.0e5f &&
-                            std::hypot(static_cast<double>(trk_x_vetonu_mm),
-                                       static_cast<double>(trk_y_vetonu_mm)) < 120.0;
-                        const bool angle_ok =
-                            std::isfinite(trk_px0_GeV) && std::isfinite(trk_py0_GeV) &&
-                            std::isfinite(trk_pz0_GeV) && std::fabs(trk_pz0_GeV) > 0.0f &&
-                            (std::hypot(static_cast<double>(trk_px0_GeV),
-                                        static_cast<double>(trk_py0_GeV)) /
-                             std::fabs(static_cast<double>(trk_pz0_GeV))) < 0.025;
-                        const bool chi2_ok =
-                            trk_ndof > 0 && std::isfinite(trk_chi2) &&
-                            (static_cast<double>(trk_chi2) / static_cast<double>(trk_ndof)) < 25.0;
-                        const bool rmax_ok =
-                            std::isfinite(trk_r_max_mm) && (trk_r_max_mm >= 0.0f) &&
-                            (trk_r_max_mm < 95.0f);
-                        const bool base_prl =
-                            (trk_long_tracks == 1) && chi2_ok && (trk_n_layers >= 7) &&
-                            (trk_n_meas >= 14) && rmax_ok && vetonu_ok && angle_ok &&
-                            (trk_in_st1 > 0) && (trk_in_st2 > 0) && (trk_in_st3 > 0);
-                        const bool primary_ok =
-                            (ev_primary_barcode > 0) &&
-                            (trk_truth_bc == ev_primary_barcode) &&
-                            ((trk_truth_hit_ratio < 0.0f) || (trk_truth_hit_ratio >= kMinPurityF32));
-                        const bool valid_q = (trk_q_reco != 0 && ev_q_true != 0);
-
-                        if (base_prl && primary_ok && valid_q) {
-                            ++st.n_prl_good;
+                        if (trk_in_st0 > 0) {
+                            ++st.n_prl_full4st_good;
                             if (trk_q_reco != ev_q_true) {
-                                ++st.n_prl_flip;
-                            }
-                            if (trk_in_st0 > 0) {
-                                ++st.n_prl_full4st_good;
-                                if (trk_q_reco != ev_q_true) {
-                                    ++st.n_prl_full4st_flip;
-                                }
+                                ++st.n_prl_full4st_flip;
                             }
                         }
                     }
@@ -1421,7 +1528,7 @@ int runMc24MuRefresh(
     js << "{\n";
     js << "  \"schema_version\": 1,\n";
     js << "  \"status\": \"ok\",\n";
-    js << "  \"mode\": \"mc24_mu_refresh\",\n";
+    js << "  \"mode\": \"" << jsonEscape(opt.mode_str) << "\",\n";
     js << "  \"dataset_id\": " << opt.dataset_id << ",\n";
     js << "  \"file_id\": " << opt.file_id << ",\n";
     js << "  \"skip\": " << opt.skip << ",\n";
@@ -1446,27 +1553,29 @@ int runMc24MuRefresh(
     }
     js << "],\n";
     js << "  \"streams\": {\n";
-    for (size_t bi = 0; bi < n_builds; ++bi) {
-        for (size_t ci = 0; ci < n_cols; ++ci) {
-            const size_t s_idx = bi * n_cols + ci;
-            const StreamStats& st = stream_stats[s_idx];
-            const std::string key = opt.builds[bi].name + "_" + cols[ci].name;
-            js << "    \"" << key << "\": {\n";
-            js << "      \"build_id\": " << opt.builds[bi].build_id << ",\n";
-            js << "      \"build_name\": \"" << opt.builds[bi].name << "\",\n";
-            js << "      \"col_id\": " << cols[ci].col_id << ",\n";
-            js << "      \"col_name\": \"" << cols[ci].name << "\",\n";
-            js << "      \"n_events_with_tracks\": " << st.n_events_with_tracks << ",\n";
-            js << "      \"n_tracks_total\": " << st.n_tracks_total << ",\n";
-            js << "      \"n_prl_good\": " << st.n_prl_good << ",\n";
-            js << "      \"n_prl_flip\": " << st.n_prl_flip << ",\n";
-            js << "      \"n_prl_full4st_good\": " << st.n_prl_full4st_good << ",\n";
-            js << "      \"n_prl_full4st_flip\": " << st.n_prl_full4st_flip << ",\n";
-            js << "      \"n_in_st0_nonzero\": " << st.n_in_st0_nonzero << ",\n";
-            js << "      \"n_nmeas_hitset_realigned\": " << st.n_nmeas_hitset_realigned << ",\n";
-            js << "      \"n_nmeas_ndof_fallback\": " << st.n_nmeas_ndof_fallback << "\n";
-            js << "    }" << ((s_idx + 1 < n_streams) ? "," : "") << "\n";
+    for (size_t s_idx = 0; s_idx < n_streams; ++s_idx) {
+        const StreamSpec& sspec = streams[s_idx];
+        const StreamStats& st = stream_stats[s_idx];
+        const std::string key = sspec.build.name + "_" + sspec.col.name;
+        js << "    \"" << key << "\": {\n";
+        js << "      \"build_id\": " << sspec.build.build_id << ",\n";
+        js << "      \"build_name\": \"" << sspec.build.name << "\",\n";
+        js << "      \"col_id\": " << sspec.col.col_id << ",\n";
+        js << "      \"col_name\": \"" << sspec.col.name << "\",\n";
+        js << "      \"n_events_with_tracks\": " << st.n_events_with_tracks << ",\n";
+        js << "      \"n_tracks_total\": " << st.n_tracks_total << ",\n";
+        js << "      \"n_prl_good\": " << st.n_prl_good << ",\n";
+        js << "      \"n_prl_flip\": " << st.n_prl_flip << ",\n";
+        js << "      \"n_prl_full4st_good\": " << st.n_prl_full4st_good << ",\n";
+        js << "      \"n_prl_full4st_flip\": " << st.n_prl_full4st_flip << ",\n";
+        js << "      \"n_in_st0_nonzero\": " << st.n_in_st0_nonzero << ",\n";
+        if (is_merge_mode) {
+            js << "      \"n_is_forward_tracks\": " << st.n_is_forward_tracks << ",\n";
+            js << "      \"n_is_backward_tracks\": " << st.n_is_backward_tracks << ",\n";
         }
+        js << "      \"n_nmeas_hitset_realigned\": " << st.n_nmeas_hitset_realigned << ",\n";
+        js << "      \"n_nmeas_ndof_fallback\": " << st.n_nmeas_ndof_fallback << "\n";
+        js << "    }" << ((s_idx + 1 < n_streams) ? "," : "") << "\n";
     }
     js << "  }";
     if (!manifest_raw.empty()) {
@@ -1477,7 +1586,8 @@ int runMc24MuRefresh(
     js << "}\n";
 
     writeAtomicJson(opt.out_json, js.str());
-    std::cout << "[stage16_official_reduce] OK mode=mc24_mu_refresh dataset=" << opt.dataset_id
+    std::cout << "[stage16_official_reduce] OK mode=" << opt.mode_str
+              << " dataset=" << opt.dataset_id
               << " file=" << opt.file_id << " skip=" << opt.skip << " events=" << opt.n_events
               << " builds=" << opt.builds_csv << " max_align_dp_MeV=" << max_align_dp_MeV
               << " compact_bytes=" << compact_bytes << "\n";
@@ -2034,37 +2144,37 @@ int main(int argc, char** argv) {
             std::filesystem::create_directories(out_json_path.parent_path());
         }
 
-        const std::vector<ColSpec>& cols =
-            (opt.mode == ReduceMode::Mc24MuRefresh) ? kColsMuRefresh : kColsOfficialE;
+        const std::vector<StreamSpec> streams = buildStreamList(opt);
+        if (streams.empty()) {
+            throw std::runtime_error("Internal error: empty stream list for mode " + opt.mode_str);
+        }
 
-        // Phase 1: Pre-verify all n_subchunks * n_builds * n_cols files exist and sum to n_events
+        // Phase 1: Pre-verify all n_subchunks * streams.size() files exist and sum to n_events
         std::vector<Long64_t> subchunk_entries(static_cast<size_t>(opt.n_subchunks), 0);
         Long64_t total_entries = 0;
 
         for (int c = 0; c < opt.n_subchunks; ++c) {
             Long64_t expected_c = -1;
-            for (const auto& bspec : opt.builds) {
-                for (const auto& cspec : cols) {
-                    const std::string fpath =
-                        opt.work_dir + "/sub_c" + std::to_string(c) + "_" + bspec.name +
-                        "/phys_" + cspec.name + ".root";
-                    std::unique_ptr<TFile> f(TFile::Open(fpath.c_str(), "READ"));
-                    if (!f || f->IsZombie()) {
-                        throw std::runtime_error("Cannot open subchunk PHYS file: " + fpath);
-                    }
-                    TTree* t = dynamic_cast<TTree*>(f->Get("nt"));
-                    if (!t) {
-                        throw std::runtime_error("Missing TTree 'nt' in " + fpath);
-                    }
-                    const Long64_t n = t->GetEntries();
-                    if (expected_c < 0) {
-                        expected_c = n;
-                    } else if (n != expected_c) {
-                        throw std::runtime_error(
-                            "Entry count mismatch in subchunk " + std::to_string(c) + ": " +
-                            fpath + " has " + std::to_string(n) + ", expected " +
-                            std::to_string(expected_c));
-                    }
+            for (const auto& sspec : streams) {
+                const std::string fpath =
+                    opt.work_dir + "/sub_c" + std::to_string(c) + "_" + sspec.build.name +
+                    "/phys_" + sspec.col.name + ".root";
+                std::unique_ptr<TFile> f(TFile::Open(fpath.c_str(), "READ"));
+                if (!f || f->IsZombie()) {
+                    throw std::runtime_error("Cannot open subchunk PHYS file: " + fpath);
+                }
+                TTree* t = dynamic_cast<TTree*>(f->Get("nt"));
+                if (!t) {
+                    throw std::runtime_error("Missing TTree 'nt' in " + fpath);
+                }
+                const Long64_t n = t->GetEntries();
+                if (expected_c < 0) {
+                    expected_c = n;
+                } else if (n != expected_c) {
+                    throw std::runtime_error(
+                        "Entry count mismatch in subchunk " + std::to_string(c) + ": " +
+                        fpath + " has " + std::to_string(n) + ", expected " +
+                        std::to_string(expected_c));
                 }
             }
             subchunk_entries[static_cast<size_t>(c)] = expected_c;
@@ -2078,10 +2188,10 @@ int main(int argc, char** argv) {
                 ", expected --n-events = " + std::to_string(opt.n_events));
         }
 
-        if (opt.mode == ReduceMode::Mc24MuRefresh) {
-            return runMc24MuRefresh(opt, cols, subchunk_entries, manifest_raw);
+        if (opt.mode == ReduceMode::Mc24MuRefresh || opt.mode == ReduceMode::Mc24MuMerge) {
+            return runMc24Mu(opt, streams, subchunk_entries, manifest_raw);
         }
-        return runOfficialE(opt, cols, subchunk_entries, manifest_raw);
+        return runOfficialE(opt, kColsOfficialE, subchunk_entries, manifest_raw);
     } catch (const std::exception& ex) {
         std::cerr << "[stage16_official_reduce] ERROR: " << ex.what() << "\n";
         return 1;

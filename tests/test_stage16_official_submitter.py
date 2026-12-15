@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import numpy as np
+
+import analysis.stage16_merge_canary_compare as canary_cmp
 import scripts.submit_stage15_mc24_charge_id as s15_mod
 import scripts.submit_stage16_official as s16_mod
 
@@ -537,6 +540,646 @@ class TestStage16OfficialSubmitter(unittest.TestCase):
                 staged_names,
                 ["s16_canary_4st_e_pb_em", "s16_canary_4st_e_pb_ep"],
             )
+            # Also verify generated run_wrapup.sh has valid bash syntax
+            subprocess.run(["bash", "-n", w_manifest["wrapper_script"]], check=True)
+
+    @mock.patch("subprocess.check_output", side_effect=_mock_check_output)
+    def test_mc24_mu_merge_canary_and_production_submitter(self, _mock_co) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            res_root = root / "res"
+            afs_root = root / "afs"
+            kf_ov = root / "builds" / "exp_stage16_kf_fix" / "run"
+            merge_ov = root / "builds" / "exp_stage16_kf_merge_fix" / "run"
+
+            # 1) mc24_mu_merge_canary task table & dry-run (2 jobs, 5 builds, workday, 1 schedd)
+            rc = s16_mod.main(
+                [
+                    "--batch",
+                    "mc24_mu_merge_canary",
+                    "--dry-run",
+                    "--allow-unbuilt",
+                    "--overlay-run",
+                    str(kf_ov),
+                    "--merge-overlay-run",
+                    str(merge_ov),
+                    "--results-root",
+                    str(res_root),
+                    "--afs-submit-root",
+                    str(afs_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            m_can = json.loads(
+                (res_root / "condor_manifest_mc24_mu_merge_canary.json").read_text()
+            )
+            self.assertEqual(m_can["batch_id"], "S16-MC24-MU-MERGE-CANARY")
+            self.assertEqual(m_can["total_jobs"], 2)
+            self.assertEqual(m_can["total_events"], 10_000)
+            self.assertEqual(
+                m_can["builds"],
+                [
+                    "official_master",
+                    "s16_unrot",
+                    "s16_rot",
+                    "s16_unrot_unmod_merge",
+                    "s16_rot_unmod_merge",
+                ],
+            )
+            self.assertEqual(m_can["overlay_run"], str(merge_ov))
+            self.assertEqual(m_can["unmod_overlay_run"], str(kf_ov))
+            self.assertEqual(m_can["schedds"], ["bigbird10.cern.ch"])
+            self.assertNotIn("bigbird20.cern.ch", m_can["schedds"])
+            self.assertNotIn("bigbird21.cern.ch", m_can["schedds"])
+
+            can_batch = m_can["batches"][0]
+            self.assertEqual(can_batch["flavour"], "workday")
+            sub_txt = Path(can_batch["submit_file"]).read_text()
+            self.assertNotIn("/eos/", sub_txt)
+            self.assertIn('+JobFlavour = "workday"', sub_txt)
+            self.assertIn("request_cpus = 4", sub_txt)
+            self.assertIn("request_memory = 8000", sub_txt)
+            self.assertIn("request_disk = 24GB", sub_txt)
+            self.assertIn("queue 2", sub_txt)
+
+            can_tasks = json.loads(Path(can_batch["tasks_json_afs"]).read_text())
+            self.assertEqual([t["dataset_id"] for t in can_tasks], [100047, 100048])
+            for t in can_tasks:
+                self.assertEqual(t["mode"], "mc24_mu_merge")
+                self.assertEqual(t["geom"], "TI12MC04")
+                self.assertFalse(t["use_no_ift"])
+                self.assertEqual(t["compact_filename"], "compact.root")
+                self.assertEqual(t["overlay_run"], str(merge_ov))
+                self.assertEqual(t["unmod_overlay_run"], str(kf_ov))
+                self.assertEqual(t["builds"], list(s16_mod.MERGE_CANARY_BUILDS))
+                self.assertEqual((t["file_id"], t["skip_events"], t["n_events"]), (0, 0, 5000))
+
+            # 2) mc24_mu_merge production (100 jobs, 500k evts, 3 builds, workday, 4 schedds)
+            s15_tasks = s15_mod.build_prod_tasks(results_root=root / "s15")
+            merge_tasks = s16_mod.build_mc24_mu_merge_tasks(
+                results_root=res_root,
+                merge_overlay_run=merge_ov,
+            )
+            self.assertEqual(len(merge_tasks), 100)
+            self.assertEqual(sum(t["n_events"] for t in merge_tasks), 500_000)
+            self.assertEqual(
+                [(t["dataset_id"], t["file_id"], t["skip_events"], t["n_events"], t["input_file"]) for t in merge_tasks],
+                [(t["dataset_id"], t["file_id"], t["skip_events"], t["n_events"], t["input_file"]) for t in s15_tasks],
+            )
+
+            rc = s16_mod.main(
+                [
+                    "--batch",
+                    "mc24_mu_merge",
+                    "--dry-run",
+                    "--allow-unbuilt",
+                    "--overlay-run",
+                    str(kf_ov),
+                    "--merge-overlay-run",
+                    str(merge_ov),
+                    "--results-root",
+                    str(res_root),
+                    "--afs-submit-root",
+                    str(afs_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            m_prod = json.loads((res_root / "condor_manifest_mc24_mu_merge.json").read_text())
+            self.assertEqual(m_prod["batch_id"], "S16-MC24-MU-MERGE")
+            self.assertEqual(m_prod["total_jobs"], 100)
+            self.assertEqual(m_prod["total_events"], 500_000)
+            self.assertEqual(m_prod["builds"], ["official_master", "s16_unrot", "s16_rot"])
+            self.assertEqual(m_prod["overlay_run"], str(merge_ov))
+            self.assertEqual(m_prod["unmod_overlay_run"], "")
+            self.assertEqual(
+                m_prod["schedds"],
+                ["bigbird10.cern.ch", "bigbird11.cern.ch", "bigbird17.cern.ch", "bigbird19.cern.ch"],
+            )
+            self.assertNotIn("bigbird20.cern.ch", m_prod["schedds"])
+            self.assertNotIn("bigbird21.cern.ch", m_prod["schedds"])
+            self.assertEqual([b["n_jobs"] for b in m_prod["batches"]], [25, 25, 25, 25])
+            for b in m_prod["batches"]:
+                sub_txt = Path(b["submit_file"]).read_text()
+                self.assertNotIn("/eos/", sub_txt)
+                self.assertIn('+JobFlavour = "workday"', sub_txt)
+                self.assertIn("queue 25", sub_txt)
+                tasks_slice = json.loads(Path(b["tasks_json_afs"]).read_text())
+                self.assertTrue(all(t["mode"] == "mc24_mu_merge" for t in tasks_slice))
+                self.assertTrue(all(t["overlay_run"] == str(merge_ov) for t in tasks_slice))
+                self.assertTrue(all(t["unmod_overlay_run"] == "" for t in tasks_slice))
+
+            # 3) --retry-missing on mc24_mu_merge must preserve merge_overlay_run (not kf_ov!)
+            all_prod_tasks = json.loads(
+                (res_root / "batches" / "mc24_mu_merge" / "tasks.json").read_text()
+            )
+            for idx, t in enumerate(all_prod_tasks):
+                if idx < 2:
+                    continue
+                od = Path(t["output_dir"])
+                od.mkdir(parents=True, exist_ok=True)
+                (od / "summary.json").write_text(
+                    json.dumps(
+                        {
+                            "status": "ok",
+                            "mode": "mc24_mu_merge",
+                            "n_events": t["n_events"],
+                            "builds": t["builds"],
+                        }
+                    )
+                )
+                (od / "compact.root").write_bytes(b"ROOT_OK")
+
+            rc = s16_mod.main(
+                [
+                    "--batch",
+                    "mc24_mu_merge",
+                    "--retry-missing",
+                    "--dry-run",
+                    "--allow-unbuilt",
+                    "--overlay-run",
+                    str(kf_ov),
+                    "--merge-overlay-run",
+                    str(merge_ov),
+                    "--results-root",
+                    str(res_root),
+                    "--afs-submit-root",
+                    str(afs_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            m_ret = json.loads(
+                (res_root / "condor_manifest_mc24_mu_merge_retry1.json").read_text()
+            )
+            self.assertEqual(m_ret["total_jobs"], 2)
+            ret_tasks = json.loads(
+                (res_root / "batches" / "mc24_mu_merge_retry1" / "tasks.json").read_text()
+            )
+            self.assertTrue(all(t["overlay_run"] == str(merge_ov) for t in ret_tasks))
+
+            # 3b) --retry-missing on mc24_mu_merge_canary preserves BOTH merge_overlay_run & unmod_overlay_run
+            all_can_tasks = json.loads(
+                (res_root / "batches" / "mc24_mu_merge_canary" / "tasks.json").read_text()
+            )
+            od0 = Path(all_can_tasks[0]["output_dir"])
+            od0.mkdir(parents=True, exist_ok=True)
+            (od0 / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "mode": "mc24_mu_merge",
+                        "n_events": all_can_tasks[0]["n_events"],
+                        "builds": all_can_tasks[0]["builds"],
+                    }
+                )
+            )
+            (od0 / "compact.root").write_bytes(b"ROOT_OK")
+            rc = s16_mod.main(
+                [
+                    "--batch",
+                    "mc24_mu_merge_canary",
+                    "--retry-missing",
+                    "--dry-run",
+                    "--allow-unbuilt",
+                    "--overlay-run",
+                    str(kf_ov),
+                    "--merge-overlay-run",
+                    str(merge_ov),
+                    "--results-root",
+                    str(res_root),
+                    "--afs-submit-root",
+                    str(afs_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            m_can_ret = json.loads(
+                (res_root / "condor_manifest_mc24_mu_merge_canary_retry1.json").read_text()
+            )
+            self.assertEqual(m_can_ret["total_jobs"], 1)
+            can_ret_tasks = json.loads(
+                (res_root / "batches" / "mc24_mu_merge_canary_retry1" / "tasks.json").read_text()
+            )
+            self.assertEqual(len(can_ret_tasks), 1)
+            self.assertEqual(can_ret_tasks[0]["dataset_id"], 100048)
+            self.assertEqual(can_ret_tasks[0]["overlay_run"], str(merge_ov))
+            self.assertEqual(can_ret_tasks[0]["unmod_overlay_run"], str(kf_ov))
+
+            # 4) Hard-exclude bigbird20/21 on merge batches
+            for batch_name in ("mc24_mu_merge_canary", "mc24_mu_merge"):
+                for bad_schedd in ("bigbird20.cern.ch", "bigbird21.cern.ch"):
+                    with self.assertRaises(RuntimeError):
+                        s16_mod.main(
+                            [
+                                "--batch",
+                                batch_name,
+                                "--dry-run",
+                                "--allow-unbuilt",
+                                "--schedd",
+                                bad_schedd,
+                                "--results-root",
+                                str(res_root),
+                                "--afs-submit-root",
+                                str(afs_root),
+                            ]
+                        )
+
+    def test_freeze_worker_assets_merge_lib_and_unmod_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_run = root / "base"
+            tier3_run = root / "tier3"
+            merge_ov = root / "merge_ov"
+            unmod_ov = root / "unmod_ov"
+            reduce_bin = root / "stage16_official_reduce"
+            lcg_fake = root / "lcg_setup.sh"
+
+            for d in (base_run, tier3_run, merge_ov, unmod_ov):
+                d.mkdir(parents=True)
+                (d / "setup.sh").write_text("# setup\n")
+            reduce_bin.write_text("#!/bin/sh\n")
+            lcg_fake.write_text("# lcg\n")
+
+            with mock.patch.object(s16_mod, "LCG_SETUP", str(lcg_fake)):
+                # Missing libTrkAlgorithms.so in merge_ov must fail when allow_unbuilt=False
+                with self.assertRaises(FileNotFoundError):
+                    s16_mod.freeze_worker_assets(
+                        root / "res",
+                        builds_used=s16_mod.MERGE_CANARY_BUILDS,
+                        base_calypso_run=base_run,
+                        tier3_calypso_run=tier3_run,
+                        stage15_overlay_run=None,
+                        overlay_run=merge_ov,
+                        reduce_bin_src=reduce_bin,
+                        allow_unbuilt=False,
+                        is_merge_batch=True,
+                        unmod_overlay_run=unmod_ov,
+                    )
+
+                # Adding libTrkAlgorithms.so passes
+                (merge_ov / "lib").mkdir()
+                (merge_ov / "lib" / "libTrkAlgorithms.so").write_bytes(b"ELF")
+                assets = s16_mod.freeze_worker_assets(
+                    root / "res",
+                    builds_used=s16_mod.MERGE_CANARY_BUILDS,
+                    base_calypso_run=base_run,
+                    tier3_calypso_run=tier3_run,
+                    stage15_overlay_run=None,
+                    overlay_run=merge_ov,
+                    reduce_bin_src=reduce_bin,
+                    allow_unbuilt=False,
+                    is_merge_batch=True,
+                    unmod_overlay_run=unmod_ov,
+                )
+                self.assertTrue(assets["reduce_bin"].is_file())
+
+                # Adding libTrkAlgorithms.so to unmod_ov must be pre-rejected (P2-3)
+                (unmod_ov / "lib").mkdir()
+                (unmod_ov / "lib" / "libTrkAlgorithms.so").write_bytes(b"ELF")
+                with self.assertRaises(RuntimeError):
+                    s16_mod.freeze_worker_assets(
+                        root / "res",
+                        builds_used=s16_mod.MERGE_CANARY_BUILDS,
+                        base_calypso_run=base_run,
+                        tier3_calypso_run=tier3_run,
+                        stage15_overlay_run=None,
+                        overlay_run=merge_ov,
+                        reduce_bin_src=reduce_bin,
+                        allow_unbuilt=False,
+                        is_merge_batch=True,
+                        unmod_overlay_run=unmod_ov,
+                    )
+                (unmod_ov / "lib" / "libTrkAlgorithms.so").unlink()
+
+                # Missing unmod_overlay_run/setup.sh fails for canary builds
+                (unmod_ov / "setup.sh").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    s16_mod.freeze_worker_assets(
+                        root / "res",
+                        builds_used=s16_mod.MERGE_CANARY_BUILDS,
+                        base_calypso_run=base_run,
+                        tier3_calypso_run=tier3_run,
+                        stage15_overlay_run=None,
+                        overlay_run=merge_ov,
+                        reduce_bin_src=reduce_bin,
+                        allow_unbuilt=False,
+                        is_merge_batch=True,
+                        unmod_overlay_run=unmod_ov,
+                    )
+
+    @mock.patch("subprocess.check_output", side_effect=_mock_check_output)
+    def test_wrapup_mc24_muon_eloss_tag_and_merge_dir(self, _mock_co) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            res_root = root / "res"
+            afs_root = root / "afs"
+            custom_merge_dir = root / "custom_mc24_mu_merge_shards"
+
+            rc = s16_mod.main(
+                [
+                    "--batch",
+                    "wrapup",
+                    "--wrapup-dataset",
+                    "mc24_muon_eloss",
+                    "--wrapup-tag",
+                    "eloss_3dir",
+                    "--mc24-mu-merge-dir",
+                    str(custom_merge_dir),
+                    "--dry-run",
+                    "--allow-unbuilt",
+                    "--results-root",
+                    str(res_root),
+                    "--afs-submit-root",
+                    str(afs_root),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            manifest_p = res_root / "condor_manifest_wrapup_eloss_3dir.json"
+            self.assertTrue(manifest_p.is_file())
+            self.assertFalse((res_root / "condor_manifest_wrapup.json").exists())
+            wm = json.loads(manifest_p.read_text())
+            self.assertEqual(wm["wrapup_dataset"], "mc24_muon_eloss")
+            self.assertEqual(wm["wrapup_tag"], "eloss_3dir")
+            self.assertEqual(wm["afs_submit_dir"], str(afs_root / "wrapup_eloss_3dir"))
+            self.assertEqual(wm["input_dirs"]["mc24_mu_merge"], str(custom_merge_dir))
+            self.assertEqual(wm["schedd"], "bigbird10.cern.ch")
+            self.assertNotIn("bigbird20.cern.ch", [wm["schedd"]])
+            self.assertNotIn("bigbird21.cern.ch", [wm["schedd"]])
+
+            sub_txt = Path(wm["submit_file"]).read_text()
+            self.assertNotIn("/eos/", sub_txt)
+            self.assertIn("request_cpus = 8", sub_txt)
+            self.assertIn("request_memory = 16000", sub_txt)
+            self.assertIn("Stage16_Matrix_Wrapup_eloss_3dir", sub_txt)
+
+            wrapper_txt = Path(wm["wrapper_script"]).read_text()
+            subprocess.run(["bash", "-n", wm["wrapper_script"]], check=True)
+            self.assertIn(f"MC24_MU_MERGE_DIR={custom_merge_dir}", wrapper_txt)
+            self.assertIn("wrapup_status_eloss_3dir.json", wrapper_txt)
+            idx_stage_merge = wrapper_txt.index('stage_shards_if_present "$MC24_MU_MERGE_DIR"')
+            idx_lcg = wrapper_txt.index(f"source {s16_mod.LCG_SETUP}")
+            self.assertLess(idx_stage_merge, idx_lcg, "Must stage mc24_mu_merge BEFORE sourcing LCG_107")
+            self.assertIn('--mc24-mu-merge-dir "$LOCAL_MC24_MU_MERGE"', wrapper_txt)
+            self.assertIn(
+                'publish_dir_atomic "$LOCAL_OUT_ANALYSIS/mc24_muon_eloss" "$ANALYSIS_DIR/mc24_muon_eloss"',
+                wrapper_txt,
+            )
+            self.assertIn(
+                '--dataset-json "$LOCAL_OUT_ANALYSIS/mc24_muon_eloss/stage16_dataset_summary.json"',
+                wrapper_txt,
+            )
+            self.assertIn("--all-directions", wrapper_txt)
+
+            # Verify live bash execution of stage_shards_if_present (P1-2):
+            # empty dry-run subdirs and 0-byte .root files MUST NOT be staged;
+            # populated non-empty .root shard dirs MUST be staged.
+            fn_start = wrapper_txt.index("stage_dir_tree() {")
+            fn_end = wrapper_txt.index("publish_file_atomic() {")
+            fn_block = wrapper_txt[fn_start:fn_end]
+
+            empty_dryrun = root / "empty_dryrun_shards"
+            (empty_dryrun / "mc24_mu_merge_100047_f00_s00000").mkdir(parents=True)
+            (empty_dryrun / "mc24_mu_merge_100048_f00_s00000").mkdir(parents=True)
+            (empty_dryrun / "mc24_mu_merge_100048_f00_s00000" / "compact.root").write_bytes(b"")
+            staged_empty = root / "staged_empty"
+            proc_empty = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -euo pipefail\n"
+                    + fn_block
+                    + f'\nif stage_shards_if_present "{empty_dryrun}" "{staged_empty}"; then exit 0; else exit 7; fi\n',
+                ],
+                check=False,
+            )
+            self.assertEqual(proc_empty.returncode, 7)
+            self.assertFalse(staged_empty.exists())
+
+            populated_shards = root / "populated_shards"
+            (populated_shards / "mc24_mu_merge_100047_f00_s00000").mkdir(parents=True)
+            (populated_shards / "mc24_mu_merge_100047_f00_s00000" / "compact.root").write_bytes(b"ROOT")
+            staged_pop = root / "staged_pop"
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -euo pipefail\n"
+                    + fn_block
+                    + f'\nstage_shards_if_present "{populated_shards}" "{staged_pop}"\n',
+                ],
+                check=True,
+            )
+            self.assertTrue((staged_pop / "mc24_mu_merge_100047_f00_s00000" / "compact.root").is_file())
+
+            # Verify invalid --wrapup-tag values (path traversal, spaces, quotes) are rejected (P2-2)
+            for bad_tag in ("../escape", "bad tag", 'bad"quote', "."):
+                with self.assertRaises(SystemExit):
+                    s16_mod.main(
+                        [
+                            "--batch",
+                            "wrapup",
+                            "--wrapup-dataset",
+                            "mc24_muon_eloss",
+                            "--wrapup-tag",
+                            bad_tag,
+                            "--dry-run",
+                            "--allow-unbuilt",
+                            "--results-root",
+                            str(res_root),
+                            "--afs-submit-root",
+                            str(afs_root),
+                        ]
+                    )
+
+            # Verify bigbird20/21 rejected for wrapup as well
+            with self.assertRaises(RuntimeError):
+                s16_mod.main(
+                    [
+                        "--batch",
+                        "wrapup",
+                        "--wrapup-dataset",
+                        "mc24_muon_eloss",
+                        "--schedd",
+                        "bigbird20.cern.ch",
+                        "--dry-run",
+                        "--allow-unbuilt",
+                        "--results-root",
+                        str(res_root),
+                        "--afs-submit-root",
+                        str(afs_root),
+                    ]
+                )
+
+    def test_merge_canary_compare_pair_diffs_and_master_vs_stage15(self) -> None:
+        # Build synthetic 4-event canary dataset with:
+        #   ev 0: both fixed & unmod have 1 PRL-good track (is_forward flips 0->1, z0 shifts -1600 -> -1590 mm)
+        #   ev 1: BUG-M3 rescued in 4st_merge (unmod has 0 tracks, fixed has 1 PRL-good 4ST track)
+        #   ev 2: official_master fwd-only event recovered by 3st_merge
+        #   ev 3: official_master bwd-only event recovered by 3st_merge
+        events = {
+            "dataset_id": np.array([100047, 100047, 100047, 100048], dtype=np.int32),
+            "file_id": np.array([0, 0, 0, 0], dtype=np.int32),
+            "source_entry": np.array([0, 1, 2, 0], dtype=np.int32),
+            "event_id": np.array([10, 11, 12, 20], dtype=np.int32),
+            "primary_pdg": np.array([13, 13, 13, -13], dtype=np.int32),
+            "q_true": np.array([-1, -1, -1, 1], dtype=np.int8),
+            "primary_barcode": np.array([1, 1, 1, 1], dtype=np.int32),
+            "p_gen_GeV": np.array([200.0, 500.0, 300.0, 400.0], dtype=np.float32),
+        }
+
+        def _trk_row(
+            ev_row: int,
+            bid: int,
+            cid: int,
+            *,
+            q_reco: int = -1,
+            in_st0: int = 0,
+            is_fwd: int = 1,
+            z0: float = 100.0,
+            z1: float = 3000.0,
+            purity: float = 1.0,
+        ) -> dict[str, float | int]:
+            return {
+                "event_row": ev_row,
+                "source_entry": int(events["source_entry"][ev_row]),
+                "build_id": bid,
+                "col_id": cid,
+                "long_tracks": 1,
+                "track_idx": 0,
+                "q_reco": q_reco,
+                "p0_GeV": float(events["p_gen_GeV"][ev_row]),
+                "px0_GeV": 0.1,
+                "py0_GeV": 0.1,
+                "pz0_GeV": float(events["p_gen_GeV"][ev_row]),
+                "chi2": 12.0,
+                "ndof": 13,
+                "n_meas": 18,
+                "n_layers": 9,
+                "in_st0": in_st0,
+                "in_st1": 6,
+                "in_st2": 6,
+                "in_st3": 6,
+                "r_max_mm": 40.0,
+                "x_vetonu_mm": 10.0,
+                "y_vetonu_mm": -10.0,
+                "is_forward": is_fwd,
+                "track_truth_bc": 1,
+                "truth_hit_ratio": np.float32(purity),
+                "z0_mm": z0,
+                "z1_mm": z1,
+            }
+
+        # Include exact 14/20 = 0.70f float32 boundary purity (P1-1)
+        exact_070_f32 = float(np.float32(14.0 / 20.0))
+        self.assertLess(exact_070_f32, 0.70)  # float64(float32(0.70)) < 0.70!
+        rows = [
+            # build 1 (s16_unrot fixed) & build 3 (unmod) on 4st_merge (col=5)
+            _trk_row(0, 1, 5, q_reco=-1, in_st0=6, is_fwd=1, z0=-1590.0, purity=exact_070_f32),
+            _trk_row(0, 3, 5, q_reco=-1, in_st0=6, is_fwd=0, z0=-1600.0, purity=exact_070_f32),
+            # ev 1 rescued from 0 tracks in fixed build 1 (absent in build 3!)
+            _trk_row(1, 1, 5, q_reco=-1, in_st0=6, is_fwd=1, z0=-1610.0),
+            # build 2 (s16_rot fixed) & build 4 (unmod) on 3st_merge (col=4)
+            _trk_row(0, 2, 4, q_reco=-1, in_st0=0, is_fwd=0, z0=50.0),
+            _trk_row(0, 4, 4, q_reco=-1, in_st0=0, is_fwd=0, z0=50.2),
+            # official_master (build 0) 3st_merge (col=4) on ev 0, 2, 3
+            _trk_row(0, 0, 4, q_reco=-1, in_st0=0, is_fwd=0, z0=55.0),
+            _trk_row(2, 0, 4, q_reco=-1, in_st0=0, is_fwd=1, z0=55.0),
+            _trk_row(3, 0, 4, q_reco=1, in_st0=0, is_fwd=0, z0=55.0),
+        ]
+        cols = list(rows[0].keys())
+        tracks = {
+            k: np.array([r[k] for r in rows], dtype=np.float32 if k == "truth_hit_ratio" else None)
+            for k in cols
+        }
+
+        # Synthetic summary.json matching C++ kMinPurityF32 (0.70f) where 14/20 passes
+        fake_summary = {
+            "streams": {
+                "s16_unrot_4st_merge": {
+                    "build_id": 1,
+                    "col_id": 5,
+                    "n_tracks_total": 2,
+                    "n_events_with_tracks": 2,
+                    "n_prl_good": 2,
+                    "n_prl_flip": 0,
+                    "n_prl_full4st_good": 2,
+                    "n_prl_full4st_flip": 0,
+                    "n_is_forward_tracks": 2,
+                    "n_is_backward_tracks": 0,
+                },
+                "s16_unrot_unmod_merge_4st_merge": {
+                    "build_id": 3,
+                    "col_id": 5,
+                    "n_tracks_total": 1,
+                    "n_events_with_tracks": 1,
+                    "n_prl_good": 1,
+                    "n_prl_flip": 0,
+                    "n_prl_full4st_good": 1,
+                    "n_prl_full4st_flip": 0,
+                    "n_is_forward_tracks": 0,
+                    "n_is_backward_tracks": 1,
+                },
+            }
+        }
+
+        # Synthetic Stage 15 frozen official_master bwd (col=0) on ev 0, 3 & fwd (col=1) on ev 0, 2
+        s15_rows = [
+            _trk_row(0, 0, 0, q_reco=-1, in_st0=0, is_fwd=0),
+            _trk_row(3, 0, 0, q_reco=1, in_st0=0, is_fwd=0),
+            _trk_row(0, 0, 1, q_reco=-1, in_st0=0, is_fwd=1),
+            _trk_row(2, 0, 1, q_reco=-1, in_st0=0, is_fwd=1),
+        ]
+        s15_tracks = {
+            k: np.array([r[k] for r in s15_rows], dtype=np.float32 if k == "truth_hit_ratio" else None)
+            for k in canary_cmp.TRACK_BASE_BRANCHES
+        }
+
+        report = canary_cmp.analyze_canary_arrays(
+            events,
+            tracks,
+            summaries=[fake_summary],
+            s15_events=events,
+            s15_tracks=s15_tracks,
+        )
+        self.assertTrue(report["has_z0_z1"])
+        self.assertEqual(report["n_is_forward_missing_total"], 0)
+        self.assertTrue(
+            report["summary_reconciliation"]["ok"],
+            f"14/20 float32 purity boundary failed reconciliation: {report['summary_reconciliation']}",
+        )
+        # Strict JSON serialization check (no NaN tokens)
+        json.dumps(report, allow_nan=False)
+
+        u4 = report["pair_comparisons"]["s16_unrot_fixed_vs_unmod"]["4st_merge"]
+        self.assertEqual(u4["delta_fixed_minus_unmod"]["n_tracks"], 1)
+        self.assertEqual(u4["delta_fixed_minus_unmod"]["n_prl_good"], 1)
+        self.assertEqual(u4["delta_fixed_minus_unmod"]["n_prl_full4st_good"], 1)
+        self.assertEqual(u4["event_diff"]["n_events_rescued_from_zero_tracks"], 1)
+        self.assertEqual(u4["event_diff"]["n_events_rescued_prl_good"], 1)
+        self.assertEqual(u4["event_diff"]["n_events_rescued_prl_full4st_good"], 1)
+        self.assertEqual(u4["event_diff"]["n_events_is_forward_changed"], 1)
+        self.assertEqual(u4["event_diff"]["n_events_z0_changed_gt_1mm"], 1)
+        self.assertEqual(len(u4["rescued_bug_m3_examples"]), 1)
+        self.assertEqual(u4["rescued_bug_m3_examples"][0]["source_entry"], 1)
+
+        r3 = report["pair_comparisons"]["s16_rot_fixed_vs_unmod"]["3st_merge"]
+        self.assertEqual(r3["event_diff"]["n_events_is_forward_changed"], 0)
+        self.assertEqual(r3["event_diff"]["n_events_z0_changed_gt_1mm"], 0)
+
+        m15 = report["official_master_vs_stage15"]
+        self.assertIsNotNone(m15)
+        pb = m15["event_prl_good_breakdown"]
+        self.assertEqual(pb["n_both_bwd_fwd"], 1)
+        self.assertEqual(pb["n_fwd_only"], 1)
+        self.assertEqual(pb["n_bwd_only"], 1)
+        self.assertEqual(pb["n_union_bwd_fwd"], 3)
+        self.assertEqual(pb["n_merge"], 3)
+        self.assertEqual(pb["n_merge_recovers_fwd_only"], 1)
+        self.assertEqual(pb["n_merge_recovers_bwd_only"], 1)
+        self.assertEqual(pb["n_merge_outside_union"], 0)
+
+        txt = canary_cmp.format_report_text(report)
+        self.assertIn("s16_unrot_fixed_vs_unmod", txt)
+        self.assertIn("official_master 3st_merge", txt)
 
 
 if __name__ == "__main__":

@@ -98,6 +98,7 @@ DATASET_CHOICES: tuple[str, ...] = (
     "private_electron",
     "official_mc24_electron",
     "official_mc22_100020_electron",
+    "mc24_muon_eloss",
 )
 
 # Exact 5 empirical curves (NO master_4st per Stage 16 Contract #547)
@@ -344,11 +345,11 @@ OFFICIAL_E_TRACK_BRANCHES: tuple[str, ...] = (
 )
 
 MC24_MU_CURVE_SPECS: dict[str, dict[str, Any]] = {
-    "master_3st": {"build_id": 0, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1}, "req_st0": False},
-    "s16_unrot_3st": {"build_id": 1, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1}, "req_st0": False},
-    "s16_rot_3st": {"build_id": 2, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1}, "req_st0": False},
-    "s16_unrot_4st": {"build_id": 1, "topology": "4st", "col_by_dir": {"bwd": 2, "fwd": 3}, "req_st0": True},
-    "s16_rot_4st": {"build_id": 2, "topology": "4st", "col_by_dir": {"bwd": 2, "fwd": 3}, "req_st0": True},
+    "master_3st": {"build_id": 0, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1, "merge": 4}, "req_st0": False},
+    "s16_unrot_3st": {"build_id": 1, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1, "merge": 4}, "req_st0": False},
+    "s16_rot_3st": {"build_id": 2, "topology": "3st", "col_by_dir": {"bwd": 0, "fwd": 1, "merge": 4}, "req_st0": False},
+    "s16_unrot_4st": {"build_id": 1, "topology": "4st", "col_by_dir": {"bwd": 2, "fwd": 3, "merge": 5}, "req_st0": True},
+    "s16_rot_4st": {"build_id": 2, "topology": "4st", "col_by_dir": {"bwd": 2, "fwd": 3, "merge": 5}, "req_st0": True},
 }
 
 OFFICIAL_E_CURVE_SPECS: dict[str, dict[str, Any]] = {
@@ -367,7 +368,38 @@ COL_ID_TO_NAME: dict[int, str] = {
     1: "3st_fwd",
     2: "4st_bwd",
     3: "4st_fwd",
+    4: "3st_merge",
+    5: "4st_merge",
 }
+
+# Frozen Stage 11 Task 4 Fermi-plateau + screened-radiative muon energy-loss fit (#705 / #712)
+#   dE_med(E) = c0 + c1 * ln(16 * E / (E + E_F)) + c2 * E^2 / (E + E_s)  [E in GeV]
+MC24_ELOSS_FIT_PARAMS: dict[str, dict[str, Any]] = {
+    "upstream_S1": {
+        "c0": 3.2035309,
+        "c1": 0.2284445,
+        "c2": 0.0133255,
+        "E_s": 69.5025376,
+        "E_F": 150.0,
+        "intervals": "I0..I5",
+        "mass_g_cm2": 1965.82,
+        "X0": 258.38,
+        "topology": "3st",
+    },
+    "upstream_IFT": {
+        "c0": 3.0009144,
+        "c1": 0.2086253,
+        "c2": 0.0121415,
+        "E_s": 69.5314543,
+        "E_F": 150.0,
+        "intervals": "I0..I3",
+        "mass_g_cm2": 1841.21,
+        "X0": 240.28,
+        "topology": "4st",
+    },
+}
+
+MC24_ELOSS_TRUTH_P_LABEL = r"$p_{\mathrm{corr}} = p_{\mathrm{gen}} - \Delta E_{\mathrm{med}}(p_{\mathrm{gen}})$ [Stage 11 Task 4 fit]"
 
 DEFAULT_MC24_FROZEN_DIR = Path(
     "/eos/home-x/xcheng/FASER/geoRotation_test_results/stage15_fasernu04_material"
@@ -384,6 +416,57 @@ GAUSS_FIT_MAX_ITER: int = 3
 GAUSS_FIT_TOL: float = 1.0e-4
 INV_SQRT_2: float = 1.0 / math.sqrt(2.0)
 INV_SQRT_2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
+
+
+# ---------------------------------------------------------------------------
+# Stage 11 Task 4 Muon Energy-Loss Model (`upstream_S1` & `upstream_IFT`)
+# ---------------------------------------------------------------------------
+
+
+def compute_mc24_muon_eloss_gev(
+    p_gen_gev: float | np.ndarray,
+    surface: str = "upstream_S1",
+) -> float | np.ndarray:
+    """Evaluate Stage 11 Task 4 median muon energy loss dE_med(E) [GeV].
+
+    Formula (`#705` / `#712`):
+      dE_med(E) = c0 + c1 * ln(16 * E / (E + E_F)) + c2 * E^2 / (E + E_s)
+    for `surface` in `{"upstream_S1", "upstream_IFT"}`.
+    """
+    if surface not in MC24_ELOSS_FIT_PARAMS:
+        raise ValueError(
+            f"Unknown MC24 eloss surface {surface!r}; expected one of {tuple(MC24_ELOSS_FIT_PARAMS)}"
+        )
+    p = MC24_ELOSS_FIT_PARAMS[surface]
+    c0 = float(p["c0"])
+    c1 = float(p["c1"])
+    c2 = float(p["c2"])
+    e_s = float(p["E_s"])
+    e_f = float(p["E_F"])
+
+    is_scalar = np.ndim(p_gen_gev) == 0
+    arr = np.asarray(p_gen_gev, dtype=np.float64)
+    out = np.full(arr.shape, np.nan, dtype=np.float64)
+    valid = np.isfinite(arr) & (arr > 0.0)
+    if np.any(valid):
+        e = arr[valid]
+        out[valid] = c0 + c1 * np.log((16.0 * e) / (e + e_f)) + c2 * (e * e) / (e + e_s)
+    if is_scalar:
+        return float(out.reshape(-1)[0])
+    return out
+
+
+def compute_mc24_muon_p_corr_gev(
+    p_gen_gev: float | np.ndarray,
+    surface: str = "upstream_S1",
+) -> float | np.ndarray:
+    """Evaluate post-absorber truth momentum p_corr = p_gen - dE_med(p_gen) [GeV]."""
+    eloss = compute_mc24_muon_eloss_gev(p_gen_gev, surface=surface)
+    if np.ndim(p_gen_gev) == 0:
+        e_val = float(p_gen_gev)
+        de_val = float(eloss)
+        return float(e_val - de_val) if (math.isfinite(e_val) and math.isfinite(de_val)) else float("nan")
+    return np.asarray(p_gen_gev, dtype=np.float64) - np.asarray(eloss, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -2017,6 +2100,7 @@ def _pack_mc24_stream(
     stream_mask: np.ndarray,
     *,
     req_st0: bool,
+    include_merge_diag: bool = False,
 ) -> dict[str, np.ndarray]:
     ev_row = tracks["event_row"].astype(np.int32, copy=False)
     n_meas = tracks["n_meas"].astype(np.int16, copy=False)
@@ -2048,13 +2132,71 @@ def _pack_mc24_stream(
         g95_q[g95_pass] = q_reco[ti]
         g95_p0[g95_pass] = p0[ti]
 
-    return {
+    out: dict[str, np.ndarray] = {
         "prl_pass": prl_pass,
         "prl_q": prl_q,
         "prl_p0": prl_p0,
         "g95_pass": g95_pass,
         "g95_q": g95_q,
         "g95_p0": g95_p0,
+    }
+    if include_merge_diag:
+        is_fwd_arr = tracks["is_forward"].astype(np.int8, copy=False)
+        has_z0 = "z0_mm" in tracks
+        has_z1 = "z1_mm" in tracks
+        prl_is_fwd = np.full(n_events, -1, dtype=np.int8)
+        prl_z0_mm = np.full(n_events, np.nan, dtype=np.float32)
+        prl_z1_mm = np.full(n_events, np.nan, dtype=np.float32)
+        if np.any(prl_pass):
+            ti = idx_prl[prl_pass]
+            prl_is_fwd[prl_pass] = is_fwd_arr[ti]
+            if has_z0:
+                prl_z0_mm[prl_pass] = tracks["z0_mm"][ti].astype(np.float32, copy=False)
+            if has_z1:
+                prl_z1_mm[prl_pass] = tracks["z1_mm"][ti].astype(np.float32, copy=False)
+        out["prl_is_fwd"] = prl_is_fwd
+        out["prl_z0_mm"] = prl_z0_mm
+        out["prl_z1_mm"] = prl_z1_mm
+    return out
+
+
+def _summarize_merge_stream_diagnostics(stream_arrs: Mapping[str, np.ndarray]) -> dict[str, Any]:
+    """Compute merge diagnostics (`frac_is_forward`, `median_z0_mm`, `frac_z0_lt_m1500`) on PRL-selected tracks."""
+    prl_pass = stream_arrs["prl_pass"]
+    n_sel = int(np.sum(prl_pass))
+    if n_sel == 0 or "prl_is_fwd" not in stream_arrs:
+        return {
+            "n_prl_selected": n_sel,
+            "n_is_forward": 0,
+            "n_is_backward": 0,
+            "n_is_forward_unknown": 0,
+            "frac_is_forward": None,
+            "n_z0_finite": 0,
+            "median_z0_mm": None,
+            "frac_z0_lt_m1500": None,
+        }
+    fwd_sel = stream_arrs["prl_is_fwd"][prl_pass]
+    n_fwd = int(np.sum(fwd_sel == 1))
+    n_bwd = int(np.sum(fwd_sel == 0))
+    n_unk = int(n_sel - n_fwd - n_bwd)
+    n_known = n_fwd + n_bwd
+    frac_fwd = (float(n_fwd) / float(n_known)) if n_known > 0 else None
+
+    z0_sel = stream_arrs["prl_z0_mm"][prl_pass].astype(np.float64, copy=False)
+    z0_fin = z0_sel[np.isfinite(z0_sel)]
+    n_z0 = int(z0_fin.size)
+    med_z0 = float(np.median(z0_fin)) if n_z0 > 0 else None
+    frac_z0_lt = float(np.mean(z0_fin < -1500.0)) if n_z0 > 0 else None
+
+    return {
+        "n_prl_selected": n_sel,
+        "n_is_forward": n_fwd,
+        "n_is_backward": n_bwd,
+        "n_is_forward_unknown": n_unk,
+        "frac_is_forward": frac_fwd,
+        "n_z0_finite": n_z0,
+        "median_z0_mm": med_z0,
+        "frac_z0_lt_m1500": frac_z0_lt,
     }
 
 
@@ -2072,8 +2214,10 @@ def _read_mc24_mu_shard(shard_dir_str: str) -> dict[str, Any]:
     with uproot.open(root_path) as rf:
         ev_tree = rf["mc24_events"]
         tr_tree = rf["mc24_tracks"]
+        tr_avail = set(tr_tree.keys())
+        opt_branches = [b for b in ("z0_mm", "z1_mm") if b in tr_avail]
         events = ev_tree.arrays(list(MC24_EVENT_BRANCHES), library="np")
-        tracks = tr_tree.arrays(list(MC24_TRACK_BRANCHES), library="np")
+        tracks = tr_tree.arrays(list(MC24_TRACK_BRANCHES) + opt_branches, library="np")
 
     n_ev = int(events["source_entry"].size)
     flags = _compute_mc24_track_flags(tracks, events)
@@ -2083,8 +2227,17 @@ def _read_mc24_mu_shard(shard_dir_str: str) -> dict[str, Any]:
     b_arr = tracks["build_id"].astype(np.int8, copy=False)
     c_arr = tracks["col_id"].astype(np.int8, copy=False)
 
-    # Identify which build_ids exist in this shard (from summary or tracks)
-    present_builds: set[int] = set(int(v) for v in np.unique(b_arr)) if b_arr.size > 0 else set()
+    # Detect exact present (build_id, col_id) stream pairs from tracks and summary.json
+    present_stream_pairs: set[tuple[int, int]] = set()
+    if b_arr.size > 0:
+        bc_dt = np.dtype([("b", np.int8), ("c", np.int8)])
+        bc = np.empty(b_arr.size, dtype=bc_dt)
+        bc["b"] = b_arr
+        bc["c"] = c_arr
+        for pair in np.unique(bc):
+            present_stream_pairs.add((int(pair["b"]), int(pair["c"])))
+
+    present_builds: set[int] = {b_id for b_id, _ in present_stream_pairs}
     for b_key in ("builds", "active_builds"):
         if isinstance(summary.get(b_key), list):
             for b_item in summary[b_key]:
@@ -2094,33 +2247,60 @@ def _read_mc24_mu_shard(shard_dir_str: str) -> dict[str, Any]:
                     for bid, bname in BUILD_ID_TO_NAME.items():
                         if b_item in (bname, bname.replace("s16_", "s15_")):
                             present_builds.add(bid)
-    streams_node = summary.get("streams")
-    if isinstance(streams_node, list):
-        for rec in streams_node:
-            if isinstance(rec, Mapping) and "build_id" in rec:
-                present_builds.add(int(rec["build_id"]))
-    elif isinstance(streams_node, Mapping):
-        for rec in streams_node.values():
-            if isinstance(rec, Mapping) and "build_id" in rec:
-                present_builds.add(int(rec["build_id"]))
+
+    for ck in ("streams", "by_stream", "per_stream", "stream_counts", "collections"):
+        streams_node = summary.get(ck)
+        if isinstance(streams_node, list):
+            for rec in streams_node:
+                if isinstance(rec, Mapping) and "build_id" in rec:
+                    bid = int(rec["build_id"])
+                    present_builds.add(bid)
+                    if "col_id" in rec:
+                        present_stream_pairs.add((bid, int(rec["col_id"])))
+            break
+        if isinstance(streams_node, Mapping):
+            for rec in streams_node.values():
+                if isinstance(rec, Mapping) and "build_id" in rec:
+                    bid = int(rec["build_id"])
+                    present_builds.add(bid)
+                    if "col_id" in rec:
+                        present_stream_pairs.add((bid, int(rec["col_id"])))
+            break
+
+    # Fallback for legacy 0-track shards that list `builds` without `streams`
+    if not present_stream_pairs and present_builds:
+        for bid in present_builds:
+            for cid in (0, 1, 2, 3):
+                present_stream_pairs.add((bid, cid))
 
     streams: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    merge_diagnostics: dict[str, dict[str, Any]] = {}
     for ckey, spec in MC24_MU_CURVE_SPECS.items():
         b_id = int(spec["build_id"])
-        if present_builds and b_id not in present_builds:
-            continue
-        for direction in ("bwd", "fwd"):
-            c_id = int(spec["col_by_dir"][direction])
-            m = (b_arr == b_id) & (c_arr == c_id)
-            streams[(ckey, direction)] = _pack_mc24_stream(
-                n_ev, tracks, flags, m, req_st0=bool(spec["req_st0"])
+        for direction, c_id in spec["col_by_dir"].items():
+            if (b_id, int(c_id)) not in present_stream_pairs:
+                continue
+            m = (b_arr == b_id) & (c_arr == int(c_id))
+            packed = _pack_mc24_stream(
+                n_ev,
+                tracks,
+                flags,
+                m,
+                req_st0=bool(spec["req_st0"]),
+                include_merge_diag=(direction == "merge"),
             )
+            streams[(ckey, direction)] = packed
+            if direction == "merge":
+                merge_diagnostics[ckey] = _summarize_merge_stream_diagnostics(packed)
 
     keep_ev = ("dataset_id", "file_id", "source_entry", "event_id", "primary_barcode", "q_true", "p_gen_GeV", "p_st1_GeV")
     return {
         "shard_name": sdir.name,
         "n_events": n_ev,
         "present_builds": sorted(present_builds),
+        "present_stream_pairs": sorted(present_stream_pairs),
+        "has_z_branches": bool(opt_branches),
+        "merge_diagnostics": merge_diagnostics,
         "mismatches": mismatches,
         "telemetry": telemetry,
         "events": {k: events[k] for k in keep_ev},
@@ -2144,10 +2324,12 @@ def _load_mc24_mu_dir(shards_dir: Path, *, workers: int) -> dict[str, Any]:
     mismatches: list[str] = []
     telemetry: list[dict[str, Any]] = []
     present_builds: set[int] = set()
+    present_stream_pairs: set[tuple[int, int]] = set()
     for r in results:
         mismatches.extend(r["mismatches"])
         telemetry.append(r["telemetry"])
         present_builds.update(r["present_builds"])
+        present_stream_pairs.update(tuple(p) for p in r.get("present_stream_pairs", ()))
     if mismatches:
         raise RuntimeError(f"MC24 shard summary closure failed ({len(mismatches)}): {'; '.join(mismatches[:5])}")
 
@@ -2171,6 +2353,7 @@ def _load_mc24_mu_dir(shards_dir: Path, *, workers: int) -> dict[str, Any]:
 
     stream_keys = sorted({sk for r in results for sk in r["streams"].keys()})
     streams_sorted: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+    merge_diagnostics: dict[str, dict[str, Any]] = {}
     for sk in stream_keys:
         missing = [r["shard_name"] for r in results if sk not in r["streams"]]
         if missing:
@@ -2184,16 +2367,54 @@ def _load_mc24_mu_dir(shards_dir: Path, *, workers: int) -> dict[str, Any]:
             ak: np.concatenate([r["streams"][sk][ak] for r in results])[order]
             for ak in arr_keys
         }
+        ckey, direction = sk
+        if direction == "merge":
+            merge_diagnostics[ckey] = _summarize_merge_stream_diagnostics(streams_sorted[sk])
 
     return {
         "n_shards": len(results),
         "n_events": n_ev,
         "present_builds": sorted(present_builds),
+        "present_stream_pairs": sorted(present_stream_pairs),
+        "merge_diagnostics": merge_diagnostics,
         "event_keys": ek_sorted,
         "events": events_sorted,
         "streams": streams_sorted,
         "telemetry": telemetry,
     }
+
+
+def _assert_mc24_join_alignment(
+    base: Mapping[str, Any],
+    other: Mapping[str, Any],
+    *,
+    label: str,
+) -> float:
+    """Assert exact 1-to-1 event alignment between two MC24 shard directories."""
+    if other["n_events"] != base["n_events"] or not np.array_equal(
+        other["event_keys"], base["event_keys"]
+    ):
+        raise RuntimeError(
+            f"MC24 {label} event key mismatch! frozen_n={base['n_events']} vs {label}_n={other['n_events']}"
+        )
+    if not np.array_equal(other["events"]["event_id"], base["events"]["event_id"]):
+        n_bad = int(np.sum(other["events"]["event_id"] != base["events"]["event_id"]))
+        raise RuntimeError(f"MC24 {label} join event_id mismatch on {n_bad} events!")
+    dp_mev = (
+        np.abs(
+            other["events"]["p_gen_GeV"].astype(np.float64)
+            - base["events"]["p_gen_GeV"].astype(np.float64)
+        )
+        * 1000.0
+    )
+    max_dp_mev = float(np.max(dp_mev)) if dp_mev.size > 0 else 0.0
+    if not math.isfinite(max_dp_mev) or max_dp_mev >= 1.0e-3:
+        raise RuntimeError(
+            f"MC24 {label} join |Delta p_gen| >= 1e-3 MeV! max |Delta p_gen| = {max_dp_mev:.6g} MeV"
+        )
+    if not np.array_equal(other["events"]["q_true"], base["events"]["q_true"]):
+        raise RuntimeError(f"MC24 {label} join q_true mismatch!")
+    return max_dp_mev
 
 
 def _analyze_mc24_muon(
@@ -2214,27 +2435,7 @@ def _analyze_mc24_muon(
 
     if refresh_dir is not None:
         refresh = _load_mc24_mu_dir(refresh_dir, workers=workers)
-        if refresh["n_events"] != frozen["n_events"] or not np.array_equal(
-            refresh["event_keys"], frozen["event_keys"]
-        ):
-            raise RuntimeError(
-                f"MC24 refresh event key mismatch! frozen_n={frozen['n_events']} vs refresh_n={refresh['n_events']}"
-            )
-        if not np.array_equal(refresh["events"]["event_id"], frozen["events"]["event_id"]):
-            n_bad = int(np.sum(refresh["events"]["event_id"] != frozen["events"]["event_id"]))
-            raise RuntimeError(f"MC24 refresh join event_id mismatch on {n_bad} events!")
-        dp_mev = np.abs(
-            refresh["events"]["p_gen_GeV"].astype(np.float64)
-            - frozen["events"]["p_gen_GeV"].astype(np.float64)
-        ) * 1000.0
-        max_dp_mev = float(np.max(dp_mev)) if dp_mev.size > 0 else 0.0
-        if not math.isfinite(max_dp_mev) or max_dp_mev >= 1.0e-3:
-            raise RuntimeError(
-                f"MC24 refresh join |Delta p_gen| >= 1e-3 MeV! max |Delta p_gen| = {max_dp_mev:.6g} MeV"
-            )
-        if not np.array_equal(refresh["events"]["q_true"], frozen["events"]["q_true"]):
-            raise RuntimeError("MC24 refresh join q_true mismatch!")
-
+        _assert_mc24_join_alignment(frozen, refresh, label="refresh")
         refreshed_builds = list(refresh["present_builds"])
         for sk, s_arrs in refresh["streams"].items():
             streams[sk] = s_arrs
@@ -2356,6 +2557,210 @@ def _analyze_mc24_muon(
             "n_boot_iqr": n_boot_iqr,
             "n_boot_gauss": n_boot_gauss,
             "seed": seed,
+        },
+    }
+
+
+def _analyze_mc24_muon_eloss(
+    *,
+    frozen_dir: Path,
+    refresh_dir: Path | None,
+    merge_dir: Path | None,
+    workers: int,
+    n_boot_iqr: int,
+    n_boot_gauss: int,
+    seed: int,
+) -> dict[str, Any]:
+    """3-source join (frozen + refresh + merge) analyzed on Stage 11 Task 4 eloss-corrected p_corr."""
+    rng = np.random.default_rng(seed)
+    frozen = _load_mc24_mu_dir(frozen_dir, workers=workers)
+    events = frozen["events"]
+    streams = dict(frozen["streams"])
+    refreshed_builds: list[int] = []
+    merge_builds: list[int] = []
+    merge_diagnostics: dict[str, Any] = dict(frozen.get("merge_diagnostics") or {})
+    n_shards_refresh = 0
+    n_shards_merge = 0
+
+    if refresh_dir is not None:
+        refresh = _load_mc24_mu_dir(refresh_dir, workers=workers)
+        _assert_mc24_join_alignment(frozen, refresh, label="refresh")
+        refreshed_builds = list(refresh["present_builds"])
+        n_shards_refresh = int(refresh["n_shards"])
+        for sk, s_arrs in refresh["streams"].items():
+            streams[sk] = s_arrs
+        for ck, mdiag in (refresh.get("merge_diagnostics") or {}).items():
+            merge_diagnostics[ck] = mdiag
+
+    if merge_dir is not None:
+        merged = _load_mc24_mu_dir(merge_dir, workers=workers)
+        _assert_mc24_join_alignment(frozen, merged, label="merge")
+        merge_builds = list(merged["present_builds"])
+        n_shards_merge = int(merged["n_shards"])
+        for sk, s_arrs in merged["streams"].items():
+            streams[sk] = s_arrs
+        for ck, mdiag in (merged.get("merge_diagnostics") or {}).items():
+            merge_diagnostics[ck] = mdiag
+
+    available_directions = [
+        d for d in ("bwd", "fwd", "merge") if any((ck, d) in streams for ck in EMPIRICAL_CURVES_5)
+    ]
+    if not available_directions:
+        raise RuntimeError("No valid MC24 muon streams found for mc24_muon_eloss!")
+    primary_direction = "merge" if "merge" in available_directions else available_directions[0]
+
+    edges = list(MC24_MU_BIN_EDGES_GEV)
+    min_p_corr = float(edges[0])  # 10.0 GeV — NEVER floor!
+    p_gen = events["p_gen_GeV"].astype(np.float64, copy=False)
+    q_true = events["q_true"].astype(np.int8, copy=False)
+    p_corr_s1 = np.asarray(compute_mc24_muon_p_corr_gev(p_gen, "upstream_S1"), dtype=np.float64)
+    p_corr_ift = np.asarray(compute_mc24_muon_p_corr_gev(p_gen, "upstream_IFT"), dtype=np.float64)
+
+    valid_p_gen = np.isfinite(p_gen) & (p_gen > 0.0)
+    n_dropped_s1 = int(np.sum(valid_p_gen & ((~np.isfinite(p_corr_s1)) | (p_corr_s1 < min_p_corr))))
+    n_dropped_ift = int(np.sum(valid_p_gen & ((~np.isfinite(p_corr_ift)) | (p_corr_ift < min_p_corr))))
+
+    curves_out: dict[str, Any] = {}
+    for ckey in EMPIRICAL_CURVES_5:
+        is_4st = bool(MC24_MU_CURVE_SPECS[ckey]["req_st0"])
+        p_ref = p_corr_ift if is_4st else p_corr_s1
+        p_ref_ok = np.isfinite(p_ref) & (p_ref >= min_p_corr)
+        by_dir: dict[str, Any] = {}
+        for direction in available_directions:
+            st = streams.get((ckey, direction))
+            if st is None:
+                continue
+            by_sel: dict[str, Any] = {}
+            for sel_name, pfx in (("prl2412_matched", "prl"), ("good95_matched", "g95")):
+                pass_m = st[f"{pfx}_pass"]
+                q_r = st[f"{pfx}_q"]
+                p0 = st[f"{pfx}_p0"].astype(np.float64, copy=False)
+                pts: list[dict[str, Any]] = []
+                for b_i in range(len(edges) - 1):
+                    lo, hi = edges[b_i], edges[b_i + 1]
+                    b_mask = p_ref_ok & (p_ref >= lo) & (p_ref < hi if b_i < len(edges) - 2 else p_ref <= hi)
+                    m = b_mask & pass_m
+                    n_sel = int(np.sum(m))
+                    qt_m = q_true[m]
+                    qr_m = q_r[m]
+                    pr_m = p_ref[m]
+                    p0_m = p0[m]
+                    res, fin_m = compute_signed_qop_residual_from_qp(qt_m, pr_m, qr_m, p0_m)
+                    pts.append(
+                        evaluate_point_metrics(
+                            bin_key=_bin_key(lo, hi),
+                            p_lo_gev=lo,
+                            p_hi_gev=hi,
+                            p_center_default=math.sqrt(lo * hi),
+                            n_selected=n_sel,
+                            q_true=qt_m,
+                            q_reco=qr_m,
+                            p_ref_gev=pr_m,
+                            residuals=res,
+                            finite_qop_mask=fin_m,
+                            species="muon",
+                            n_boot_iqr=n_boot_iqr,
+                            n_boot_gauss=n_boot_gauss,
+                            rng=rng,
+                        )
+                    )
+                by_sel[sel_name] = {"points": pts}
+            by_dir[direction] = {"by_selection": by_sel}
+        if by_dir:
+            curves_out[ckey] = {"by_direction": by_dir}
+
+    # Same-event paired ratios:
+    #   within-3ST -> p_corr_S1, within-4ST -> p_corr_IFT, cross-topology (3ST/4ST) -> p_corr_S1 (#705 §3.4 / #712)
+    pair_defs = (
+        ("master_3st_over_s16_unrot_3st", "master_3st", "s16_unrot_3st", "upstream_S1"),
+        ("master_3st_over_s16_rot_3st", "master_3st", "s16_rot_3st", "upstream_S1"),
+        ("s16_unrot_3st_over_s16_rot_3st", "s16_unrot_3st", "s16_rot_3st", "upstream_S1"),
+        ("s16_unrot_4st_over_s16_rot_4st", "s16_unrot_4st", "s16_rot_4st", "upstream_IFT"),
+        ("s16_rot_3st_over_s16_rot_4st", "s16_rot_3st", "s16_rot_4st", "upstream_S1"),
+        ("s16_unrot_3st_over_s16_unrot_4st", "s16_unrot_3st", "s16_unrot_4st", "upstream_S1"),
+    )
+    paired_ratios: dict[str, Any] = {d: {} for d in available_directions}
+    for direction in available_directions:
+        for sel_name, pfx in (("prl2412_matched", "prl"), ("good95_matched", "g95")):
+            paired_ratios[direction][sel_name] = {}
+            for rkey, c_num, c_den, pair_surface in pair_defs:
+                s_n = streams.get((c_num, direction))
+                s_d = streams.get((c_den, direction))
+                if s_n is None or s_d is None:
+                    continue
+                p_pair = p_corr_ift if pair_surface == "upstream_IFT" else p_corr_s1
+                p_pair_ok = np.isfinite(p_pair) & (p_pair >= min_p_corr)
+                r_pts = []
+                for b_i in range(len(edges) - 1):
+                    lo, hi = edges[b_i], edges[b_i + 1]
+                    b_mask = p_pair_ok & (p_pair >= lo) & (p_pair < hi if b_i < len(edges) - 2 else p_pair <= hi)
+                    both_p = p_pair[b_mask & s_n[f"{pfx}_pass"] & s_d[f"{pfx}_pass"]]
+                    p_ctr = float(np.mean(both_p)) if both_p.size > 0 else math.sqrt(lo * hi)
+                    r_pts.append(
+                        compute_paired_misid_ratio(
+                            q_true,
+                            s_n[f"{pfx}_pass"],
+                            s_n[f"{pfx}_q"],
+                            s_d[f"{pfx}_pass"],
+                            s_d[f"{pfx}_q"],
+                            b_mask,
+                            bin_key=_bin_key(lo, hi),
+                            p_lo_gev=lo,
+                            p_hi_gev=hi,
+                            p_center_gev=p_ctr,
+                        )
+                    )
+                paired_ratios[direction][sel_name][rkey] = r_pts
+
+    theory = build_normalized_theory_payload(p_min_gev=10.0, p_max_gev=4500.0, p_grid_14pt=ENERGIES_14PT_GEV)
+    eloss_model_meta: dict[str, Any] = {
+        "name": "stage11_task04_fermi_plateau_screened_radiative_median",
+        "formula": "dE_med(E) = c0 + c1 * ln(16 * E / (E + E_F)) + c2 * E^2 / (E + E_s)",
+        "surfaces": {
+            "3st": "upstream_S1",
+            "4st": "upstream_IFT",
+            "paired_cross_topology": "upstream_S1",
+        },
+        "params": MC24_ELOSS_FIT_PARAMS,
+        "min_p_corr_GeV": min_p_corr,
+        "low_p_policy": "drop_p_corr_lt_10GeV_never_floor",
+        "n_dropped_p_corr_lt_10_s1": n_dropped_s1,
+        "n_dropped_p_corr_lt_10_ift": n_dropped_ift,
+    }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "dataset_id": "mc24_muon_eloss",
+        "species": "muon",
+        "primary_direction": primary_direction,
+        "available_directions": available_directions,
+        "primary_selection": "prl2412_matched",
+        "truth_p_label": MC24_ELOSS_TRUTH_P_LABEL,
+        "has_4st_empirical": True,
+        "bin_edges_GeV": edges,
+        "is_discrete_gun": False,
+        "theory": theory,
+        "curves": curves_out,
+        "paired_ratios": paired_ratios,
+        "metadata": {
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "hostname": socket.gethostname(),
+            "frozen_dir": str(frozen_dir),
+            "refresh_dir": str(refresh_dir) if refresh_dir is not None else None,
+            "merge_dir": str(merge_dir) if merge_dir is not None else None,
+            "refreshed_builds": refreshed_builds,
+            "merge_builds": merge_builds,
+            "n_shards_frozen": frozen["n_shards"],
+            "n_shards_refresh": n_shards_refresh,
+            "n_shards_merge": n_shards_merge,
+            "n_events_total": frozen["n_events"],
+            "n_duplicate_keys": 0,
+            "n_summary_mismatches": 0,
+            "n_boot_iqr": n_boot_iqr,
+            "n_boot_gauss": n_boot_gauss,
+            "seed": seed,
+            "eloss_model": eloss_model_meta,
+            "merge_diagnostics": merge_diagnostics,
         },
     }
 
@@ -2836,6 +3241,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Stage 16 KF-fix refresh MC24 muon shards directory.",
     )
+    ap.add_argument(
+        "--mc24-mu-merge-dir",
+        type=Path,
+        default=None,
+        help="Stage 16B native merge MC24 muon shards directory (3st_merge / 4st_merge).",
+    )
+    ap.add_argument(
+        "--include-eloss",
+        action="store_true",
+        help="Include `mc24_muon_eloss` when running `--dataset all` even without `--mc24-mu-merge-dir`.",
+    )
     ap.add_argument("--mc24-e-dir", type=Path, default=None, help="Official MC24 FORESEE electron shards directory.")
     ap.add_argument("--mc22-e-dir", type=Path, default=None, help="Official MC22 100020 electron shards directory.")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for summary JSONs.")
@@ -2854,7 +3270,15 @@ def run_analysis(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    targets = list(DATASET_CHOICES) if args.dataset == "all" else [args.dataset]
+    if args.dataset == "all":
+        include_eloss_in_all = bool(
+            getattr(args, "mc24_mu_merge_dir", None) is not None or getattr(args, "include_eloss", False)
+        )
+        targets = [
+            ds for ds in DATASET_CHOICES if ds != "mc24_muon_eloss" or include_eloss_in_all
+        ]
+    else:
+        targets = [args.dataset]
     explicit_single = args.dataset != "all"
 
     dataset_summaries: dict[str, dict[str, Any]] = {}
@@ -2911,6 +3335,23 @@ def run_analysis(args: argparse.Namespace) -> dict[str, Any]:
                 n_boot_gauss=args.bootstrap_gauss_reps,
                 seed=ds_seed,
             )
+        elif ds == "mc24_muon_eloss":
+            frozen_dir = args.mc24_mu_frozen_dir
+            merge_dir = getattr(args, "mc24_mu_merge_dir", None)
+            if frozen_dir is None:
+                if explicit_single or args.mc24_mu_refresh_dir is not None or merge_dir is not None:
+                    frozen_dir = DEFAULT_MC24_FROZEN_DIR
+                else:
+                    continue
+            summary = _analyze_mc24_muon_eloss(
+                frozen_dir=frozen_dir,
+                refresh_dir=args.mc24_mu_refresh_dir,
+                merge_dir=merge_dir,
+                workers=args.workers,
+                n_boot_iqr=args.bootstrap_iqr_reps,
+                n_boot_gauss=args.bootstrap_gauss_reps,
+                seed=ds_seed,
+            )
         elif ds == "official_mc24_electron":
             if args.mc24_e_dir is None:
                 if explicit_single:
@@ -2945,7 +3386,7 @@ def run_analysis(args: argparse.Namespace) -> dict[str, Any]:
         ds_json = out_dir / ds / "stage16_dataset_summary.json"
         atomic_write_strict_json(ds_json, summary)
         dataset_summaries[ds] = summary
-        dataset_json_paths[ds] = str(ds_json)
+        dataset_json_paths[ds] = f"{ds}/stage16_dataset_summary.json"
         print(
             f"[stage16_matrix_analyze] Wrote {ds_json} "
             f"(curves={list(summary['curves'].keys())}, events={summary['metadata'].get('n_events_total')})",
@@ -2959,7 +3400,7 @@ def run_analysis(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "hostname": socket.gethostname(),
-        "out_dir": str(out_dir),
+        "out_dir": ".",
         "datasets_present": list(dataset_summaries.keys()),
         "dataset_summary_paths": dataset_json_paths,
         "theory": build_normalized_theory_payload(p_min_gev=10.0, p_max_gev=5100.0, p_grid_14pt=ENERGIES_14PT_GEV),

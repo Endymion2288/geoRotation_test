@@ -8,6 +8,11 @@
 #       Runs configurable builds (default: official_master, s16_unrot, s16_rot) with --noIFT
 #       across 2 collections (3st_bwd, 3st_fwd) on MC24 FORESEE e+e- (110033/110038/111245,
 #       --geom TI12MC04) and MC22 100020 single-e (--geom TI12MC03) -> official_e_compact.root.
+#   - Mode `mc24_mu_merge`:
+#       Runs official_master (forced --noIFT, 3st_merge ONLY to avoid BUG-M1) and s16_*
+#       (full 4ST+3ST reco -> 3st_merge + 4st_merge on SAME xAOD; optional canary builds
+#       s16_unrot_unmod_merge, s16_rot_unmod_merge using unmod_overlay_run) on MC24
+#       100047/100048 (--geom TI12MC04) -> compact.root (30-branch mc24_tracks with z0_mm/z1_mm).
 #
 # Execution Flow:
 #   1. Parse task spec from AFS tasks.json[task_index]; idempotent skip if already ok.
@@ -88,7 +93,7 @@ for k in required_keys:
         raise SystemExit(f"ERROR: missing required task key {k!r} in task_index={idx}")
 
 mode = str(t["mode"])
-if mode not in ("mc24_mu_refresh", "official_e"):
+if mode not in ("mc24_mu_refresh", "official_e", "mc24_mu_merge"):
     raise SystemExit(f"ERROR: unsupported mode={mode!r}")
 
 geom = str(t["geom"])
@@ -100,10 +105,24 @@ if isinstance(builds, str):
     builds = [b.strip() for b in builds.split(",") if b.strip()]
 if not isinstance(builds, list) or not builds:
     raise SystemExit(f"ERROR: builds must be a non-empty list, got {builds!r}")
-valid_builds = {"official_master", "s16_unrot", "s16_rot"}
+valid_builds = {
+    "official_master",
+    "s16_unrot",
+    "s16_rot",
+    "s16_unrot_unmod_merge",
+    "s16_rot_unmod_merge",
+}
 for b in builds:
     if b not in valid_builds:
         raise SystemExit(f"ERROR: unsupported build {b!r}; expected {sorted(valid_builds)}")
+    if b.endswith("_unmod_merge") and mode != "mc24_mu_merge":
+        raise SystemExit(f"ERROR: build {b!r} is only valid in mode='mc24_mu_merge'")
+
+unmod_overlay_run = str(t.get("unmod_overlay_run") or "").strip()
+if any(b.endswith("_unmod_merge") for b in builds) and not unmod_overlay_run:
+    raise SystemExit(
+        "ERROR: unmod_overlay_run is required when any *_unmod_merge build is present"
+    )
 
 use_no_ift = 1 if bool(t["use_no_ift"]) else 0
 default_complete = 1 if geom == "TI12MC04" else 0
@@ -112,7 +131,11 @@ use_complete_fasernu04 = (
     if "use_complete_fasernu04" in t and t["use_complete_fasernu04"] is not None
     else default_complete
 )
-default_compact = "compact.root" if mode == "mc24_mu_refresh" else "official_e_compact.root"
+default_compact = (
+    "compact.root"
+    if mode in ("mc24_mu_refresh", "mc24_mu_merge")
+    else "official_e_compact.root"
+)
 compact_filename = str(t.get("compact_filename") or default_compact)
 
 env_map = {
@@ -132,6 +155,7 @@ env_map = {
     "TIER3_CALYPSO_RUN": str(t["tier3_calypso_run"]),
     "STAGE15_OVERLAY_RUN": str(t.get("stage15_overlay_run") or ""),
     "OVERLAY_RUN": str(t["overlay_run"]),
+    "UNMOD_OVERLAY_RUN": unmod_overlay_run,
     "ASETUP_FASER": str(t["asetup_faser"]),
     "REDUCE_BIN": str(t["reduce_bin"]),
     "LCG_SETUP": str(t["lcg_setup"]),
@@ -207,6 +231,18 @@ if [[ ",${BUILDS_CSV}," == *",s16_unrot,"* || ",${BUILDS_CSV}," == *",s16_rot,"*
     REQ_FILES+=(
         "${TIER3_CALYPSO_RUN}/setup.sh"
         "${OVERLAY_RUN}/setup.sh"
+    )
+    if [[ -n "$STAGE15_OVERLAY_RUN" ]]; then
+        REQ_FILES+=("${STAGE15_OVERLAY_RUN}/setup.sh")
+    fi
+    if [[ "$MODE" == "mc24_mu_merge" ]]; then
+        REQ_FILES+=("${OVERLAY_RUN}/lib/libTrkAlgorithms.so")
+    fi
+fi
+if [[ ",${BUILDS_CSV}," == *",s16_unrot_unmod_merge,"* || ",${BUILDS_CSV}," == *",s16_rot_unmod_merge,"* ]]; then
+    REQ_FILES+=(
+        "${TIER3_CALYPSO_RUN}/setup.sh"
+        "${UNMOD_OVERLAY_RUN}/setup.sh"
     )
     if [[ -n "$STAGE15_OVERLAY_RUN" ]]; then
         REQ_FILES+=("${STAGE15_OVERLAY_RUN}/setup.sh")
@@ -326,6 +362,7 @@ STAGE15_OVERLAY_RUN="${15}"
 OVERLAY_RUN="${16}"
 ASETUP_FASER="${17}"
 TIMEOUT_S="${18}"
+UNMOD_OVERLAY_RUN="${19:-}"
 
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -367,11 +404,13 @@ fi
 export ATLAS_RELEASEDATA="${ATLAS_RELEASEDATA:-/cvmfs/faser.cern.ch/repo/sw/software/22.0/faser/offline/ReleaseData}"
 export ATLAS_POOLCOND_PATH="${ATLAS_POOLCOND_PATH:-/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current}"
 
+ACTIVE_OVERLAY_RUN="$OVERLAY_RUN"
 if [[ $ENV_RC -eq 0 ]]; then
     if [[ "$BUILD_NAME" == "official_master" ]]; then
         source "${BASE_CALYPSO_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
         ENV_RC=$?
     elif [[ "$BUILD_NAME" == "s16_unrot" || "$BUILD_NAME" == "s16_rot" ]]; then
+        ACTIVE_OVERLAY_RUN="$OVERLAY_RUN"
         source "${TIER3_CALYPSO_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
         ENV_RC=$?
         if [[ $ENV_RC -eq 0 && -n "$STAGE15_OVERLAY_RUN" ]]; then
@@ -382,6 +421,20 @@ if [[ $ENV_RC -eq 0 ]]; then
         if [[ $ENV_RC -eq 0 ]]; then
             unset WorkDir_SET_UP WorkDir_EXTONLY_SET_UP WorkDir_RELONLY_SET_UP || true
             source "${OVERLAY_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
+            ENV_RC=$?
+        fi
+    elif [[ "$BUILD_NAME" == "s16_unrot_unmod_merge" || "$BUILD_NAME" == "s16_rot_unmod_merge" ]]; then
+        ACTIVE_OVERLAY_RUN="$UNMOD_OVERLAY_RUN"
+        source "${TIER3_CALYPSO_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
+        ENV_RC=$?
+        if [[ $ENV_RC -eq 0 && -n "$STAGE15_OVERLAY_RUN" ]]; then
+            unset WorkDir_SET_UP WorkDir_EXTONLY_SET_UP WorkDir_RELONLY_SET_UP || true
+            source "${STAGE15_OVERLAY_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
+            ENV_RC=$?
+        fi
+        if [[ $ENV_RC -eq 0 ]]; then
+            unset WorkDir_SET_UP WorkDir_EXTONLY_SET_UP WorkDir_RELONLY_SET_UP || true
+            source "${UNMOD_OVERLAY_RUN}/setup.sh" >> "$SUB_DIR/env.log" 2>&1
             ENV_RC=$?
         fi
     else
@@ -398,16 +451,18 @@ if [[ $ENV_RC -ne 0 ]]; then
 fi
 
 # Strict library, PYTHONPATH, DATAPATH & CALIBPATH precedence / anti-contamination audit
-python3 - "$BUILD_NAME" "$BASE_CALYPSO_RUN" "$TIER3_CALYPSO_RUN" "$STAGE15_OVERLAY_RUN" "$OVERLAY_RUN" <<'PY'
+python3 - "$BUILD_NAME" "$MODE" "$BASE_CALYPSO_RUN" "$TIER3_CALYPSO_RUN" "$STAGE15_OVERLAY_RUN" "$OVERLAY_RUN" "$UNMOD_OVERLAY_RUN" <<'PY'
 import os
 import sys
 from pathlib import Path
 
 build_name = sys.argv[1]
-base_run = sys.argv[2].rstrip("/")
-tier3_run = sys.argv[3].rstrip("/")
-s15_run = sys.argv[4].rstrip("/")
-ov_run = sys.argv[5].rstrip("/")
+mode = sys.argv[2]
+base_run = sys.argv[3].rstrip("/")
+tier3_run = sys.argv[4].rstrip("/")
+s15_run = sys.argv[5].rstrip("/")
+ov_run = sys.argv[6].rstrip("/")
+unmod_ov_run = sys.argv[7].rstrip("/")
 
 ld_paths = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
 py_paths = [p for p in os.environ.get("PYTHONPATH", "").split(":") if p]
@@ -421,6 +476,11 @@ def under_root(path_s: str, root_raw: str) -> bool:
     rr = os.path.realpath(root_raw).rstrip("/")
     return path_s.startswith(root_raw + "/") or rp.startswith(rr + "/")
 
+def same_root(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return os.path.realpath(a).rstrip("/") == os.path.realpath(b).rstrip("/")
+
 def find_first(search_dirs, rel_name: str) -> str:
     for d in search_dirs:
         cand = Path(d) / rel_name
@@ -428,12 +488,14 @@ def find_first(search_dirs, rel_name: str) -> str:
             return str(cand)
     return ""
 
-required_libs = (
+required_libs = [
     "libFaserActsGeometry.so",
     "libFaserActsGeometryLib.so",
     "libFaserActsKalmanFilter.so",
     "libNtupleDumper.so",
-)
+]
+if mode == "mc24_mu_merge":
+    required_libs.append("libTrkAlgorithms.so")
 
 if build_name == "official_master":
     for p in ld_paths + py_paths + data_paths + calib_paths:
@@ -448,11 +510,103 @@ if build_name == "official_master":
                 f"ERROR: official_master lib precedence failed for {lib}: "
                 f"first={first!r}, expected under {base_run!r}"
             )
+elif build_name in ("s16_unrot_unmod_merge", "s16_rot_unmod_merge"):
+    if not unmod_ov_run:
+        raise SystemExit(f"ERROR: Missing unmod_overlay_run for {build_name}")
+    for p in ld_paths + py_paths + data_paths + calib_paths:
+        if "base_9efc808c" in p or "exp_stage16_kf_merge_fix" in p:
+            raise SystemExit(
+                f"ERROR: Contamination detected in {build_name} environment: {p!r}"
+            )
+        if ov_run and not same_root(ov_run, unmod_ov_run) and under_root(p, ov_run):
+            raise SystemExit(
+                f"ERROR: Merge-fix overlay contamination detected in {build_name} environment: {p!r}"
+            )
+    allowed_roots = [r for r in (unmod_ov_run, s15_run, tier3_run) if r]
+    unmod_lib_dir = Path(unmod_ov_run) / "lib"
+    unmod_libs = (
+        {p.name for p in unmod_lib_dir.glob("*.so")} if unmod_lib_dir.is_dir() else set()
+    )
+    if "libTrkAlgorithms.so" in unmod_libs:
+        raise SystemExit(
+            f"ERROR: unmod_overlay_run {unmod_ov_run!r} unexpectedly contains libTrkAlgorithms.so"
+        )
+    s15_lib_dir = (Path(s15_run) / "lib") if s15_run else None
+    s15_libs = (
+        {p.name for p in s15_lib_dir.glob("*.so")}
+        if (s15_lib_dir is not None and s15_lib_dir.is_dir())
+        else set()
+    )
+    first_kf = find_first(ld_paths, "libFaserActsKalmanFilter.so")
+    if not first_kf or not under_root(first_kf, unmod_ov_run):
+        raise SystemExit(
+            f"ERROR: {build_name} libFaserActsKalmanFilter.so must resolve under "
+            f"{unmod_ov_run!r}, got {first_kf!r}"
+        )
+    first_trk = find_first(ld_paths, "libTrkAlgorithms.so")
+    if not first_trk or not under_root(first_trk, tier3_run):
+        raise SystemExit(
+            f"ERROR: {build_name} libTrkAlgorithms.so must resolve under unmodified "
+            f"Tier-3 {tier3_run!r}, got {first_trk!r}"
+        )
+    for lib in sorted(unmod_libs | s15_libs | set(required_libs)):
+        first = find_first(ld_paths, lib)
+        if lib in unmod_libs:
+            if not first or not under_root(first, unmod_ov_run):
+                raise SystemExit(
+                    f"ERROR: unmod overlay lib precedence failed for {lib}: "
+                    f"first={first!r}, expected under {unmod_ov_run!r}"
+                )
+        elif lib in s15_libs:
+            if not first or not under_root(first, s15_run):
+                raise SystemExit(
+                    f"ERROR: Stage15 overlay lib precedence failed for {lib}: "
+                    f"first={first!r}, expected under {s15_run!r}"
+                )
+        else:
+            if not first or not any(under_root(first, r) for r in allowed_roots):
+                raise SystemExit(
+                    f"ERROR: {build_name} lib resolution failed for {lib}: "
+                    f"first={first!r}, allowed={allowed_roots!r}"
+                )
+    for mod_rel in (
+        "FaserActsGeometry/ActsGeometryConfig.py",
+        "FaserActsKalmanFilter/CKF2Config.py",
+    ):
+        first = find_first(py_paths, mod_rel)
+        ov_py = Path(unmod_ov_run) / "python" / mod_rel
+        s15_py = (Path(s15_run) / "python" / mod_rel) if s15_run else None
+        if ov_py.is_file():
+            if not first or not under_root(first, unmod_ov_run):
+                raise SystemExit(
+                    f"ERROR: unmod overlay PYTHONPATH precedence failed for {mod_rel}: "
+                    f"first={first!r}, expected under {unmod_ov_run!r}"
+                )
+        elif s15_py is not None and s15_py.is_file():
+            if not first or not under_root(first, s15_run):
+                raise SystemExit(
+                    f"ERROR: Stage15 overlay PYTHONPATH precedence failed for {mod_rel}: "
+                    f"first={first!r}, expected under {s15_run!r}"
+                )
+        elif not first or not any(under_root(first, r) for r in allowed_roots):
+            raise SystemExit(
+                f"ERROR: {build_name} PYTHONPATH resolution failed for {mod_rel}: "
+                f"first={first!r}, allowed={allowed_roots!r}"
+            )
 else:
     for p in ld_paths + py_paths + data_paths + calib_paths:
         if "base_9efc808c" in p:
             raise SystemExit(
                 f"ERROR: official_master contamination detected in {build_name} environment: {p!r}"
+            )
+        if (
+            mode == "mc24_mu_merge"
+            and unmod_ov_run
+            and not same_root(ov_run, unmod_ov_run)
+            and under_root(p, unmod_ov_run)
+        ):
+            raise SystemExit(
+                f"ERROR: unmod_overlay_run contamination detected in {build_name} environment: {p!r}"
             )
     allowed_roots = [r for r in (ov_run, s15_run, tier3_run) if r]
     # Every library built inside OVERLAY_RUN MUST resolve first from OVERLAY_RUN;
@@ -461,6 +615,17 @@ else:
     # every required library MUST resolve from the allowed Stage16/Stage15/Tier3 chain.
     ov_lib_dir = Path(ov_run) / "lib"
     ov_libs = {p.name for p in ov_lib_dir.glob("*.so")} if ov_lib_dir.is_dir() else set()
+    if mode == "mc24_mu_merge":
+        if "libTrkAlgorithms.so" not in ov_libs:
+            raise SystemExit(
+                f"ERROR: Merge overlay {ov_run!r} is missing libTrkAlgorithms.so"
+            )
+        first_trk = find_first(ld_paths, "libTrkAlgorithms.so")
+        if not first_trk or not under_root(first_trk, ov_run):
+            raise SystemExit(
+                f"ERROR: {build_name} libTrkAlgorithms.so precedence failed: "
+                f"first={first_trk!r}, expected under {ov_run!r}"
+            )
     s15_lib_dir = (Path(s15_run) / "lib") if s15_run else None
     s15_libs = (
         {p.name for p in s15_lib_dir.glob("*.so")}
@@ -515,7 +680,7 @@ PY
 
 resolve_overlay_bin() {
     local name="$1"
-    for root in "$OVERLAY_RUN" "$STAGE15_OVERLAY_RUN" "$TIER3_CALYPSO_RUN"; do
+    for root in "$ACTIVE_OVERLAY_RUN" "$STAGE15_OVERLAY_RUN" "$TIER3_CALYPSO_RUN"; do
         if [[ -n "$root" && -x "${root}/bin/${name}" ]]; then
             echo "${root}/bin/${name}"
             return 0
@@ -527,7 +692,7 @@ resolve_overlay_bin() {
 
 resolve_overlay_data_file() {
     local rel="$1"
-    for root in "$OVERLAY_RUN" "$STAGE15_OVERLAY_RUN" "$TIER3_CALYPSO_RUN"; do
+    for root in "$ACTIVE_OVERLAY_RUN" "$STAGE15_OVERLAY_RUN" "$TIER3_CALYPSO_RUN"; do
         if [[ -n "$root" && -r "${root}/data/${rel}" ]]; then
             echo "${root}/data/${rel}"
             return 0
@@ -565,7 +730,12 @@ cd "$SUB_DIR"
 
 # 1) Reconstruction (`faser_reco.py`)
 RECO_EXTRA_FLAGS=()
-if [[ "$USE_NO_IFT" == "1" ]]; then
+if [[ "$MODE" == "mc24_mu_merge" ]]; then
+    if [[ "$BUILD_NAME" == "official_master" ]]; then
+        # official_master forced --noIFT in mc24_mu_merge (3st_merge ONLY; avoids BUG-M1)
+        RECO_EXTRA_FLAGS+=(--noIFT)
+    fi
+elif [[ "$USE_NO_IFT" == "1" ]]; then
     RECO_EXTRA_FLAGS+=(--noIFT)
 fi
 
@@ -582,7 +752,7 @@ if [[ "$BUILD_NAME" == "official_master" ]]; then
     )
     NTUP_BIN="${BASE_CALYPSO_RUN}/bin/faser_ntuple_maker.py"
     NTUP_EXTRA_ARGS=()
-elif [[ "$BUILD_NAME" == "s16_unrot" ]]; then
+elif [[ "$BUILD_NAME" == "s16_unrot" || "$BUILD_NAME" == "s16_unrot_unmod_merge" ]]; then
     RECO_BIN="$(resolve_overlay_bin faser_reco.py)"
     NTUP_BIN="$(resolve_overlay_bin faser_ntuple_maker.py)"
     EFFECTIVE_UNROT_MAT="$UNROT_MATERIAL_MAP"
@@ -647,51 +817,51 @@ if [[ "$BUILD_NAME" == "official_master" ]]; then
         echo "ERROR: official_master reco.log shows contamination from overlay/fasernu04" >&2
         exit 12
     fi
-elif [[ "$BUILD_NAME" == "s16_unrot" ]]; then
+elif [[ "$BUILD_NAME" == "s16_unrot" || "$BUILD_NAME" == "s16_unrot_unmod_merge" ]]; then
     grep -Fq "GeometryRotation is: false" "$SUB_DIR/reco.log" || {
-        echo "ERROR: s16_unrot reco.log missing 'GeometryRotation is: false'" >&2
+        echo "ERROR: ${BUILD_NAME} reco.log missing 'GeometryRotation is: false'" >&2
         exit 13
     }
     if [[ "$UNROT_MATERIAL_MAP" == *.json || "$UNROT_MATERIAL_MAP" == *.json.gz ]]; then
         EXP_UNROT_BASE="$(basename "$UNROT_MATERIAL_MAP" .gz)"
         grep -Fq "$EXP_UNROT_BASE" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_unrot reco.log missing expected map '${EXP_UNROT_BASE}'" >&2
+            echo "ERROR: ${BUILD_NAME} reco.log missing expected map '${EXP_UNROT_BASE}'" >&2
             exit 14
         }
     elif [[ "$USE_COMPLETE_FASERNU04" == "1" ]]; then
         grep -Fq "material-maps-fasernu04-complete.json" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_unrot (${GEOM}) reco.log missing material-maps-fasernu04-complete.json" >&2
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) reco.log missing material-maps-fasernu04-complete.json" >&2
             exit 14
         }
     else
         grep -Fq "material-maps-alma9.json" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_unrot (${GEOM}) reco.log missing material-maps-alma9.json" >&2
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) reco.log missing material-maps-alma9.json" >&2
             exit 14
         }
     fi
     if grep -Fq "rotated-rowmajor" "$SUB_DIR/reco.log"; then
-        echo "ERROR: s16_unrot reco.log unexpectedly mentions rotated-rowmajor" >&2
+        echo "ERROR: ${BUILD_NAME} reco.log unexpectedly mentions rotated-rowmajor" >&2
         exit 15
     fi
 else
     grep -Fq "GeometryRotation is: true" "$SUB_DIR/reco.log" || {
-        echo "ERROR: s16_rot reco.log missing 'GeometryRotation is: true'" >&2
+        echo "ERROR: ${BUILD_NAME} reco.log missing 'GeometryRotation is: true'" >&2
         exit 16
     }
     if [[ "$ROT_MATERIAL_MAP" == *.json || "$ROT_MATERIAL_MAP" == *.json.gz ]]; then
         EXP_ROT_BASE="$(basename "$ROT_MATERIAL_MAP" .gz)"
         grep -Fq "$EXP_ROT_BASE" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_rot reco.log missing expected map '${EXP_ROT_BASE}'" >&2
+            echo "ERROR: ${BUILD_NAME} reco.log missing expected map '${EXP_ROT_BASE}'" >&2
             exit 17
         }
     elif [[ "$USE_COMPLETE_FASERNU04" == "1" ]]; then
         grep -Fq "material-maps-fasernu04-complete-rotated-rowmajor.json" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_rot (${GEOM}) reco.log missing material-maps-fasernu04-complete-rotated-rowmajor.json" >&2
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) reco.log missing material-maps-fasernu04-complete-rotated-rowmajor.json" >&2
             exit 17
         }
     else
         grep -Fq "material-maps-alma9-rotated-rowmajor.json" "$SUB_DIR/reco.log" || {
-            echo "ERROR: s16_rot (${GEOM}) reco.log missing material-maps-alma9-rotated-rowmajor.json" >&2
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) reco.log missing material-maps-alma9-rotated-rowmajor.json" >&2
             exit 17
         }
     fi
@@ -710,35 +880,68 @@ XAOD_FILE="${XAOD_MATCHES[0]}"
 # 2) Run official PHYS ntuple collections from the SAME xAOD.
 # Delete stale PoolFileCatalog.xml* from faser_reco.py before every faser_ntuple_maker.py
 # call (prevents Athena 24 PoolSvc use-after-free crash on MC22 s0008 xAOD; #562 §3.1).
-rm -f "$SUB_DIR"/PoolFileCatalog.xml*
-run_step "$SUB_DIR/ntup_3st_bwd.time" "$SUB_DIR/ntup_3st_bwd.log" \
-    "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --CKFTrackType backward \
-    --outfile "$SUB_DIR/phys_3st_bwd.root" "${NTUP_EXTRA_ARGS[@]}"
+if [[ "$MODE" == "mc24_mu_merge" ]]; then
+    rm -f "$SUB_DIR"/PoolFileCatalog.xml*
+    run_step "$SUB_DIR/ntup_3st_merge.time" "$SUB_DIR/ntup_3st_merge.log" \
+        "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --CKFTrackType merge \
+        --outfile "$SUB_DIR/phys_3st_merge.root" "${NTUP_EXTRA_ARGS[@]}"
 
-if [[ "$BUILD_NAME" != "official_master" && "$USE_COMPLETE_FASERNU04" == "0" ]]; then
-    if grep -Fq "material-maps-fasernu04-complete" "$SUB_DIR/ntup_3st_bwd.log"; then
-        echo "ERROR: ${BUILD_NAME} (${GEOM}) ntup_3st_bwd.log unexpectedly loaded material-maps-fasernu04-complete" >&2
-        exit 20
+    grep -Fq "MergeTracksAlg::finalize()" "$SUB_DIR/ntup_3st_merge.log" || {
+        echo "ERROR: ${BUILD_NAME} ntup_3st_merge.log missing 'MergeTracksAlg::finalize()'" >&2
+        exit 22
+    }
+
+    if [[ "$BUILD_NAME" != "official_master" && "$USE_COMPLETE_FASERNU04" == "0" ]]; then
+        if grep -Fq "material-maps-fasernu04-complete" "$SUB_DIR/ntup_3st_merge.log"; then
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) ntup_3st_merge.log unexpectedly loaded material-maps-fasernu04-complete" >&2
+            exit 20
+        fi
     fi
-fi
 
-rm -f "$SUB_DIR"/PoolFileCatalog.xml*
-run_step "$SUB_DIR/ntup_3st_fwd.time" "$SUB_DIR/ntup_3st_fwd.log" \
-    "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --CKFTrackType forward \
-    --outfile "$SUB_DIR/phys_3st_fwd.root" "${NTUP_EXTRA_ARGS[@]}"
+    EXPECTED_COLS=(3st_merge)
+    if [[ "$BUILD_NAME" != "official_master" ]]; then
+        rm -f "$SUB_DIR"/PoolFileCatalog.xml*
+        run_step "$SUB_DIR/ntup_4st_merge.time" "$SUB_DIR/ntup_4st_merge.log" \
+            "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --useIFT --CKFTrackType merge \
+            --outfile "$SUB_DIR/phys_4st_merge.root" "${NTUP_EXTRA_ARGS[@]}"
 
-EXPECTED_COLS=(3st_bwd 3st_fwd)
-if [[ "$MODE" == "mc24_mu_refresh" ]]; then
+        grep -Fq "MergeTracksAlg::finalize()" "$SUB_DIR/ntup_4st_merge.log" || {
+            echo "ERROR: ${BUILD_NAME} ntup_4st_merge.log missing 'MergeTracksAlg::finalize()'" >&2
+            exit 23
+        }
+        EXPECTED_COLS+=(4st_merge)
+    fi
+else
     rm -f "$SUB_DIR"/PoolFileCatalog.xml*
-    run_step "$SUB_DIR/ntup_4st_bwd.time" "$SUB_DIR/ntup_4st_bwd.log" \
-        "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --useIFT --CKFTrackType backward \
-        --outfile "$SUB_DIR/phys_4st_bwd.root" "${NTUP_EXTRA_ARGS[@]}"
+    run_step "$SUB_DIR/ntup_3st_bwd.time" "$SUB_DIR/ntup_3st_bwd.log" \
+        "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --CKFTrackType backward \
+        --outfile "$SUB_DIR/phys_3st_bwd.root" "${NTUP_EXTRA_ARGS[@]}"
+
+    if [[ "$BUILD_NAME" != "official_master" && "$USE_COMPLETE_FASERNU04" == "0" ]]; then
+        if grep -Fq "material-maps-fasernu04-complete" "$SUB_DIR/ntup_3st_bwd.log"; then
+            echo "ERROR: ${BUILD_NAME} (${GEOM}) ntup_3st_bwd.log unexpectedly loaded material-maps-fasernu04-complete" >&2
+            exit 20
+        fi
+    fi
 
     rm -f "$SUB_DIR"/PoolFileCatalog.xml*
-    run_step "$SUB_DIR/ntup_4st_fwd.time" "$SUB_DIR/ntup_4st_fwd.log" \
-        "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --useIFT --CKFTrackType forward \
-        --outfile "$SUB_DIR/phys_4st_fwd.root" "${NTUP_EXTRA_ARGS[@]}"
-    EXPECTED_COLS+=(4st_bwd 4st_fwd)
+    run_step "$SUB_DIR/ntup_3st_fwd.time" "$SUB_DIR/ntup_3st_fwd.log" \
+        "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --CKFTrackType forward \
+        --outfile "$SUB_DIR/phys_3st_fwd.root" "${NTUP_EXTRA_ARGS[@]}"
+
+    EXPECTED_COLS=(3st_bwd 3st_fwd)
+    if [[ "$MODE" == "mc24_mu_refresh" ]]; then
+        rm -f "$SUB_DIR"/PoolFileCatalog.xml*
+        run_step "$SUB_DIR/ntup_4st_bwd.time" "$SUB_DIR/ntup_4st_bwd.log" \
+            "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --useIFT --CKFTrackType backward \
+            --outfile "$SUB_DIR/phys_4st_bwd.root" "${NTUP_EXTRA_ARGS[@]}"
+
+        rm -f "$SUB_DIR"/PoolFileCatalog.xml*
+        run_step "$SUB_DIR/ntup_4st_fwd.time" "$SUB_DIR/ntup_4st_fwd.log" \
+            "$NTUP_BIN" "$XAOD_FILE" --isMC --geom "$GEOM" --useIFT --CKFTrackType forward \
+            --outfile "$SUB_DIR/phys_4st_fwd.root" "${NTUP_EXTRA_ARGS[@]}"
+        EXPECTED_COLS+=(4st_bwd 4st_fwd)
+    fi
 fi
 
 # 3) Immediately delete scratch xAOD.root and verify all tiny PHYS outputs
@@ -764,7 +967,7 @@ python3 - \
     "$ROT_MATERIAL_MAP" "$UNROT_MATERIAL_MAP" "$USE_COMPLETE_FASERNU04" \
     "$SKIP_EVENTS" "$N_EVENTS" "$N_SUBCHUNKS" "$CPUS" \
     "$RDO_ARG" "$BASE_CALYPSO_RUN" "$TIER3_CALYPSO_RUN" "$STAGE15_OVERLAY_RUN" "$OVERLAY_RUN" \
-    "$ASETUP_FASER" "$TIMEOUT_S" <<'PY'
+    "$ASETUP_FASER" "$TIMEOUT_S" "$UNMOD_OVERLAY_RUN" <<'PY'
 import json
 import os
 import re
@@ -798,6 +1001,7 @@ from pathlib import Path
     ov_run,
     asetup_faser,
     timeout_s,
+    unmod_ov_run,
 ) = sys.argv[1:]
 
 work_tmp = Path(work_tmp_s)
@@ -821,8 +1025,19 @@ for c in range(n_subchunks):
     cur_skip += c_nev
 assert cur_skip == skip_total + n_events
 
-# Longest-first queue order: official_master -> s16_unrot -> s16_rot (filtered to active builds)
-priority_order = [b for b in ("official_master", "s16_unrot", "s16_rot") if b in builds]
+# Longest-first queue order (mode-aware so heaviest waves run first)
+if mode == "mc24_mu_merge":
+    ordered_candidates = (
+        "s16_unrot",
+        "s16_rot",
+        "s16_unrot_unmod_merge",
+        "s16_rot_unmod_merge",
+        "official_master",
+    )
+else:
+    ordered_candidates = ("official_master", "s16_unrot", "s16_rot")
+
+priority_order = [b for b in ordered_candidates if b in builds]
 for b in builds:
     if b not in priority_order:
         priority_order.append(b)
@@ -838,11 +1053,14 @@ for build_name in priority_order:
             "n_events": c_nev,
         })
 
-step_names = (
-    ("reco", "ntup_3st_bwd", "ntup_3st_fwd", "ntup_4st_bwd", "ntup_4st_fwd")
-    if mode == "mc24_mu_refresh"
-    else ("reco", "ntup_3st_bwd", "ntup_3st_fwd")
-)
+def step_names_for(run_mode: str, build_name: str):
+    if run_mode == "mc24_mu_refresh":
+        return ("reco", "ntup_3st_bwd", "ntup_3st_fwd", "ntup_4st_bwd", "ntup_4st_fwd")
+    if run_mode == "mc24_mu_merge":
+        if build_name == "official_master":
+            return ("reco", "ntup_3st_merge")
+        return ("reco", "ntup_3st_merge", "ntup_4st_merge")
+    return ("reco", "ntup_3st_bwd", "ntup_3st_fwd")
 
 def parse_gnu_time(path: Path):
     user_s = 0.0
@@ -891,6 +1109,7 @@ def launch(item):
         ov_run,
         asetup_faser,
         timeout_s,
+        unmod_ov_run,
     ]
     try:
         proc = subprocess.Popen(
@@ -949,7 +1168,7 @@ try:
 
             tot_u, tot_s, peak_rss_kb = 0.0, 0.0, 0
             step_times = {}
-            for step in step_names:
+            for step in step_names_for(mode, item["build_name"]):
                 u, s, rkb = parse_gnu_time(sub_dir / f"{step}.time")
                 tot_u += u
                 tot_s += s
@@ -1010,6 +1229,8 @@ try:
                 (log_p, out_dir / f"failed_{sub_id}.log"),
                 (sub_dir / "reco.log", out_dir / f"failed_{sub_id}_reco.log"),
                 (sub_dir / "env.log", out_dir / f"failed_{sub_id}_env.log"),
+                (sub_dir / "ntup_3st_merge.log", out_dir / f"failed_{sub_id}_ntup_3st_merge.log"),
+                (sub_dir / "ntup_4st_merge.log", out_dir / f"failed_{sub_id}_ntup_4st_merge.log"),
             ]:
                 if src_name.is_file():
                     shutil.copy2(src_name, dst_name)
@@ -1122,7 +1343,7 @@ JOB_T1=$(python3 -c "import time; print(f'{time.monotonic():.6f}')")
 python3 - \
     "$LOCAL_SUMMARY" "$SUBCHUNK_MANIFEST" "$REDUCE_TIME_FILE" \
     "$TASK_ID" "$BATCH_ID" "$MODE" "$GEOM" "$USE_NO_IFT" \
-    "$ROT_MATERIAL_MAP" "$UNROT_MATERIAL_MAP" "$OVERLAY_RUN" \
+    "$ROT_MATERIAL_MAP" "$UNROT_MATERIAL_MAP" "$OVERLAY_RUN" "$UNMOD_OVERLAY_RUN" \
     "$WORKER_HOST" "$CPUS" \
     "$JOB_T0" "$JOB_T1" "$RDO_STAGE_MODE" "$RDO_STAGE_WALL_S" "$RDO_STAGE_BYTES" \
     "$INPUT_FILE" <<'PY'
@@ -1145,6 +1366,7 @@ from pathlib import Path
     rot_mat_map,
     unrot_mat_map,
     overlay_run,
+    unmod_overlay_run,
     host,
     cpus_s,
     t0_s,
@@ -1191,6 +1413,8 @@ s["use_no_ift"] = bool(int(use_no_ift_s))
 s["rot_material_map"] = rot_mat_map
 s["unrot_material_map"] = unrot_mat_map
 s["overlay_run"] = overlay_run
+if unmod_overlay_run:
+    s["unmod_overlay_run"] = unmod_overlay_run
 s["input_file"] = input_file
 s["worker_host"] = host
 s["completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()

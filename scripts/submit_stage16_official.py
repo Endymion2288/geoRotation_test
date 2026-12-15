@@ -21,10 +21,19 @@ Batches (Stage 16 Engineering Contract `#547` §1 & §4):
       ALL 16 verified EOS MC22 100020 PG_elec_logE RDOs (16f x 2 jobs x 1,250 = 40,000,
       4 subchunks [313, 313, 312, 312]), `--geom TI12MC03 --noIFT`, 3 builds,
       configurable `--mc22-rot-material-map` / `--mc22-unrot-material-map`.
+  - `mc24_mu_merge_canary` (2 jobs x 5,000 = 10,000 evts, 4c / 8000 MB / 24 GB / workday):
+      100047 f00 [0..4999] + 100048 f00 [0..4999], 5 builds (`official_master`, `s16_unrot`,
+      `s16_rot`, `s16_unrot_unmod_merge`, `s16_rot_unmod_merge`), comparing fixed vs unmodified
+      `MergeTracksAlg` on identical events (`3st_merge` & `4st_merge`).
+  - `mc24_mu_merge` (100 jobs x 5,000 = 500,000 evts, 4c / 8000 MB / 24 GB / workday):
+      Exact 100 frozen Stage 15 / Stage 16 `mc24_mu_refresh` shards, 3 builds (`official_master`
+      forced `--noIFT` `3st_merge` ONLY + `s16_unrot`/`s16_rot` `3st_merge` + `4st_merge`),
+      spread across 4 lowest-load EL9 bigbird schedds (excluding `bigbird20/21`).
   - `wrapup` (1 job, 8c / 16000 MB / 16 GB / longlunch):
       Stages repo scripts, faser-mpl-style/src, and shard inputs onto local SSD scratch
       BEFORE sourcing LCG_107, then runs `analysis/stage16_matrix_analyze.py` and
-      `analysis/stage16_matrix_figures.py`.
+      `analysis/stage16_matrix_figures.py` (including `--wrapup-dataset mc24_muon_eloss`
+      with `--mc24-mu-merge-dir`, `--wrapup-tag`, and `--all-directions`).
 
 Strict Guardrails (AGENTS.md & Stage 15/16):
   - Queries live `condor_status -schedd` and `condor_q -name <schedd> -totals`.
@@ -42,6 +51,7 @@ import argparse
 import datetime
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -79,6 +89,9 @@ BASE_CALYPSO_RUN_DEFAULT = Path(
 )
 BASE_CALYPSO_GIT_SHA = "9efc808c"
 STAGE16_OVERLAY_RUN_DEFAULT = STAGE16_RESULTS_ROOT_DEFAULT / "builds" / "exp_stage16_kf_fix" / "run"
+STAGE16_MERGE_OVERLAY_RUN_DEFAULT = (
+    STAGE16_RESULTS_ROOT_DEFAULT / "builds" / "exp_stage16_kf_merge_fix" / "run"
+)
 STAGE15_MC24_FROZEN_SHARDS_DEFAULT = Path(
     "/eos/home-x/xcheng/FASER/geoRotation_test_results/stage15_fasernu04_material"
     "/mc24_charge_id/prod/shards"
@@ -93,7 +106,22 @@ ANALYZE_SCRIPT_DEFAULT = REPO_ROOT / "analysis" / "stage16_matrix_analyze.py"
 FIGURES_SCRIPT_DEFAULT = REPO_ROOT / "analysis" / "stage16_matrix_figures.py"
 
 VALID_BUILD_NAMES: tuple[str, ...] = ("official_master", "s16_unrot", "s16_rot")
+MERGE_VALID_BUILD_NAMES: tuple[str, ...] = (
+    "official_master",
+    "s16_unrot",
+    "s16_rot",
+    "s16_unrot_unmod_merge",
+    "s16_rot_unmod_merge",
+)
 DEFAULT_MU_REFRESH_BUILDS: tuple[str, ...] = ("s16_unrot", "s16_rot")
+DEFAULT_MU_MERGE_BUILDS: tuple[str, ...] = ("official_master", "s16_unrot", "s16_rot")
+MERGE_CANARY_BUILDS: tuple[str, ...] = (
+    "official_master",
+    "s16_unrot",
+    "s16_rot",
+    "s16_unrot_unmod_merge",
+    "s16_rot_unmod_merge",
+)
 ALL_THREE_BUILDS: tuple[str, ...] = ("official_master", "s16_unrot", "s16_rot")
 
 # Verified live EOS RDO anchors
@@ -162,6 +190,7 @@ WORKER_CPUS = 4
 WORKER_MEMORY_MB = 8000
 WORKER_DISK_GB = 24
 WORKER_FLAVOUR = "longlunch"
+MERGE_WORKER_FLAVOUR = "workday"
 
 WRAPUP_CPUS = 8
 WRAPUP_MEMORY_MB = 16000
@@ -169,16 +198,21 @@ WRAPUP_DISK_GB = 16
 WRAPUP_FLAVOUR = "longlunch"
 
 
-def parse_builds_csv(builds_csv: str) -> list[str]:
+def parse_builds_csv(
+    builds_csv: str,
+    *,
+    allowed_builds: Sequence[str] = VALID_BUILD_NAMES,
+) -> list[str]:
     """Parse and validate comma-separated build names in canonical non-duplicated order."""
     out: list[str] = []
+    allowed_tuple = tuple(allowed_builds)
     for raw in builds_csv.split(","):
         name = raw.strip()
         if not name:
             continue
-        if name not in VALID_BUILD_NAMES:
+        if name not in allowed_tuple:
             raise ValueError(
-                f"Unsupported build name {name!r}; expected subset of {VALID_BUILD_NAMES}"
+                f"Unsupported build name {name!r}; expected subset of {allowed_tuple}"
             )
         if name in out:
             raise ValueError(f"Duplicate build name in --builds: {name!r}")
@@ -283,18 +317,23 @@ def _make_official_worker_task(
     overlay_run: Path,
     reduce_bin: Path,
     stage15_overlay_run: Path | None = None,
+    unmod_overlay_run: Path | None = None,
     rot_material_map: str = "RotatedInput",
     unrot_material_map: str = "UnrotatedInput",
     use_complete_fasernu04: bool | None = None,
     sim_root: Path = SIM_EOS_ROOT_DEFAULT,
     timeout_s: int = 0,
 ) -> dict[str, Any]:
-    if mode not in ("mc24_mu_refresh", "official_e"):
+    if mode not in ("mc24_mu_refresh", "official_e", "mc24_mu_merge"):
         raise ValueError(f"Unsupported mode={mode!r}")
     if geom not in ("TI12MC04", "TI12MC03"):
         raise ValueError(f"Unsupported geom={geom!r}")
 
-    compact_filename = "compact.root" if mode == "mc24_mu_refresh" else "official_e_compact.root"
+    compact_filename = (
+        "compact.root"
+        if mode in ("mc24_mu_refresh", "mc24_mu_merge")
+        else "official_e_compact.root"
+    )
     out_dir = shards_dir / task_id
     input_file = rdo_path_for(dataset_id, file_id, sim_root=sim_root)
     complete_flag = (geom == "TI12MC04") if use_complete_fasernu04 is None else bool(use_complete_fasernu04)
@@ -328,6 +367,7 @@ def _make_official_worker_task(
         "tier3_calypso_run": str(tier3_calypso_run),
         "stage15_overlay_run": str(stage15_overlay_run) if stage15_overlay_run else "",
         "overlay_run": str(overlay_run),
+        "unmod_overlay_run": str(unmod_overlay_run) if unmod_overlay_run else "",
         "asetup_faser": str(CALYPSO_ASETUP_FASER),
         "reduce_bin": str(reduce_bin),
         "lcg_setup": LCG_SETUP,
@@ -497,6 +537,107 @@ def build_mc24_mu_refresh_tasks(
     return tasks
 
 
+def build_mc24_mu_merge_canary_tasks(
+    *,
+    results_root: Path,
+    builds: Sequence[str] = MERGE_CANARY_BUILDS,
+    base_calypso_run: Path = BASE_CALYPSO_RUN_DEFAULT,
+    tier3_calypso_run: Path = TIER3_CALYPSO_RUN,
+    stage15_overlay_run: Path | None = None,
+    merge_overlay_run: Path = STAGE16_MERGE_OVERLAY_RUN_DEFAULT,
+    unmod_overlay_run: Path = STAGE16_OVERLAY_RUN_DEFAULT,
+    reduce_bin: Path = REDUCE_BIN_DEFAULT,
+    sim_root: Path = SIM_EOS_ROOT_DEFAULT,
+    events_per_job: int = MC24_MU_EVENTS_PER_JOB,
+    n_subchunks: int = DEFAULT_SUBCHUNKS,
+    timeout_s: int = 0,
+) -> list[dict[str, Any]]:
+    """Build 2-job (10,000-evt) MC24 muon merge canary comparing fixed vs unmodified MergeTracksAlg."""
+    shards_dir = results_root / "mc24_mu_merge_canary" / "shards"
+    tasks: list[dict[str, Any]] = []
+    for dsid, _tag, _pdg in MC24_MU_DATASET_SPECS:
+        tid = f"mc24_mu_merge_canary_{dsid}_f00_s00000"
+        tasks.append(
+            _make_official_worker_task(
+                batch_id="S16-MC24-MU-MERGE-CANARY",
+                task_id=tid,
+                mode="mc24_mu_merge",
+                geom="TI12MC04",
+                builds=builds,
+                use_no_ift=False,
+                dataset_id=dsid,
+                file_id=0,
+                skip_events=0,
+                n_events=events_per_job,
+                n_subchunks=n_subchunks,
+                shards_dir=shards_dir,
+                base_calypso_run=base_calypso_run,
+                tier3_calypso_run=tier3_calypso_run,
+                stage15_overlay_run=stage15_overlay_run,
+                overlay_run=merge_overlay_run,
+                unmod_overlay_run=unmod_overlay_run,
+                reduce_bin=reduce_bin,
+                sim_root=sim_root,
+                timeout_s=timeout_s,
+            )
+        )
+    _assert_unique_nonoverlapping_tasks(tasks)
+    return tasks
+
+
+def build_mc24_mu_merge_tasks(
+    *,
+    results_root: Path,
+    builds: Sequence[str] = DEFAULT_MU_MERGE_BUILDS,
+    base_calypso_run: Path = BASE_CALYPSO_RUN_DEFAULT,
+    tier3_calypso_run: Path = TIER3_CALYPSO_RUN,
+    stage15_overlay_run: Path | None = None,
+    merge_overlay_run: Path = STAGE16_MERGE_OVERLAY_RUN_DEFAULT,
+    unmod_overlay_run: Path | None = None,
+    reduce_bin: Path = REDUCE_BIN_DEFAULT,
+    sim_root: Path = SIM_EOS_ROOT_DEFAULT,
+    events_per_job: int = MC24_MU_EVENTS_PER_JOB,
+    chunks_per_file: int = MC24_MU_CHUNKS_PER_FILE,
+    file_ids: Sequence[int] = MC24_MU_FILE_IDS,
+    n_subchunks: int = DEFAULT_SUBCHUNKS,
+    timeout_s: int = 0,
+) -> list[dict[str, Any]]:
+    """Build exact 100-shard (500,000-evt) MC24 muon merge batch aligned 1-to-1 with Stage 15/16."""
+    shards_dir = results_root / "mc24_mu_merge" / "shards"
+    tasks: list[dict[str, Any]] = []
+    for fid in file_ids:
+        for c_idx in range(chunks_per_file):
+            skip = c_idx * events_per_job
+            for dsid, _tag, _pdg in MC24_MU_DATASET_SPECS:
+                tid = f"mc24_mu_merge_{dsid}_f{fid:02d}_s{skip:05d}"
+                tasks.append(
+                    _make_official_worker_task(
+                        batch_id="S16-MC24-MU-MERGE",
+                        task_id=tid,
+                        mode="mc24_mu_merge",
+                        geom="TI12MC04",
+                        builds=builds,
+                        use_no_ift=False,
+                        dataset_id=dsid,
+                        file_id=fid,
+                        skip_events=skip,
+                        n_events=events_per_job,
+                        n_subchunks=n_subchunks,
+                        shards_dir=shards_dir,
+                        base_calypso_run=base_calypso_run,
+                        tier3_calypso_run=tier3_calypso_run,
+                        stage15_overlay_run=stage15_overlay_run,
+                        overlay_run=merge_overlay_run,
+                        unmod_overlay_run=unmod_overlay_run,
+                        reduce_bin=reduce_bin,
+                        sim_root=sim_root,
+                        timeout_s=timeout_s,
+                    )
+                )
+    _assert_unique_nonoverlapping_tasks(tasks)
+    return tasks
+
+
 def build_official_mc24_e_tasks(
     *,
     results_root: Path,
@@ -641,7 +782,9 @@ def task_complete(task: dict[str, Any]) -> bool:
     except Exception:
         return False
     compact_name = task.get("compact_filename") or (
-        "compact.root" if task.get("mode") == "mc24_mu_refresh" else "official_e_compact.root"
+        "compact.root"
+        if task.get("mode") in ("mc24_mu_refresh", "mc24_mu_merge")
+        else "official_e_compact.root"
     )
     expected = task.get("expected_outputs") or [str(s_p), str(out_dir / compact_name)]
     return all(Path(p).is_file() and Path(p).stat().st_size > 0 for p in expected)
@@ -670,16 +813,42 @@ def freeze_worker_assets(
     overlay_run: Path,
     reduce_bin_src: Path,
     allow_unbuilt: bool,
+    is_merge_batch: bool = False,
+    unmod_overlay_run: Path | None = None,
 ) -> dict[str, Path]:
     """Verify required builds and atomically freeze stage16_official_reduce binary into EOS."""
     checks: list[tuple[Path, str]] = [(Path(LCG_SETUP), "LCG_107 setup.sh")]
     if "official_master" in builds_used:
         checks.append((base_calypso_run / "setup.sh", "official_master base_9efc808c setup.sh"))
-    if any(b in builds_used for b in ("s16_unrot", "s16_rot")):
+    uses_s16 = any(b in builds_used for b in ("s16_unrot", "s16_rot"))
+    uses_unmod = any(b in builds_used for b in ("s16_unrot_unmod_merge", "s16_rot_unmod_merge"))
+    if uses_s16 or uses_unmod:
         checks.append((tier3_calypso_run / "setup.sh", "Tier-3 Calypso setup.sh"))
         if stage15_overlay_run is not None:
             checks.append((stage15_overlay_run / "setup.sh", "Stage 15 overlay setup.sh"))
-        checks.append((overlay_run / "setup.sh", "Stage 16 KF-fix overlay setup.sh"))
+    if uses_s16:
+        ov_label = (
+            "Stage 16 merge-fix overlay setup.sh"
+            if is_merge_batch
+            else "Stage 16 KF-fix overlay setup.sh"
+        )
+        checks.append((overlay_run / "setup.sh", ov_label))
+        if is_merge_batch:
+            checks.append(
+                (
+                    overlay_run / "lib" / "libTrkAlgorithms.so",
+                    "Stage 16 merge-fix overlay libTrkAlgorithms.so",
+                )
+            )
+    if uses_unmod:
+        if unmod_overlay_run is None:
+            raise ValueError("unmod_overlay_run is required when *_unmod_merge builds are used")
+        checks.append((unmod_overlay_run / "setup.sh", "Stage 16 unmodified-merge overlay setup.sh"))
+        unmod_trk_so = unmod_overlay_run / "lib" / "libTrkAlgorithms.so"
+        if unmod_trk_so.is_file():
+            raise RuntimeError(
+                f"unmod_overlay_run unexpectedly contains libTrkAlgorithms.so: {unmod_trk_so}"
+            )
 
     for req_file, label in checks:
         if not req_file.is_file():
@@ -818,17 +987,21 @@ def build_wrapup_shell_script(
     mc24_e_dir: Path,
     mc22_e_dir: Path,
     skip_figures: bool,
+    mc24_mu_merge_dir: Path | None = None,
+    wrapup_tag: str = "",
 ) -> str:
     """Render 8-core SSD-staged LCG_107 Stage 16 matrix wrapup script.
 
-    Stages repo scripts, faser-mpl-style/src, and all available shard trees onto local SSD
+    Stages repo scripts, faser-mpl-style/src, and available shard trees onto local SSD
     scratch BEFORE sourcing LCG_107, then invokes `analysis/stage16_matrix_analyze.py` and
     `analysis/stage16_matrix_figures.py` with atomic EOS publication.
     """
     q = shlex.quote
     analysis_dir = results_root / "analysis"
     figures_dir = results_root / "figures"
-    status_json = results_root / "wrapup_status.json"
+    status_name = f"wrapup_status_{wrapup_tag}.json" if wrapup_tag else "wrapup_status.json"
+    status_json = results_root / status_name
+    eff_mc24_mu_merge_dir = mc24_mu_merge_dir or (results_root / "mc24_mu_merge" / "shards")
 
     lines = [
         "#!/usr/bin/env bash",
@@ -859,6 +1032,7 @@ def build_wrapup_shell_script(
         f"FASER_MPL_STYLE_SRC={q(str(FASER_MPL_STYLE_SRC))}",
         f"RESULTS_ROOT={q(str(results_root))}",
         f"WRAPUP_DATASET={q(str(wrapup_dataset))}",
+        f"WRAPUP_TAG={q(str(wrapup_tag))}",
         f"ANALYSIS_DIR={q(str(analysis_dir))}",
         f"FIGURES_DIR={q(str(figures_dir))}",
         f"ANALYZE_SCRIPT={q(str(analyze_script))}",
@@ -869,6 +1043,7 @@ def build_wrapup_shell_script(
         f"GUN_E_4ST_CANARY_DIR={q(str(gun_e_4st_canary_dir))}",
         f"MC24_MU_FROZEN_DIR={q(str(mc24_mu_frozen_dir))}",
         f"MC24_MU_REFRESH_DIR={q(str(mc24_mu_refresh_dir))}",
+        f"MC24_MU_MERGE_DIR={q(str(eff_mc24_mu_merge_dir))}",
         f"MC24_E_DIR={q(str(mc24_e_dir))}",
         f"MC22_E_DIR={q(str(mc22_e_dir))}",
         f"STATUS_JSON={q(str(status_json))}",
@@ -928,7 +1103,8 @@ def build_wrapup_shell_script(
         "stage_shards_if_present() {",
         '    local src_dir="$1"',
         '    local dst_dir="$2"',
-        '    if [[ -n "$src_dir" && -d "$src_dir" ]]; then',
+        '    if [[ -n "$src_dir" && -d "$src_dir" ]] && \\',
+        '       [[ -n "$(find "$src_dir" -maxdepth 2 -type f -name \'*.root\' -size +0c -print -quit 2>/dev/null)" ]]; then',
         '        stage_dir_tree "$src_dir" "$dst_dir"',
         "        return 0",
         "    fi",
@@ -1005,36 +1181,52 @@ def build_wrapup_shell_script(
         "fi",
         "",
         'LOCAL_GUN_MU_3ST=""',
-        'if stage_shards_if_present "$GUN_MU_3ST_DIR" "${LOCAL_SHARDS}/gun_mu_3st"; then',
-        '    LOCAL_GUN_MU_3ST="${LOCAL_SHARDS}/gun_mu_3st"',
-        "fi",
         'LOCAL_GUN_MU_4ST=""',
-        'if stage_shards_if_present "$GUN_MU_4ST_DIR" "${LOCAL_SHARDS}/gun_mu_4st"; then',
-        '    LOCAL_GUN_MU_4ST="${LOCAL_SHARDS}/gun_mu_4st"',
-        "fi",
         'LOCAL_GUN_E_3ST=""',
-        'if stage_shards_if_present "$GUN_E_3ST_DIR" "${LOCAL_SHARDS}/gun_e_3st"; then',
-        '    LOCAL_GUN_E_3ST="${LOCAL_SHARDS}/gun_e_3st"',
-        "fi",
         'LOCAL_GUN_E_4ST_CANARY=""',
-        'if stage_4st_e_canary_if_present "$GUN_E_4ST_CANARY_DIR" "${LOCAL_SHARDS}/gun_e_4st_canary"; then',
-        '    LOCAL_GUN_E_4ST_CANARY="${LOCAL_SHARDS}/gun_e_4st_canary"',
-        "fi",
         'LOCAL_MC24_MU_FROZEN=""',
-        'if stage_shards_if_present "$MC24_MU_FROZEN_DIR" "${LOCAL_SHARDS}/mc24_mu_frozen"; then',
-        '    LOCAL_MC24_MU_FROZEN="${LOCAL_SHARDS}/mc24_mu_frozen"',
-        "fi",
         'LOCAL_MC24_MU_REFRESH=""',
-        'if stage_shards_if_present "$MC24_MU_REFRESH_DIR" "${LOCAL_SHARDS}/mc24_mu_refresh"; then',
-        '    LOCAL_MC24_MU_REFRESH="${LOCAL_SHARDS}/mc24_mu_refresh"',
-        "fi",
+        'LOCAL_MC24_MU_MERGE=""',
         'LOCAL_MC24_E=""',
-        'if stage_shards_if_present "$MC24_E_DIR" "${LOCAL_SHARDS}/official_mc24_e"; then',
-        '    LOCAL_MC24_E="${LOCAL_SHARDS}/official_mc24_e"',
-        "fi",
         'LOCAL_MC22_E=""',
-        'if stage_shards_if_present "$MC22_E_DIR" "${LOCAL_SHARDS}/official_mc22_e"; then',
-        '    LOCAL_MC22_E="${LOCAL_SHARDS}/official_mc22_e"',
+        'if [[ "$WRAPUP_DATASET" == "mc24_muon_eloss" ]]; then',
+        '    if stage_shards_if_present "$MC24_MU_FROZEN_DIR" "${LOCAL_SHARDS}/mc24_mu_frozen"; then',
+        '        LOCAL_MC24_MU_FROZEN="${LOCAL_SHARDS}/mc24_mu_frozen"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_MU_REFRESH_DIR" "${LOCAL_SHARDS}/mc24_mu_refresh"; then',
+        '        LOCAL_MC24_MU_REFRESH="${LOCAL_SHARDS}/mc24_mu_refresh"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_MU_MERGE_DIR" "${LOCAL_SHARDS}/mc24_mu_merge"; then',
+        '        LOCAL_MC24_MU_MERGE="${LOCAL_SHARDS}/mc24_mu_merge"',
+        "    fi",
+        "else",
+        '    if stage_shards_if_present "$GUN_MU_3ST_DIR" "${LOCAL_SHARDS}/gun_mu_3st"; then',
+        '        LOCAL_GUN_MU_3ST="${LOCAL_SHARDS}/gun_mu_3st"',
+        "    fi",
+        '    if stage_shards_if_present "$GUN_MU_4ST_DIR" "${LOCAL_SHARDS}/gun_mu_4st"; then',
+        '        LOCAL_GUN_MU_4ST="${LOCAL_SHARDS}/gun_mu_4st"',
+        "    fi",
+        '    if stage_shards_if_present "$GUN_E_3ST_DIR" "${LOCAL_SHARDS}/gun_e_3st"; then',
+        '        LOCAL_GUN_E_3ST="${LOCAL_SHARDS}/gun_e_3st"',
+        "    fi",
+        '    if stage_4st_e_canary_if_present "$GUN_E_4ST_CANARY_DIR" "${LOCAL_SHARDS}/gun_e_4st_canary"; then',
+        '        LOCAL_GUN_E_4ST_CANARY="${LOCAL_SHARDS}/gun_e_4st_canary"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_MU_FROZEN_DIR" "${LOCAL_SHARDS}/mc24_mu_frozen"; then',
+        '        LOCAL_MC24_MU_FROZEN="${LOCAL_SHARDS}/mc24_mu_frozen"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_MU_REFRESH_DIR" "${LOCAL_SHARDS}/mc24_mu_refresh"; then',
+        '        LOCAL_MC24_MU_REFRESH="${LOCAL_SHARDS}/mc24_mu_refresh"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_MU_MERGE_DIR" "${LOCAL_SHARDS}/mc24_mu_merge"; then',
+        '        LOCAL_MC24_MU_MERGE="${LOCAL_SHARDS}/mc24_mu_merge"',
+        "    fi",
+        '    if stage_shards_if_present "$MC24_E_DIR" "${LOCAL_SHARDS}/official_mc24_e"; then',
+        '        LOCAL_MC24_E="${LOCAL_SHARDS}/official_mc24_e"',
+        "    fi",
+        '    if stage_shards_if_present "$MC22_E_DIR" "${LOCAL_SHARDS}/official_mc22_e"; then',
+        '        LOCAL_MC22_E="${LOCAL_SHARDS}/official_mc22_e"',
+        "    fi",
         "fi",
         "",
         "WALL_STAGE=$(($(date +%s) - T_STAGE_0))",
@@ -1075,6 +1267,7 @@ def build_wrapup_shell_script(
         '[[ -n "$LOCAL_GUN_E_4ST_CANARY" ]] && ANALYZE_CMD+=(--gun-e-4st-canary-dir "$LOCAL_GUN_E_4ST_CANARY")',
         '[[ -n "$LOCAL_MC24_MU_FROZEN" ]] && ANALYZE_CMD+=(--mc24-mu-frozen-dir "$LOCAL_MC24_MU_FROZEN")',
         '[[ -n "$LOCAL_MC24_MU_REFRESH" ]] && ANALYZE_CMD+=(--mc24-mu-refresh-dir "$LOCAL_MC24_MU_REFRESH")',
+        '[[ -n "$LOCAL_MC24_MU_MERGE" ]] && ANALYZE_CMD+=(--mc24-mu-merge-dir "$LOCAL_MC24_MU_MERGE")',
         '[[ -n "$LOCAL_MC24_E" ]] && ANALYZE_CMD+=(--mc24-e-dir "$LOCAL_MC24_E")',
         '[[ -n "$LOCAL_MC22_E" ]] && ANALYZE_CMD+=(--mc22-e-dir "$LOCAL_MC22_E")',
         "",
@@ -1085,18 +1278,32 @@ def build_wrapup_shell_script(
         '    "${ANALYZE_CMD[@]}"',
         "fi",
         "WALL_ANALYZE=$(($(date +%s) - TS1))",
-        'publish_dir_atomic "$LOCAL_OUT_ANALYSIS" "$ANALYSIS_DIR"',
+        'if [[ "$WRAPUP_DATASET" == "mc24_muon_eloss" ]]; then',
+        '    publish_dir_atomic "$LOCAL_OUT_ANALYSIS/mc24_muon_eloss" "$ANALYSIS_DIR/mc24_muon_eloss"',
+        "else",
+        '    publish_dir_atomic "$LOCAL_OUT_ANALYSIS" "$ANALYSIS_DIR"',
+        "fi",
         "",
-        'LOCAL_SUMMARY_JSON=$(python3 - "$LOCAL_OUT_ANALYSIS" <<\'PY\'',
+        'LOCAL_SUMMARY_JSON=$(python3 - "$LOCAL_OUT_ANALYSIS" "$WRAPUP_DATASET" <<\'PY\'',
         "import sys",
         "from pathlib import Path",
         "d = Path(sys.argv[1])",
-        "for name in ('stage16_matrix_summary.json', 'stage16_dataset_summary.json'):",
-        "    p = d / name",
+        "ds = sys.argv[2]",
+        "if ds == 'mc24_muon_eloss':",
+        "    p = d / 'mc24_muon_eloss' / 'stage16_dataset_summary.json'",
+        "    if not (p.is_file() and p.stat().st_size > 0):",
+        "        raise SystemExit(f'ERROR: Missing mc24_muon_eloss summary JSON at {p}')",
+        "    print(p)",
+        "    sys.exit(0)",
+        "for p in (",
+        "    d / 'stage16_matrix_summary.json',",
+        "    d / ds / 'stage16_dataset_summary.json',",
+        "    d / 'stage16_dataset_summary.json',",
+        "):",
         "    if p.is_file() and p.stat().st_size > 0:",
         "        print(p)",
         "        sys.exit(0)",
-        "cands = sorted(p for p in d.glob('*summary*.json') if p.stat().st_size > 0)",
+        "cands = sorted(p for p in d.rglob('*summary*.json') if p.stat().st_size > 0)",
         "if not cands:",
         "    raise SystemExit(f'ERROR: No summary JSON produced in {d}')",
         "print(cands[0])",
@@ -1105,16 +1312,25 @@ def build_wrapup_shell_script(
         "",
         "WALL_FIGURES=0",
         'if [[ "$SKIP_FIGURES" != "1" ]]; then',
-        '    if [[ "$(basename "$LOCAL_SUMMARY_JSON")" == "stage16_matrix_summary.json" ]]; then',
-        '        FIGURES_INPUT_FLAG="--matrix-json"',
+        '    if [[ "$WRAPUP_DATASET" == "mc24_muon_eloss" ]]; then',
+        "        FIGURES_CMD=(",
+        '            python3 "$LOCAL_FIGURES_SCRIPT"',
+        '            --dataset-json "$LOCAL_OUT_ANALYSIS/mc24_muon_eloss/stage16_dataset_summary.json"',
+        '            --output-dir "$LOCAL_OUT_FIGURES"',
+        "            --all-directions",
+        "        )",
         "    else",
-        '        FIGURES_INPUT_FLAG="--dataset-json"',
+        '        if [[ "$(basename "$LOCAL_SUMMARY_JSON")" == "stage16_matrix_summary.json" ]]; then',
+        '            FIGURES_INPUT_FLAG="--matrix-json"',
+        "        else",
+        '            FIGURES_INPUT_FLAG="--dataset-json"',
+        "        fi",
+        "        FIGURES_CMD=(",
+        '            python3 "$LOCAL_FIGURES_SCRIPT"',
+        '            "$FIGURES_INPUT_FLAG" "$LOCAL_SUMMARY_JSON"',
+        '            --output-dir "$LOCAL_OUT_FIGURES"',
+        "        )",
         "    fi",
-        "    FIGURES_CMD=(",
-        '        python3 "$LOCAL_FIGURES_SCRIPT"',
-        '        "$FIGURES_INPUT_FLAG" "$LOCAL_SUMMARY_JSON"',
-        '        --output-dir "$LOCAL_OUT_FIGURES"',
-        "    )",
         "    TS2=$(date +%s)",
         '    if [[ -x /usr/bin/time ]]; then',
         '        /usr/bin/time -v -o "$FIGURES_TIME_FILE" "${FIGURES_CMD[@]}"',
@@ -1168,7 +1384,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=(
             "HTCondor Submitter for Stage 16 Official MC Pipelines & 8-Core Wrapup "
             "(official_canary: 4 jobs, mc24_mu_refresh: 100 jobs, official_mc24_e: 130 jobs, "
-            "official_mc22_e: 32 jobs, wrapup: 1 x 8-core job)."
+            "official_mc22_e: 32 jobs, mc24_mu_merge_canary: 2 jobs, mc24_mu_merge: 100 jobs, "
+            "wrapup: 1 x 8-core job)."
         )
     )
     parser.add_argument(
@@ -1179,16 +1396,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "mc24_mu_refresh",
             "official_mc24_e",
             "official_mc22_e",
+            "mc24_mu_merge_canary",
+            "mc24_mu_merge",
             "wrapup",
         ],
         help="Batch to prepare/submit.",
     )
     parser.add_argument(
         "--builds",
-        default=",".join(DEFAULT_MU_REFRESH_BUILDS),
+        default=None,
         help=(
-            "Comma-separated builds for mc24_mu_refresh (and 100047 in official_canary). "
-            "Default: 's16_unrot,s16_rot'; pass 's16_unrot' if rotated is invariant."
+            "Optional comma-separated build override. Defaults: 's16_unrot,s16_rot' for "
+            "mc24_mu_refresh (and 100047 in official_canary); 'official_master,s16_unrot,s16_rot' "
+            "for mc24_mu_merge; 5-build fixed+unmod set for mc24_mu_merge_canary."
         ),
     )
     parser.add_argument(
@@ -1240,7 +1460,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             "Number of distinct EL9 bigbird schedds to spread across "
-            "(default: 4 for mc24_mu_refresh/official_mc24_e, 2 for official_mc22_e, 1 for canary/wrapup)."
+            "(default: 4 for mc24_mu_refresh/mc24_mu_merge/official_mc24_e, "
+            "2 for official_mc22_e, 1 for canary/wrapup)."
         ),
     )
     parser.add_argument(
@@ -1267,6 +1488,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional intermediate Stage 15 overlay run dir if exp_stage16_kf_fix chains over it.",
     )
     parser.add_argument("--overlay-run", type=Path, default=STAGE16_OVERLAY_RUN_DEFAULT)
+    parser.add_argument(
+        "--merge-overlay-run",
+        type=Path,
+        default=STAGE16_MERGE_OVERLAY_RUN_DEFAULT,
+        help="Stage 16 MergeTracksAlg-fix overlay run dir for mc24_mu_merge/mc24_mu_merge_canary.",
+    )
     parser.add_argument("--sim-root", type=Path, default=SIM_EOS_ROOT_DEFAULT)
     parser.add_argument("--n-subchunks", type=int, default=DEFAULT_SUBCHUNKS)
     parser.add_argument("--timeout-s", type=int, default=0)
@@ -1279,11 +1506,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "all",
             "private_muon",
             "mc24_muon",
+            "mc24_muon_eloss",
             "private_electron",
             "official_mc24_electron",
             "official_mc22_100020_electron",
         ],
         help="Dataset flag passed to analysis/stage16_matrix_analyze.py in wrapup (default: all).",
+    )
+    parser.add_argument(
+        "--wrapup-tag",
+        default="",
+        help=(
+            "Optional tag isolating AFS wrapup_<tag>/, wrapup_status_<tag>.json, and "
+            "condor_manifest_wrapup_<tag>.json when set."
+        ),
     )
     parser.add_argument("--analyze-script", type=Path, default=ANALYZE_SCRIPT_DEFAULT)
     parser.add_argument("--figures-script", type=Path, default=FIGURES_SCRIPT_DEFAULT)
@@ -1297,6 +1533,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=STAGE15_MC24_FROZEN_SHARDS_DEFAULT,
     )
     parser.add_argument("--mc24-mu-refresh-dir", type=Path, default=None)
+    parser.add_argument(
+        "--mc24-mu-merge-dir",
+        type=Path,
+        default=None,
+        help="MC24 muon merge shards directory (default: <results_root>/mc24_mu_merge/shards).",
+    )
     parser.add_argument("--mc24-e-dir", type=Path, default=None)
     parser.add_argument("--mc22-e-dir", type=Path, default=None)
     parser.add_argument("--skip-figures", action="store_true")
@@ -1321,7 +1563,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.batch == "wrapup" and args.retry_missing:
         parser.error("--retry-missing applies to worker batches, not wrapup")
 
-    mu_refresh_builds = parse_builds_csv(args.builds)
+    wrapup_tag = args.wrapup_tag.strip()
+    if wrapup_tag and (
+        not re.fullmatch(r"[A-Za-z0-9._-]+", wrapup_tag)
+        or ".." in wrapup_tag
+        or wrapup_tag == "."
+    ):
+        parser.error(
+            f"Invalid --wrapup-tag {wrapup_tag!r}: must match ^[A-Za-z0-9._-]+$ without '..'"
+        )
+
+    if args.batch in ("mc24_mu_merge_canary", "mc24_mu_merge"):
+        if args.builds is not None:
+            merge_builds = parse_builds_csv(args.builds, allowed_builds=MERGE_VALID_BUILD_NAMES)
+        elif args.batch == "mc24_mu_merge_canary":
+            merge_builds = list(MERGE_CANARY_BUILDS)
+        else:
+            merge_builds = list(DEFAULT_MU_MERGE_BUILDS)
+        mu_refresh_builds = list(DEFAULT_MU_REFRESH_BUILDS)
+    else:
+        mu_refresh_builds = (
+            parse_builds_csv(args.builds)
+            if args.builds is not None
+            else list(DEFAULT_MU_REFRESH_BUILDS)
+        )
+        merge_builds = list(DEFAULT_MU_MERGE_BUILDS)
 
     results_root: Path = args.results_root
     afs_root: Path = args.afs_submit_root
@@ -1338,6 +1604,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gun_e_4st_canary_dir = args.gun_e_4st_canary_dir or (results_root / "gun" / "gun_canary" / "shards")
         mc24_mu_frozen_dir = args.mc24_mu_frozen_dir
         mc24_mu_refresh_dir = args.mc24_mu_refresh_dir or (results_root / "mc24_mu_refresh" / "shards")
+        mc24_mu_merge_dir = args.mc24_mu_merge_dir or (results_root / "mc24_mu_merge" / "shards")
         mc24_e_dir = args.mc24_e_dir or (results_root / "official_mc24_e" / "shards")
         mc22_e_dir = args.mc22_e_dir or (results_root / "official_mc22_e" / "shards")
 
@@ -1359,17 +1626,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 raise FileNotFoundError("Missing wrapup input(s): " + ", ".join(missing))
 
+        wrapup_suffix = f"_s16_wrapup_{wrapup_tag}" if wrapup_tag else "_s16_wrapup"
         schedd_info = query_best_schedd(
             results_root,
             exclude_schedds=args.exclude_schedd,
-            suffix="_s16_wrapup",
+            suffix=wrapup_suffix,
             requested_schedd=args.schedd,
         )
         schedd = schedd_info["schedd"]
         if is_hard_excluded_schedd(schedd):
             raise RuntimeError(f"Refusing HARD EXCLUDED schedd: {schedd}")
 
-        sub_dir = afs_root / "wrapup"
+        sub_dir = afs_root / (f"wrapup_{wrapup_tag}" if wrapup_tag else "wrapup")
         logs_dir = sub_dir / "logs"
         sub_dir.mkdir(parents=True, exist_ok=True)
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1387,13 +1655,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             gun_e_4st_canary_dir=gun_e_4st_canary_dir,
             mc24_mu_frozen_dir=mc24_mu_frozen_dir,
             mc24_mu_refresh_dir=mc24_mu_refresh_dir,
+            mc24_mu_merge_dir=mc24_mu_merge_dir,
             mc24_e_dir=mc24_e_dir,
             mc22_e_dir=mc22_e_dir,
             skip_figures=bool(args.skip_figures),
+            wrapup_tag=wrapup_tag,
         )
         wrapper.write_text(wrapper_text, encoding="utf-8")
         wrapper.chmod(0o755)
 
+        stage_label = f"Stage16_Matrix_Wrapup_{wrapup_tag}" if wrapup_tag else "Stage16_Matrix_Wrapup"
         sub_file = sub_dir / "stage16_matrix_wrapup.sub"
         sub_content = (
             f"universe = vanilla\n"
@@ -1404,7 +1675,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"request_disk = {WRAPUP_DISK_GB}GB\n"
             f'+WantOS = "el9"\n'
             f'+JobFlavour = "{WRAPUP_FLAVOUR}"\n'
-            f'+GeoRotationStage = "Stage16_Matrix_Wrapup"\n'
+            f'+GeoRotationStage = "{stage_label}"\n'
             f"getenv = False\n"
             f"should_transfer_files = NO\n"
             f'environment = "CCACHE_DISABLE=1 HOME={Path.home()}"\n'
@@ -1436,6 +1707,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage": "stage16_official",
             "batch": "wrapup",
             "wrapup_dataset": args.wrapup_dataset,
+            "wrapup_tag": wrapup_tag,
             "mode": "submit" if args.submit else "dry_run",
             "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "query_timestamp_utc": schedd_info["query_timestamp_utc"],
@@ -1447,6 +1719,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "gun_e_4st_canary": str(gun_e_4st_canary_dir),
                 "mc24_mu_frozen": str(mc24_mu_frozen_dir),
                 "mc24_mu_refresh": str(mc24_mu_refresh_dir),
+                "mc24_mu_merge": str(mc24_mu_merge_dir),
                 "official_mc24_e": str(mc24_e_dir),
                 "official_mc22_e": str(mc22_e_dir),
             },
@@ -1468,14 +1741,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cluster_id": cluster_id,
             "cluster_stdout": cluster_stdout,
         }
-        atomic_write_json(results_root / "condor_manifest_wrapup.json", manifest)
+        wrapup_manifest_name = (
+            f"condor_manifest_wrapup_{wrapup_tag}.json"
+            if wrapup_tag
+            else "condor_manifest_wrapup.json"
+        )
+        atomic_write_json(results_root / wrapup_manifest_name, manifest)
         print(json.dumps(manifest, indent=2))
         return 0
 
     # ------------------------------------------------------------------
-    # Worker Batches (4-core, 8000 MB, 24 GB, longlunch)
+    # Worker Batches (4-core, 8000 MB, 24 GB)
     # ------------------------------------------------------------------
     flavour = WORKER_FLAVOUR
+    is_merge_batch = args.batch in ("mc24_mu_merge_canary", "mc24_mu_merge")
+    effective_overlay_run: Path = args.merge_overlay_run if is_merge_batch else args.overlay_run
+    effective_unmod_overlay_run: Path | None = None
+
     if args.batch == "official_canary":
         batch_id = "S16-OFFICIAL-CANARY"
         default_n_schedds = 1
@@ -1506,6 +1788,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             tier3_calypso_run=args.tier3_calypso_run,
             stage15_overlay_run=args.stage15_overlay_run,
             overlay_run=args.overlay_run,
+            reduce_bin=args.reduce_bin,
+            sim_root=args.sim_root,
+            n_subchunks=args.n_subchunks,
+            timeout_s=args.timeout_s,
+        )
+    elif args.batch == "mc24_mu_merge_canary":
+        batch_id = "S16-MC24-MU-MERGE-CANARY"
+        flavour = MERGE_WORKER_FLAVOUR
+        default_n_schedds = 1
+        builds_used = list(merge_builds)
+        effective_unmod_overlay_run = args.overlay_run
+        btasks = build_mc24_mu_merge_canary_tasks(
+            results_root=results_root,
+            builds=merge_builds,
+            base_calypso_run=args.base_calypso_run,
+            tier3_calypso_run=args.tier3_calypso_run,
+            stage15_overlay_run=args.stage15_overlay_run,
+            merge_overlay_run=args.merge_overlay_run,
+            unmod_overlay_run=args.overlay_run,
+            reduce_bin=args.reduce_bin,
+            sim_root=args.sim_root,
+            n_subchunks=args.n_subchunks,
+            timeout_s=args.timeout_s,
+        )
+    elif args.batch == "mc24_mu_merge":
+        batch_id = "S16-MC24-MU-MERGE"
+        flavour = MERGE_WORKER_FLAVOUR
+        default_n_schedds = 4
+        builds_used = list(merge_builds)
+        if any(b.endswith("_unmod_merge") for b in builds_used):
+            effective_unmod_overlay_run = args.overlay_run
+        btasks = build_mc24_mu_merge_tasks(
+            results_root=results_root,
+            builds=merge_builds,
+            base_calypso_run=args.base_calypso_run,
+            tier3_calypso_run=args.tier3_calypso_run,
+            stage15_overlay_run=args.stage15_overlay_run,
+            merge_overlay_run=args.merge_overlay_run,
+            unmod_overlay_run=effective_unmod_overlay_run,
             reduce_bin=args.reduce_bin,
             sim_root=args.sim_root,
             n_subchunks=args.n_subchunks,
@@ -1553,9 +1874,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_calypso_run=args.base_calypso_run,
         tier3_calypso_run=args.tier3_calypso_run,
         stage15_overlay_run=args.stage15_overlay_run,
-        overlay_run=args.overlay_run,
+        overlay_run=effective_overlay_run,
         reduce_bin_src=args.reduce_bin,
         allow_unbuilt=bool(args.allow_unbuilt),
+        is_merge_batch=is_merge_batch,
+        unmod_overlay_run=effective_unmod_overlay_run,
     )
     for t in btasks:
         t["reduce_bin"] = str(assets["reduce_bin"])
@@ -1584,7 +1907,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 updated["stage15_overlay_run"] = (
                     str(args.stage15_overlay_run) if args.stage15_overlay_run else ""
                 )
-                updated["overlay_run"] = str(args.overlay_run)
+                updated["overlay_run"] = str(effective_overlay_run)
+                if effective_unmod_overlay_run is not None:
+                    updated["unmod_overlay_run"] = str(effective_unmod_overlay_run)
                 if args.timeout_s > 0:
                     updated["timeout_s"] = int(args.timeout_s)
                 missing_tasks.append(updated)
@@ -1698,7 +2023,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "base_calypso_git_sha": BASE_CALYPSO_GIT_SHA,
         "tier3_calypso_run": str(args.tier3_calypso_run),
         "stage15_overlay_run": str(args.stage15_overlay_run) if args.stage15_overlay_run else "",
-        "overlay_run": str(args.overlay_run),
+        "overlay_run": str(effective_overlay_run),
+        "unmod_overlay_run": str(effective_unmod_overlay_run) if effective_unmod_overlay_run else "",
         "results_root": str(results_root),
         "afs_submit_root": str(afs_root),
         "frozen_assets": {k: str(v) for k, v in assets.items()},

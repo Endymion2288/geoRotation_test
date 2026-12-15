@@ -1,0 +1,1219 @@
+diff --git a/Tracking/TrkAlgorithms/CMakeLists.txt b/Tracking/TrkAlgorithms/CMakeLists.txt
+index 001951b9..65cb738f 100644
+--- a/Tracking/TrkAlgorithms/CMakeLists.txt
++++ b/Tracking/TrkAlgorithms/CMakeLists.txt
+@@ -12,3 +12,9 @@ atlas_add_component(TrkAlgorithms
+ )
+ 
+ atlas_install_python_modules( python/*.py )
++
++atlas_add_test( MergeTracksAlg_test
++    SOURCES test/MergeTracksAlg_test.cxx
++    LINK_LIBRARIES TrkTrack TrkParameters TrackerRIO_OnTrack Identifier
++    POST_EXEC_SCRIPT nopost.sh
++)
+diff --git a/Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx b/Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx
+index 82aa4820..2a0eb457 100644
+--- a/Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx
++++ b/Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx
+@@ -1,13 +1,7 @@
+ #include "MergeTracksAlg.h"
+-
+-#include <vector>
+-
+-// //For the id helper
+-// #include "Identifier/Identifier.h"
+-// #include "TrackerIdentifier/FaserSCT_ID.h"
++#include "MergeTracksHelpers.h"
+ 
+ #include "StoreGate/ReadHandle.h"
+-#include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h" //For computing number of shared hits
+ 
+ MergeTracksAlg::MergeTracksAlg(
+     const std::string &name, ISvcLocator *pSvcLocator)
+@@ -65,263 +59,13 @@ StatusCode MergeTracksAlg::finalize() {
+ 
+ std::unique_ptr<TrackCollection> MergeTracksAlg::mergeMethodGreatestMeasurements(SG::ReadHandle<TrackCollection> forwardTracks, SG::ReadHandle<TrackCollection> backwardTracks)
+ {
+-    //Now the read handle is a pointer to a vector of tracks
+-    //Let't put them into a common list and sort that list
+-    std::list<Trk::Track> allTracks;
+-
+-    for (const Trk::Track* tracks : *(forwardTracks))
+-    {
+-        Trk::Track copy = *tracks;
+-        allTracks.push_back(copy);
+-    }
+-
+-    for (const Trk::Track* tracks : *(backwardTracks))
+-    {
+-        Trk::Track copy = *tracks;
+-
+-        //Tracks keeps track of which fit method was used to create it
+-        //however for FASER only Kalman Filter is used. Instead I will
+-        //set the backward tracking to Unknown to keep them distinct from
+-        //the forward tracking tracks. I will be used in NtupleDumper to 
+-        //store whether a track is forward or backward in the ntuple 
+-        Trk::TrackInfo copyInfo = copy.info();
+-        copyInfo.setTrackFitter(Trk::TrackInfo::TrackFitter::Unknown);
+-        copy.setInfo(copyInfo);
+-
+-        allTracks.push_back(copy);
+-    }
+-
+-    //Now that all the tracks are in a common list we can sort them
+-    //first by greatest number of measurements 
+-    //Then by lowest chi squared for a tie breaker
+-    allTracks.sort([](const Trk::Track &left, const Trk::Track &right) {
+-        uint leftMeasurements = left.measurementsOnTrack()->size();
+-        uint rightMeasurements = right.measurementsOnTrack()->size();
+-        double leftChi2PerDof = left.fitQuality()->chiSquared() / left.fitQuality()->numberDoF();
+-        double rightChi2PerDof = right.fitQuality()->chiSquared() / right.fitQuality()->numberDoF();
+-
+-        if (leftMeasurements > rightMeasurements) return true;
+-        if (leftMeasurements < rightMeasurements) return false;
+-        if (leftChi2PerDof < rightChi2PerDof) return true;
+-        else return false;
+-    });
+-
+-    //Finally we load the tracks into an output container in the order sorted
+-    //Each time we had a track to the output we will remove all tracks that
+-    //shares more than 6 measurements with the one added. 
+-    std::unique_ptr<TrackCollection> mergeTracks = std::make_unique<TrackCollection>();
+-    //We will iterate until all tracks have been removed
+-    //either because they were added to the ouput or because they shared 
+-    //too many measurement with a track that was added before them
+-    while (!allTracks.empty())
+-    {
+-        std::unique_ptr<Trk::Track> selectedTrack = std::make_unique<Trk::Track>(allTracks.front());
+-
+-        //Where a track selected let's remove apporiate tracks from allTracks
+-        //starting with the one we just selected
+-        allTracks.pop_front(); 
+-
+-        //next we will need to compute the number of shared hits of an given track
+-        //with the selected track. In preparation for that let's constuct a list of
+-        //identifiers corresponding to each hits on the selected track
+-        std::list<Identifier> selectedIds;
+-        for (const auto &selectedMeasurement : *(selectedTrack->measurementsOnTrack()))
+-        {
+-            //To extract the identifier for this given measurement it is useful first 
+-            //convert the measurement into a cluster, if possible (null check in case it isn't possible)
+-            const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(selectedMeasurement);
+-            if (cluster != nullptr)
+-            {
+-                //now we can extract the identifier from the cluster and add it
+-                //to the list
+-                Identifier selectedId = cluster->identify();
+-                selectedIds.push_back(selectedId);
+-            }
+-        }
+-
+-        //now remove all track with more than 6 shared measurements
+-        //capture this for access to m_sctHelper
+-        //and selectedIds to access the identifiers for the selected track
+-        allTracks.remove_if([this, &selectedIds](const Trk::Track &track){
+-            uint numberOfSharedHits = 0; //A counter for counting the number shared hits
+-
+-            //To determined the number of shared hits will iterate through each
+-            //hits on this track and get the identifier (as we did for the selected
+-            //track) and data to identify where the measurement was made (station, layer, side, strip)
+-            for (const auto &measurement : *(track.measurementsOnTrack()))
+-            {
+-                //
+-                const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+-                if (cluster != nullptr)
+-                {
+-                    Identifier id = cluster->identify();
+-                    int station = m_sctHelper->station(id);
+-                    int layer = m_sctHelper->layer(id);
+-                    int side = m_sctHelper->side(id);
+-                    int stripNumber = m_sctHelper->strip(id);
+-
+-                    //With the data for this hit let's compare it to each of the hits
+-                    //on the selected track to see if it matches any of them
+-                    for (auto &selectedId : selectedIds)
+-                    {
+-                        int selectedStation = m_sctHelper->station(selectedId);
+-                        int selectedLayer = m_sctHelper->layer(selectedId);
+-                        int selectedSide = m_sctHelper->side(selectedId);
+-                        int selectedStripNumber = m_sctHelper->strip(selectedId);
+-
+-                        if (station == selectedStation && layer == selectedLayer &&
+-                            side == selectedSide && stripNumber == selectedStripNumber)
+-                        {
+-                            numberOfSharedHits++;
+-
+-                            //If we found a matching hit then we are done here
+-                            if (numberOfSharedHits > 6)
+-                            {
+-                                //If you already found more than 6 shared hits
+-                                //then there is no need to continue looking
+-                                return true;
+-                            }
+-                            else
+-                            {
+-                                //If this hit matches but we haven't found more than
+-                                //6 shared hits yet, we can't remove this track yet
+-                                //However, since we already know this hit is on the 
+-                                //selected track we don't need to continue comparing it
+-                                //with other hits on the selected track. Let's break out
+-                                //of the inner loop to move onto the next hit in the outer
+-                                //loop
+-                                break;
+-                            }
+-                        }
+-
+-                        //A slightly different comparison for determining shared hits
+-                        // if (id == selectedId)
+-                        // {
+-                        //     numberOfSharedHits++;
+-
+-                        // //If we found a matching hit then we are done here
+-                        // if (numberOfSharedHits > 6)
+-                        // {
+-                        //     //If you already found more than 6 shared hits
+-                        //     //then there is no need to continue looking
+-                        //     return true
+-                        // }
+-                        // else
+-                        // {
+-                        //     //If this hit matches but we haven't found more than
+-                        //     //6 shared hits yet, we can't remove this track yet
+-                        //     //However, since we already know this hit is on the 
+-                        //     //selected track we don't need to continue comparing it
+-                        //     //with other hits on the selected track. Let's break out
+-                        //     //of the inner loop to move onto the next hit in the outer
+-                        //     //loop
+-                        //     break;
+-                        // }
+-                        // }
+-                    }
+-                }
+-            }
+-
+-            //If you made it all the way through the loops with returning then
+-            //there was 6 or less shared hits, so don't remove this track yet
+-            return false;
+-        });
+-
+-        //Lastly add the selected track to the list of merge tracks
+-        mergeTracks->push_back(std::move(selectedTrack));
+-    } //end While
+-
+-    return mergeTracks;
++    return TrkAlgorithms::mergeGreatestMeasurements(
++        *forwardTracks,
++        *backwardTracks,
++        [this](const Identifier& id) { return m_sctHelper->station(id); });
+ }
+ 
+ std::unique_ptr<TrackCollection> MergeTracksAlg::mergeMethodSeenByBothForwardAndBackward(SG::ReadHandle<TrackCollection> forwardTracks, SG::ReadHandle<TrackCollection> backwardTracks)
+ {
+-    const int MAX_PARAMETER_SEPERATION = 5; //The maximum distance two parameters at the same z value can be
+-                                            //seperated before we conclude they are from different tracks
+-
+-    std::vector<std::pair<int, int>> trackPairs; //main a list of forward (first) and backward (second) tracks that represent
+-                                                  //the same track, the tracks will be stored as their indices in the track collections
+-
+-    //Iterate over every potential pair of forward and backward tracks
+-    for (uint forwardTrackIndex = 0; forwardTrackIndex < forwardTracks->size(); forwardTrackIndex++)
+-    {
+-        for (uint backwardTrackIndex = 0; backwardTrackIndex < backwardTracks->size(); backwardTrackIndex++)
+-        {
+-            //We will start by retrieving the forward and backward track parameters for comparison
+-            auto forwardParameters = forwardTracks->at(forwardTrackIndex)->trackParameters();
+-            auto backwardParameters = backwardTracks->at(backwardTrackIndex)->trackParameters();
+-
+-            //As a first check to make sure they represent the same track we will confirm
+-            //that they both have the same number of parameters
+-            if (forwardParameters->size() == backwardParameters->size())
+-            {
+-                //If there are the same number of parameters will need to iterate over this to further compare
+-                /******Potential Optimization: only check upstream and downstream (or even just downstream)******/
+-                for (uint parameterIndex = 0; parameterIndex < forwardParameters->size(); parameterIndex++)
+-                {
+-                    //Since both forward and backward have the same number of parameters, iterating through this 
+-                    //in parallel should give parameters at the same z values. Each track should intersect each z=const
+-                    //plane at most once, so if we expect two parameters to be from the same track at the same z value then
+-                    //they should have nearly the same position. Therefore the difference in their position will be small. If 
+-                    //that isn't the case for some of the parameters then we conclude the two tracks do not represent the same
+-                    //track
+-
+-                    Amg::Vector3D deltaPosition = forwardParameters->at(parameterIndex)->position() - backwardParameters->at(parameterIndex)->position();
+-
+-                    //Since Amg::Vector3D is just a typedef of an Eigen::Matrix, there is no magnitude function, we will have to compute it manually
+-                    double deltaPositionMagnitude = std::sqrt(deltaPosition[Amg::x]*deltaPosition[Amg::x] + deltaPosition[Amg::y]*deltaPosition[Amg::y] 
+-                                                              + deltaPosition[Amg::z]*deltaPosition[Amg::z]);
+-
+-                    if (deltaPositionMagnitude > MAX_PARAMETER_SEPERATION)
+-                    {
+-                        //We have found a z value where the track parameters are too far apart
+-                        //these tracks are different tracks, so there is nothing to do
+-                        //continue to the next iteration of the loop
+-                        continue;
+-                    }
+-                } //end for (int parameterIndex = 0; parameterIndex < forwardParameters->size(); parameterIndex++)
+-
+-                //We have iterated over all track parameters and didn't find one that was too far apart
+-                //therefore we conclude that these tracks are the same, create a pair for them
+-                trackPairs.push_back({forwardTrackIndex, backwardTrackIndex});
+-            } //end if (forwardParameters->size() == backwardParameters->size())
+-        } //end for (int backwardTrackIndex = 0; backwardTrackIndex < backwardTracks->size(); backwardTrackIndex++)
+-    } //end for (int forwardTrackIndex = 0; forwardTrackIndex < forwardTracks->size(); forwardTrackIndex++)
+-
+-    //A few notes
+-    // - only tracks that made it into a pair will be accept in make in into mergeTracks
+-    // - It should not be the case that any one track is in two different pairs, if it does happen the 
+-    //   max seperation distance may need to be decreased
+-    // - We should accept exactly one track from each pair, to choose which one we will use the least
+-    //   chi sqaured per degree of freedom metric (since they have the same number of parameters, there should
+-    //   already be the same number of measurements)
+-
+-    //choosing the accepted tracks from each pair
+-    std::unique_ptr<TrackCollection> mergeTracks = std::make_unique<TrackCollection>();
+-    for (uint pairIndex = 0; pairIndex < trackPairs.size(); pairIndex++)
+-    {
+-        //recover the indices of the tracks
+-        int forwardIndex = trackPairs.at(pairIndex).first;
+-        int backwardIndex = trackPairs.at(pairIndex).second;
+-
+-        //computing the chi squared per DoF for both tracks of this pair
+-        const Trk::FitQuality* forwardFitQuality = forwardTracks->at(forwardIndex)->fitQuality();
+-        const Trk::FitQuality* backwardFitQuality = backwardTracks->at(backwardIndex)->fitQuality();
+-        double forwardChiSquaredPerDoF = forwardFitQuality->chiSquared() / forwardFitQuality->numberDoF();
+-        double backwardChiSquaredPerDoF = backwardFitQuality->chiSquared() / backwardFitQuality->numberDoF();
+-
+-        //accept the track with the smaller chi squared per DoF
+-        std::unique_ptr<Trk::Track> selectedTrack;
+-        if (forwardChiSquaredPerDoF < backwardChiSquaredPerDoF)
+-        {
+-            selectedTrack = std::make_unique<Trk::Track>(*(forwardTracks->at(forwardIndex)));
+-        }
+-        else
+-        {
+-            selectedTrack = std::make_unique<Trk::Track>(*(backwardTracks->at(backwardIndex)));
+-        }
+-        mergeTracks->push_back(std::move(selectedTrack));
+-    } //end for (int pairIndex = 0; pairIndex < trackPairs.size(); pairIndex++)
+-
+-    return mergeTracks;
+-}
+\ No newline at end of file
++    return TrkAlgorithms::mergeSeenByBoth(*forwardTracks, *backwardTracks);
++}
+diff --git a/Tracking/TrkAlgorithms/src/MergeTracksHelpers.h b/Tracking/TrkAlgorithms/src/MergeTracksHelpers.h
+new file mode 100644
+index 00000000..040e889c
+--- /dev/null
++++ b/Tracking/TrkAlgorithms/src/MergeTracksHelpers.h
+@@ -0,0 +1,283 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Pure helper functions for MergeTracksAlg (BUG-M2..M5 fixes).
++
++#ifndef TRKALGORITHMS_MERGETRACKSHELPERS_H
++#define TRKALGORITHMS_MERGETRACKSHELPERS_H
++
++#include <cmath>
++#include <cstddef>
++#include <limits>
++#include <list>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "GeoPrimitives/GeoPrimitives.h"
++#include "Identifier/Identifier.h"
++#include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
++#include "TrkEventPrimitives/FitQuality.h"
++#include "TrkParameters/TrackParameters.h"
++#include "TrkTrack/Track.h"
++#include "TrkTrack/TrackCollection.h"
++#include "TrkTrack/TrackInfo.h"
++
++namespace TrkAlgorithms {
++
++// Deduplicate iff sharedHits > kMaxSharedHitsAllowed (i.e. >= 7 shared hits,
++// matching CKF2.cxx).
++inline constexpr std::size_t kMaxSharedHitsAllowed = 6U;
++inline constexpr double kMaxParameterSeparationMm = 5.0;
++
++struct TrackCandidate {
++  Trk::Track track;
++  bool isLongS1S2S3{false};
++  std::size_t nMeasurements{0U};
++  double reducedChi2{std::numeric_limits<double>::infinity()};
++};
++
++// BUG-M5: Guard against null FitQuality, non-positive ndof, negative chi2,
++// NaN/Inf inputs, and overflow so comparator always satisfies strict weak
++// ordering (+inf < +inf is false; all valid finite values strictly beat +inf).
++inline double safeReducedChi2(const Trk::Track& track) {
++  const Trk::FitQuality* fitQuality = track.fitQuality();
++  if (fitQuality == nullptr) {
++    return std::numeric_limits<double>::infinity();
++  }
++  const double chi2 = fitQuality->chiSquared();
++  const double ndof = fitQuality->doubleNumberDoF();
++  if (!std::isfinite(chi2) || !std::isfinite(ndof) || ndof <= 0.0 || chi2 < 0.0) {
++    return std::numeric_limits<double>::infinity();
++  }
++  const double reducedChi2 = chi2 / ndof;
++  if (!std::isfinite(reducedChi2)) {
++    return std::numeric_limits<double>::infinity();
++  }
++  return reducedChi2;
++}
++
++inline std::size_t measurementCount(const Trk::Track& track) {
++  const auto* measurements = track.measurementsOnTrack();
++  return (measurements != nullptr) ? measurements->size() : 0U;
++}
++
++// BUG-M3: Long-track criterion matching NtupleDumperAlg (hits in S1, S2, S3).
++template <typename StationFn>
++inline bool isLongTrackS1S2S3(const Trk::Track& track, const StationFn& stationOfId) {
++  const auto* measurements = track.measurementsOnTrack();
++  if (measurements == nullptr) {
++    return false;
++  }
++  bool hasSt1 = false;
++  bool hasSt2 = false;
++  bool hasSt3 = false;
++  for (const Trk::MeasurementBase* measurement : *measurements) {
++    const auto* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
++    if (cluster == nullptr) {
++      continue;
++    }
++    const int station = stationOfId(cluster->identify());
++    if (station == 1) {
++      hasSt1 = true;
++    } else if (station == 2) {
++      hasSt2 = true;
++    } else if (station == 3) {
++      hasSt3 = true;
++    }
++    if (hasSt1 && hasSt2 && hasSt3) {
++      return true;
++    }
++  }
++  return hasSt1 && hasSt2 && hasSt3;
++}
++
++inline std::vector<Identifier> extractClusterIdentifiers(const Trk::Track& track) {
++  std::vector<Identifier> ids;
++  const auto* measurements = track.measurementsOnTrack();
++  if (measurements == nullptr) {
++    return ids;
++  }
++  ids.reserve(measurements->size());
++  for (const Trk::MeasurementBase* measurement : *measurements) {
++    const auto* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
++    if (cluster != nullptr) {
++      ids.push_back(cluster->identify());
++    }
++  }
++  return ids;
++}
++
++// BUG-M2: Compare full wafer+strip Identifiers (id == selectedId) rather than
++// only (station, layer, side, strip) which collided across distinct modules.
++inline bool sharesMoreThanMaxHits(const Trk::Track& track,
++                                  const std::vector<Identifier>& selectedIds) {
++  if (selectedIds.empty()) {
++    return false;
++  }
++  const auto* measurements = track.measurementsOnTrack();
++  if (measurements == nullptr) {
++    return false;
++  }
++  std::size_t sharedHits = 0U;
++  for (const Trk::MeasurementBase* measurement : *measurements) {
++    const auto* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
++    if (cluster == nullptr) {
++      continue;
++    }
++    const Identifier id = cluster->identify();
++    for (const Identifier& selectedId : selectedIds) {
++      if (id == selectedId) {
++        ++sharedHits;
++        if (sharedHits > kMaxSharedHitsAllowed) {
++          return true;
++        }
++        break;
++      }
++    }
++  }
++  return false;
++}
++
++// Strict weak ordering for mergeGreatestMeasurements:
++//   1. isLongS1S2S3 DESC (S1+S2+S3 tracks always rank ahead of short tracks)
++//   2. nMeasurements DESC
++//   3. safeReducedChi2 ASC (exact ties preserve insertion order -> forward wins)
++inline bool trackCandidateRankLess(const TrackCandidate& left,
++                                   const TrackCandidate& right) {
++  if (left.isLongS1S2S3 != right.isLongS1S2S3) {
++    return left.isLongS1S2S3;
++  }
++  if (left.nMeasurements != right.nMeasurements) {
++    return left.nMeasurements > right.nMeasurements;
++  }
++  return left.reducedChi2 < right.reducedChi2;
++}
++
++template <typename StationFn>
++inline std::unique_ptr<TrackCollection> mergeGreatestMeasurements(
++    const TrackCollection& forwardTracks,
++    const TrackCollection& backwardTracks,
++    const StationFn& stationOfId) {
++  std::list<TrackCandidate> candidates;
++
++  for (const Trk::Track* track : forwardTracks) {
++    if (track == nullptr) {
++      continue;
++    }
++    Trk::Track copy(*track);
++    const bool isLong = isLongTrackS1S2S3(copy, stationOfId);
++    const std::size_t nMeas = measurementCount(copy);
++    const double redChi2 = safeReducedChi2(copy);
++    candidates.push_back(TrackCandidate{std::move(copy), isLong, nMeas, redChi2});
++  }
++
++  for (const Trk::Track* track : backwardTracks) {
++    if (track == nullptr) {
++      continue;
++    }
++    Trk::Track copy(*track);
++    Trk::TrackInfo copyInfo = copy.info();
++    copyInfo.setTrackFitter(Trk::TrackInfo::TrackFitter::Unknown);
++    copy.setInfo(copyInfo);
++    const bool isLong = isLongTrackS1S2S3(copy, stationOfId);
++    const std::size_t nMeas = measurementCount(copy);
++    const double redChi2 = safeReducedChi2(copy);
++    candidates.push_back(TrackCandidate{std::move(copy), isLong, nMeas, redChi2});
++  }
++
++  // std::list::sort is guaranteed stable, so forward tracks inserted first win
++  // exact ties on (isLongS1S2S3, nMeasurements, reducedChi2).
++  candidates.sort(trackCandidateRankLess);
++
++  auto mergedTracks = std::make_unique<TrackCollection>();
++  while (!candidates.empty()) {
++    TrackCandidate selected = std::move(candidates.front());
++    candidates.pop_front();
++
++    const std::vector<Identifier> selectedIds = extractClusterIdentifiers(selected.track);
++    candidates.remove_if([&selectedIds](const TrackCandidate& cand) {
++      return sharesMoreThanMaxHits(cand.track, selectedIds);
++    });
++
++    mergedTracks->push_back(std::make_unique<Trk::Track>(std::move(selected.track)));
++  }
++
++  return mergedTracks;
++}
++
++// BUG-M4/M5: Require ALL matched parameter pairs to lie within
++// kMaxParameterSeparationMm (replacing broken inner continue) and retag
++// winning backward tracks with TrackFitter::Unknown.
++inline std::unique_ptr<TrackCollection> mergeSeenByBoth(
++    const TrackCollection& forwardTracks,
++    const TrackCollection& backwardTracks) {
++  std::vector<std::pair<std::size_t, std::size_t>> trackPairs;
++
++  for (std::size_t fwdIdx = 0U; fwdIdx < forwardTracks.size(); ++fwdIdx) {
++    const Trk::Track* fwdTrack = forwardTracks.at(fwdIdx);
++    if (fwdTrack == nullptr) {
++      continue;
++    }
++    const auto* fwdParams = fwdTrack->trackParameters();
++    if (fwdParams == nullptr || fwdParams->empty()) {
++      continue;
++    }
++
++    for (std::size_t bwdIdx = 0U; bwdIdx < backwardTracks.size(); ++bwdIdx) {
++      const Trk::Track* bwdTrack = backwardTracks.at(bwdIdx);
++      if (bwdTrack == nullptr) {
++        continue;
++      }
++      const auto* bwdParams = bwdTrack->trackParameters();
++      if (bwdParams == nullptr || bwdParams->size() != fwdParams->size()) {
++        continue;
++      }
++
++      bool allWithinSeparation = true;
++      for (std::size_t paramIdx = 0U; paramIdx < fwdParams->size(); ++paramIdx) {
++        const Trk::TrackParameters* fwdParam = fwdParams->at(paramIdx);
++        const Trk::TrackParameters* bwdParam = bwdParams->at(paramIdx);
++        if (fwdParam == nullptr || bwdParam == nullptr) {
++          allWithinSeparation = false;
++          break;
++        }
++        const Amg::Vector3D delta = fwdParam->position() - bwdParam->position();
++        const double deltaMag = std::sqrt(
++            delta[Amg::x] * delta[Amg::x] +
++            delta[Amg::y] * delta[Amg::y] +
++            delta[Amg::z] * delta[Amg::z]);
++        if (!std::isfinite(deltaMag) || deltaMag > kMaxParameterSeparationMm) {
++          allWithinSeparation = false;
++          break;
++        }
++      }
++
++      if (allWithinSeparation) {
++        trackPairs.emplace_back(fwdIdx, bwdIdx);
++      }
++    }
++  }
++
++  auto mergedTracks = std::make_unique<TrackCollection>();
++  for (const auto& [fwdIdx, bwdIdx] : trackPairs) {
++    const Trk::Track* fwdTrack = forwardTracks.at(fwdIdx);
++    const Trk::Track* bwdTrack = backwardTracks.at(bwdIdx);
++    const double fwdChi2 = safeReducedChi2(*fwdTrack);
++    const double bwdChi2 = safeReducedChi2(*bwdTrack);
++
++    if (fwdChi2 <= bwdChi2) {
++      mergedTracks->push_back(std::make_unique<Trk::Track>(*fwdTrack));
++    } else {
++      auto selectedTrack = std::make_unique<Trk::Track>(*bwdTrack);
++      Trk::TrackInfo copyInfo = selectedTrack->info();
++      copyInfo.setTrackFitter(Trk::TrackInfo::TrackFitter::Unknown);
++      selectedTrack->setInfo(copyInfo);
++      mergedTracks->push_back(std::move(selectedTrack));
++    }
++  }
++
++  return mergedTracks;
++}
++
++}  // namespace TrkAlgorithms
++
++#endif  // TRKALGORITHMS_MERGETRACKSHELPERS_H
+diff --git a/Tracking/TrkAlgorithms/test/MergeTracksAlg_test.cxx b/Tracking/TrkAlgorithms/test/MergeTracksAlg_test.cxx
+new file mode 100644
+index 00000000..07ab1909
+--- /dev/null
++++ b/Tracking/TrkAlgorithms/test/MergeTracksAlg_test.cxx
+@@ -0,0 +1,620 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Standalone unit tests for MergeTracksHelpers (BUG-M2..M5).
++
++#include "../src/MergeTracksHelpers.h"
++
++#include <algorithm>
++#include <bitset>
++#include <cmath>
++#include <cstddef>
++#include <exception>
++#include <iostream>
++#include <limits>
++#include <list>
++#include <memory>
++#include <optional>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "Identifier/IdentifierHash.h"
++#include "TrkEventPrimitives/FitQualityOnSurface.h"
++#include "TrkEventPrimitives/LocalParameters.h"
++#include "TrkEventPrimitives/ParamDefs.h"
++#include "TrkTrack/TrackStateOnSurface.h"
++
++namespace {
++
++void require(bool condition, const std::string& message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++// Bit-packed synthetic FaserSCT strip Identifier encoding all physical fields:
++//   station in {0=IFT, 1=S1, 2=S2, 3=S3}
++//   layer in {0..2}, phi_module in {0..3}, eta_module in {-1, +1},
++//   side in {0, 1}, strip in {0..767}.
++Identifier makeStripId(int station,
++                       int layer,
++                       int phiModule,
++                       int etaModule,
++                       int side,
++                       int strip) {
++  const auto st = static_cast<Identifier::value_type>(station & 0xF);
++  const auto ly = static_cast<Identifier::value_type>(layer & 0xF);
++  const auto phi = static_cast<Identifier::value_type>(phiModule & 0xF);
++  const auto eta = static_cast<Identifier::value_type>((etaModule + 2) & 0xF);
++  const auto sd = static_cast<Identifier::value_type>(side & 0xF);
++  const auto str = static_cast<Identifier::value_type>(strip & 0xFFF);
++  const Identifier::value_type packed =
++      (1ULL << 48) | (st << 40) | (ly << 32) | (phi << 24) | (eta << 16) | (sd << 12) | str;
++  return Identifier(packed);
++}
++
++int decodeStation(const Identifier& id) {
++  return static_cast<int>((id.get_compact() >> 40) & 0xFULL);
++}
++
++std::vector<Identifier> makeStationHits(const std::vector<int>& stations,
++                                        int phiModule,
++                                        int etaModule,
++                                        int baseStrip,
++                                        std::size_t maxHits = 0U) {
++  std::vector<Identifier> ids;
++  for (int st : stations) {
++    for (int ly = 0; ly < 3; ++ly) {
++      for (int sd = 0; sd < 2; ++sd) {
++        ids.push_back(makeStripId(st, ly, phiModule, etaModule, sd, baseStrip + ly * 10 + sd));
++        if (maxHits > 0U && ids.size() == maxHits) {
++          return ids;
++        }
++      }
++    }
++  }
++  return ids;
++}
++
++std::vector<Amg::Vector3D> makeLinearPositions(std::size_t nPlanes,
++                                               double xOffsetMm = 0.0,
++                                               double yOffsetMm = 0.0) {
++  std::vector<Amg::Vector3D> positions;
++  positions.reserve(nPlanes);
++  for (std::size_t i = 0U; i < nPlanes; ++i) {
++    positions.emplace_back(xOffsetMm, yOffsetMm, 100.0 * static_cast<double>(i));
++  }
++  return positions;
++}
++
++std::unique_ptr<Trk::Track> makeTrack(const std::vector<Identifier>& clusterIds,
++                                      const std::vector<Amg::Vector3D>& positions,
++                                      Trk::TrackInfo::TrackFitter fitter,
++                                      bool hasFitQuality,
++                                      double chi2,
++                                      double ndof) {
++  auto tsos = std::make_unique<Trk::TrackStates>();
++  const std::size_t nStates = std::max(clusterIds.size(), positions.size());
++  for (std::size_t i = 0U; i < nStates; ++i) {
++    std::unique_ptr<Trk::MeasurementBase> meas = nullptr;
++    std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> typePattern;
++    if (i < clusterIds.size()) {
++      ElementLinkToTrackerCFaserSCT_ClusterContainer emptyLink;
++      Trk::LocalParameters locPars(Trk::DefinedParameter(0.0, Trk::locX));
++      Amg::MatrixX locErr = Amg::MatrixX::Identity(1, 1);
++      meas = std::make_unique<Tracker::FaserSCT_ClusterOnTrack>(
++          emptyLink, locPars, locErr, IdentifierHash(0), clusterIds[i], false, 0.0);
++      typePattern.set(Trk::TrackStateOnSurface::Measurement);
++    }
++
++    std::unique_ptr<Trk::TrackParameters> params = nullptr;
++    if (i < positions.size()) {
++      const Amg::Vector3D mom(0.0, 0.0, 100000.0);
++      params = std::make_unique<Trk::CurvilinearParameters>(positions[i], mom, 1.0, std::nullopt);
++      typePattern.set(Trk::TrackStateOnSurface::Parameter);
++    }
++
++    Trk::FitQualityOnSurface stateQuality(1.0, 1.0);
++    tsos->push_back(std::make_unique<Trk::TrackStateOnSurface>(
++        stateQuality, std::move(meas), std::move(params), nullptr, typePattern));
++  }
++
++  std::unique_ptr<Trk::FitQuality> fitQuality = nullptr;
++  if (hasFitQuality) {
++    fitQuality = std::make_unique<Trk::FitQuality>(chi2, ndof);
++  }
++  Trk::TrackInfo info(fitter, Trk::ParticleHypothesis::muon);
++  return std::make_unique<Trk::Track>(info, std::move(tsos), std::move(fitQuality));
++}
++
++void testBugM2_FullIdentifierDistinctModulesAndThreshold() {
++  using namespace TrkAlgorithms;
++
++  // 1. Two tracks with identical (station, layer, side, strip) across all 18 hits
++  //    but different (phi_module, eta_module) MUST both survive (0 shared hits).
++  {
++    const auto idsA = makeStationHits({1, 2, 3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++    const auto idsB = makeStationHits({1, 2, 3}, /*phi=*/2, /*eta=*/+1, /*baseStrip=*/100);
++    require(idsA.size() == 18U && idsB.size() == 18U, "Expected 18 hits per track");
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(idsA, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack(idsB, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 14.0, 13.0));
++
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 2U,
++            "BUG-M2: tracks on distinct (phi_module, eta_module) must not deduplicate");
++  }
++
++  // Also verify distinct phi_module alone and distinct eta_module alone both survive.
++  {
++    const auto idsBase = makeStationHits({1, 2, 3}, /*phi=*/1, /*eta=*/-1, /*baseStrip=*/200);
++    const auto idsDiffPhi = makeStationHits({1, 2, 3}, /*phi=*/3, /*eta=*/-1, /*baseStrip=*/200);
++    const auto idsDiffEta = makeStationHits({1, 2, 3}, /*phi=*/1, /*eta=*/+1, /*baseStrip=*/200);
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(idsBase, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack(idsDiffPhi, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 14.0, 13.0));
++    bwd.push_back(makeTrack(idsDiffEta, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 13.0));
++
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 3U,
++            "BUG-M2: distinct phi_module or distinct eta_module must be treated as distinct hits");
++  }
++
++  // 2. Threshold boundary: exactly 6 shared hits -> BOTH kept; 7 shared hits -> deduplicated.
++  {
++    const auto idsA = makeStationHits({1, 2, 3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++    auto idsShared6 = makeStationHits({1, 2, 3}, /*phi=*/1, /*eta=*/+1, /*baseStrip=*/300);
++    for (std::size_t i = 0U; i < 6U; ++i) {
++      idsShared6[i] = idsA[i];
++    }
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(idsA, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack(idsShared6, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 13.0));
++
++    auto merged6 = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged6->size() == 2U,
++            "BUG-M2: tracks sharing exactly 6 full Identifiers must both be kept");
++
++    auto idsShared7 = idsShared6;
++    idsShared7[6] = idsA[6];
++
++    TrackCollection fwd7;
++    TrackCollection bwd7;
++    fwd7.push_back(makeTrack(idsA, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd7.push_back(makeTrack(idsShared7, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 13.0));
++
++    auto merged7 = mergeGreatestMeasurements(fwd7, bwd7, decodeStation);
++    require(merged7->size() == 1U,
++            "BUG-M2: tracks sharing 7 full Identifiers (>6) must be deduplicated");
++    require(merged7->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "BUG-M2: lower-chi2 forward track must survive 7-shared-hit deduplication");
++  }
++}
++
++void testBugM3_LongS1S2S3BeatsShortHighNMeas() {
++  using namespace TrkAlgorithms;
++
++  // 1. Overlapping shared-hit case:
++  //    4ST short track IFT+S1+S2 (18 hits, missing S3, chi2/ndof=1.0) vs
++  //    long track S1+S2+S3 (15 hits, chi2/ndof=1.5, sharing 12 S1+S2 hits).
++  {
++    const auto idsIftS1S2 = makeStationHits({0, 1, 2}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++    auto idsS1S2S3 = makeStationHits({1, 2}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++    const auto idsS3Partial = makeStationHits({3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100, /*maxHits=*/3U);
++    idsS1S2S3.insert(idsS1S2S3.end(), idsS3Partial.begin(), idsS3Partial.end());
++    require(idsIftS1S2.size() == 18U && idsS1S2S3.size() == 15U,
++            "Expected 18-hit IFT+S1+S2 track and 15-hit S1+S2+S3 track");
++
++    auto trkShort = makeTrack(idsIftS1S2, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0);
++    auto trkLong = makeTrack(idsS1S2S3, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 10.0);
++    require(!isLongTrackS1S2S3(*trkShort, decodeStation),
++            "IFT+S1+S2 missing S3 must NOT be classified as S1+S2+S3 long track");
++    require(isLongTrackS1S2S3(*trkLong, decodeStation),
++            "S1+S2+S3 track must be classified as long track");
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(std::move(trkShort));
++    bwd.push_back(std::move(trkLong));
++
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 1U,
++            "BUG-M3: shared-hit S1+S2+S3 and IFT+S1+S2 must deduplicate to 1 track");
++    require(merged->at(0)->measurementsOnTrack()->size() == 15U,
++            "BUG-M3: surviving track must be the 15-hit S1+S2+S3 long track");
++    require(isLongTrackS1S2S3(*merged->at(0), decodeStation),
++            "BUG-M3: surviving track must satisfy S1+S2+S3");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++            "BUG-M3: surviving backward long track must carry Unknown tag");
++  }
++
++  // 2. Disjoint-hit ordering variant: S1+S2+S3 (15 hits) must sort ahead of IFT+S1+S2 (18 hits).
++  {
++    const auto idsIftS1S2 = makeStationHits({0, 1, 2}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++    auto idsS1S2S3 = makeStationHits({1, 2}, /*phi=*/3, /*eta=*/+1, /*baseStrip=*/400);
++    const auto idsS3Partial = makeStationHits({3}, /*phi=*/3, /*eta=*/+1, /*baseStrip=*/400, /*maxHits=*/3U);
++    idsS1S2S3.insert(idsS1S2S3.end(), idsS3Partial.begin(), idsS3Partial.end());
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(idsIftS1S2, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack(idsS1S2S3, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 10.0));
++
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 2U, "BUG-M3 disjoint variant must keep both tracks");
++    require(merged->at(0)->measurementsOnTrack()->size() == 15U &&
++                isLongTrackS1S2S3(*merged->at(0), decodeStation),
++            "BUG-M3 disjoint variant: S1+S2+S3 long track must sort first");
++    require(merged->at(1)->measurementsOnTrack()->size() == 18U &&
++                !isLongTrackS1S2S3(*merged->at(1), decodeStation),
++            "BUG-M3 disjoint variant: IFT+S1+S2 short track must sort second");
++  }
++}
++
++void testBugM4_SeenByBothSeparationAndBackwardTag() {
++  using namespace TrkAlgorithms;
++
++  // 1. Equal-length (fwd, bwd) matching on 17 planes (0.2 mm) and separated by
++  //    12 mm > 5 mm on 1 plane MUST be rejected (empty output).
++  {
++    const auto posFwd = makeLinearPositions(18U, 0.0, 0.0);
++    auto posBwd = makeLinearPositions(18U, 0.2, 0.0);
++    posBwd[17] = Amg::Vector3D(12.0, 0.0, posFwd[17].z());
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack({}, posFwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack({}, posBwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 13.0));
++
++    auto merged = mergeSeenByBoth(fwd, bwd);
++    require(merged->empty(),
++            "BUG-M4: track pair separated by 12 mm (>5 mm) on 1 plane must be rejected");
++  }
++
++  // Also test middle-plane outlier and NaN position rejection.
++  {
++    const auto posFwd = makeLinearPositions(18U, 0.0, 0.0);
++    auto posBwdMid = makeLinearPositions(18U, 0.2, 0.0);
++    posBwdMid[5] = Amg::Vector3D(0.0, 12.0, posFwd[5].z());
++
++    auto posBwdNaN = makeLinearPositions(18U, 0.2, 0.0);
++    posBwdNaN[9] = Amg::Vector3D(std::numeric_limits<double>::quiet_NaN(), 0.0, posFwd[9].z());
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack({}, posFwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 13.0, 13.0));
++    bwd.push_back(makeTrack({}, posBwdMid, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 13.0));
++    bwd.push_back(makeTrack({}, posBwdNaN, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 13.0));
++
++    auto merged = mergeSeenByBoth(fwd, bwd);
++    require(merged->empty(),
++            "BUG-M4: middle-plane >5 mm separation and NaN separation must both be rejected");
++  }
++
++  // 2. Matched pair (<= 1 mm) where backward has lower chi2/ndof -> size == 1
++  //    and surviving track MUST be retagged TrackFitter::Unknown.
++  {
++    const auto posFwd = makeLinearPositions(18U, 0.0, 0.0);
++    const auto posBwd = makeLinearPositions(18U, 0.6, 0.8);  // separation = 1.0 mm <= 5.0 mm
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack({}, posFwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 25.0, 10.0));
++    bwd.push_back(makeTrack({}, posBwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 10.0));
++
++    auto merged = mergeSeenByBoth(fwd, bwd);
++    require(merged->size() == 1U, "BUG-M4: matched pair within 1 mm must produce 1 track");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++            "BUG-M4: winning backward track in mergeSeenByBoth must be tagged Unknown");
++    require(std::abs(safeReducedChi2(*merged->at(0)) - 1.0) < 1e-12,
++            "BUG-M4: winning backward track chi2/ndof must be 1.0");
++  }
++
++  // 3. Matched pair (<= 1 mm) where forward has lower chi2/ndof -> KalmanFitter.
++  {
++    const auto posFwd = makeLinearPositions(18U, 0.0, 0.0);
++    const auto posBwd = makeLinearPositions(18U, 0.5, 0.5);
++
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack({}, posFwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 8.0, 10.0));
++    bwd.push_back(makeTrack({}, posBwd, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0));
++
++    auto merged = mergeSeenByBoth(fwd, bwd);
++    require(merged->size() == 1U, "BUG-M4: matched pair must produce 1 track");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "BUG-M4: winning forward track in mergeSeenByBoth must keep KalmanFitter");
++    require(std::abs(safeReducedChi2(*merged->at(0)) - 0.8) < 1e-12,
++            "BUG-M4: winning forward track chi2/ndof must be 0.8");
++  }
++}
++
++void testBugM5_SafeReducedChi2AndStrictWeakOrdering() {
++  using namespace TrkAlgorithms;
++
++  const double qNaN = std::numeric_limits<double>::quiet_NaN();
++  const double posInf = std::numeric_limits<double>::infinity();
++  const auto ids18 = makeStationHits({1, 2, 3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++  const auto pos18 = makeLinearPositions(18U, 0.0, 0.0);
++
++  struct InvalidCase {
++    const char* label;
++    bool hasFq;
++    double chi2;
++    double ndof;
++  };
++  const std::vector<InvalidCase> invalidCases = {
++      {"ndof==0", true, 5.0, 0.0},
++      {"ndof==-2", true, 5.0, -2.0},
++      {"chi2==NaN", true, qNaN, 10.0},
++      {"chi2==-1", true, -1.0, 10.0},
++      {"chi2==+inf", true, posInf, 10.0},
++      {"nullptr_FitQuality", false, 0.0, 0.0},
++      {"ndof==NaN", true, 5.0, qNaN},
++      {"overflow_ratio", true, 1e308, 1e-308},
++  };
++
++  // 1. Direct safeReducedChi2 checks.
++  auto validTrack = makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0);
++  const double validVal = safeReducedChi2(*validTrack);
++  require(std::abs(validVal - 2.0) < 1e-12, "Expected safeReducedChi2 == 2.0 for valid track");
++
++  for (const auto& c : invalidCases) {
++    auto badTrack = makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, c.hasFq, c.chi2, c.ndof);
++    const double val = safeReducedChi2(*badTrack);
++    require(std::isinf(val) && val > 0.0,
++            std::string("BUG-M5: expected +inf safeReducedChi2 for ") + c.label);
++    require(validVal < val,
++            std::string("BUG-M5: valid chi2/ndof=2.0 must strictly beat ") + c.label);
++    require(!(val < val),
++            std::string("BUG-M5: +inf < +inf must be false for ") + c.label);
++  }
++
++  // 2. Exhaustive strict-weak-ordering axiom check on trackCandidateRankLess.
++  std::vector<TrackCandidate> pool;
++  for (bool isLong : {false, true}) {
++    for (std::size_t nMeas : {10U, 15U, 18U}) {
++      for (double redChi2 : {0.0, 0.5, 2.0, posInf}) {
++        pool.push_back(TrackCandidate{Trk::Track(), isLong, nMeas, redChi2});
++      }
++    }
++  }
++  const std::size_t N = pool.size();
++  auto equiv = [](const TrackCandidate& a, const TrackCandidate& b) {
++    return !trackCandidateRankLess(a, b) && !trackCandidateRankLess(b, a);
++  };
++  for (std::size_t i = 0U; i < N; ++i) {
++    require(!trackCandidateRankLess(pool[i], pool[i]), "SWO irreflexivity violated");
++    for (std::size_t j = 0U; j < N; ++j) {
++      const bool ij = trackCandidateRankLess(pool[i], pool[j]);
++      const bool ji = trackCandidateRankLess(pool[j], pool[i]);
++      require(!(ij && ji), "SWO asymmetry violated");
++      for (std::size_t k = 0U; k < N; ++k) {
++        if (ij && trackCandidateRankLess(pool[j], pool[k])) {
++          require(trackCandidateRankLess(pool[i], pool[k]), "SWO transitivity violated");
++        }
++        if (equiv(pool[i], pool[j]) && equiv(pool[j], pool[k])) {
++          require(equiv(pool[i], pool[k]), "SWO transitivity of equivalence violated");
++        }
++      }
++    }
++  }
++
++  // 3. 200 randomized std::list::sort trials confirming ordering stability & validity.
++  std::mt19937 rng(20261215U);
++  std::vector<std::size_t> order(N);
++  for (std::size_t i = 0U; i < N; ++i) {
++    order[i] = i;
++  }
++  for (int trial = 0; trial < 200; ++trial) {
++    std::shuffle(order.begin(), order.end(), rng);
++    std::list<TrackCandidate> lst;
++    for (std::size_t idx : order) {
++      lst.push_back(TrackCandidate{Trk::Track(),
++                                   pool[idx].isLongS1S2S3,
++                                   pool[idx].nMeasurements,
++                                   pool[idx].reducedChi2});
++    }
++    lst.sort(trackCandidateRankLess);
++    require(std::is_sorted(lst.begin(), lst.end(), trackCandidateRankLess),
++            "BUG-M5: randomized std::list::sort output is not sorted");
++  }
++
++  // 4. End-to-end verification in BOTH mergeGreatestMeasurements and mergeSeenByBoth:
++  //    valid (chi2/ndof=2.0) beats every invalid FitQuality case regardless of direction.
++  for (const auto& c : invalidCases) {
++    // 4a. mergeGreatestMeasurements: valid in fwd vs invalid in bwd
++    {
++      TrackCollection fwd;
++      TrackCollection bwd;
++      fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0));
++      bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, c.hasFq, c.chi2, c.ndof));
++      auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++      require(merged->size() == 1U, "BUG-M5 greatest-meas expected 1 surviving track");
++      require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++              std::string("BUG-M5 greatest-meas: valid fwd must beat invalid bwd ") + c.label);
++    }
++    // 4b. mergeGreatestMeasurements: invalid in fwd vs valid in bwd
++    {
++      TrackCollection fwd;
++      TrackCollection bwd;
++      fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, c.hasFq, c.chi2, c.ndof));
++      bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0));
++      auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++      require(merged->size() == 1U, "BUG-M5 greatest-meas expected 1 surviving track");
++      require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++              std::string("BUG-M5 greatest-meas: valid bwd must beat invalid fwd ") + c.label);
++    }
++    // 4c. mergeSeenByBoth: valid in fwd vs invalid in bwd
++    {
++      TrackCollection fwd;
++      TrackCollection bwd;
++      fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0));
++      bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, c.hasFq, c.chi2, c.ndof));
++      auto merged = mergeSeenByBoth(fwd, bwd);
++      require(merged->size() == 1U, "BUG-M5 seen-by-both expected 1 surviving track");
++      require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++              std::string("BUG-M5 seen-by-both: valid fwd must beat invalid bwd ") + c.label);
++    }
++    // 4d. mergeSeenByBoth: invalid in fwd vs valid in bwd
++    {
++      TrackCollection fwd;
++      TrackCollection bwd;
++      fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, c.hasFq, c.chi2, c.ndof));
++      bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 20.0, 10.0));
++      auto merged = mergeSeenByBoth(fwd, bwd);
++      require(merged->size() == 1U, "BUG-M5 seen-by-both expected 1 surviving track");
++      require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++              std::string("BUG-M5 seen-by-both: valid bwd must beat invalid fwd ") + c.label);
++    }
++  }
++}
++
++void testNormalDeduplicationAndDirectionTagging() {
++  using namespace TrkAlgorithms;
++
++  const auto ids18 = makeStationHits({1, 2, 3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++  std::vector<Identifier> ids15(ids18.begin(), ids18.begin() + 15);
++  const auto idsDisjoint = makeStationHits({1, 2, 3}, /*phi=*/3, /*eta=*/+1, /*baseStrip=*/500);
++
++  // 1. Higher nMeas wins regardless of direction (18 fwd vs 15 bwd).
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 26.0, 13.0));
++    bwd.push_back(makeTrack(ids15, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 10.0));
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 1U && merged->at(0)->measurementsOnTrack()->size() == 18U,
++            "Higher nMeas forward track must win");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Winning forward track must retain KalmanFitter");
++  }
++
++  // 2. Higher nMeas wins regardless of direction (15 fwd vs 18 bwd).
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids15, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 10.0, 10.0));
++    bwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 26.0, 13.0));
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 1U && merged->at(0)->measurementsOnTrack()->size() == 18U,
++            "Higher nMeas backward track must win");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++            "Winning backward track must carry Unknown tag");
++  }
++
++  // 3. Equal nMeas -> lower chi2/ndof wins (both directions).
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 12.0, 10.0));
++    bwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 24.0, 10.0));
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 1U &&
++                merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Equal nMeas: lower-chi2 forward track must win");
++  }
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 24.0, 10.0));
++    bwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 12.0, 10.0));
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 1U &&
++                merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++            "Equal nMeas: lower-chi2 backward track must win with Unknown tag");
++  }
++
++  // 4. Disjoint tracks preserve KalmanFitter (fwd) and Unknown (bwd).
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 10.0));
++    bwd.push_back(makeTrack(idsDisjoint, {}, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 12.0, 10.0));
++    auto merged = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(merged->size() == 2U, "Disjoint tracks must both survive");
++    require(merged->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::Unknown,
++            "Better chi2 disjoint backward track must sort first with Unknown tag");
++    require(merged->at(1)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Disjoint forward track must preserve KalmanFitter tag");
++  }
++}
++
++void testTieBreakDeterminism() {
++  using namespace TrkAlgorithms;
++
++  const auto ids18 = makeStationHits({1, 2, 3}, /*phi=*/0, /*eta=*/-1, /*baseStrip=*/100);
++  const auto pos18 = makeLinearPositions(18U, 0.0, 0.0);
++
++  // Exact tie on (isLong=true, nMeas=18, chi2/ndof=1.5) -> forward wins in both methods.
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 10.0));
++    bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 15.0, 10.0));
++
++    auto mergedGreatest = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(mergedGreatest->size() == 1U &&
++                mergedGreatest->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Exact tie in mergeGreatestMeasurements must deterministically select forward");
++
++    auto mergedBoth = mergeSeenByBoth(fwd, bwd);
++    require(mergedBoth->size() == 1U &&
++                mergedBoth->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Exact tie in mergeSeenByBoth must deterministically select forward");
++  }
++
++  // Exact tie when both tracks have invalid FitQuality (+inf vs +inf) -> forward wins.
++  {
++    TrackCollection fwd;
++    TrackCollection bwd;
++    fwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, true, 5.0, 0.0));
++    bwd.push_back(makeTrack(ids18, pos18, Trk::TrackInfo::TrackFitter::KalmanFitter, false, 0.0, 0.0));
++
++    auto mergedGreatest = mergeGreatestMeasurements(fwd, bwd, decodeStation);
++    require(mergedGreatest->size() == 1U &&
++                mergedGreatest->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Invalid-chi2 tie in mergeGreatestMeasurements must deterministically select forward");
++
++    auto mergedBoth = mergeSeenByBoth(fwd, bwd);
++    require(mergedBoth->size() == 1U &&
++                mergedBoth->at(0)->info().trackFitter() == Trk::TrackInfo::TrackFitter::KalmanFitter,
++            "Invalid-chi2 tie in mergeSeenByBoth must deterministically select forward");
++  }
++}
++
++}  // namespace
++
++int main() {
++  try {
++    testBugM2_FullIdentifierDistinctModulesAndThreshold();
++    std::cout << "[PASS] testBugM2_FullIdentifierDistinctModulesAndThreshold\n";
++
++    testBugM3_LongS1S2S3BeatsShortHighNMeas();
++    std::cout << "[PASS] testBugM3_LongS1S2S3BeatsShortHighNMeas\n";
++
++    testBugM4_SeenByBothSeparationAndBackwardTag();
++    std::cout << "[PASS] testBugM4_SeenByBothSeparationAndBackwardTag\n";
++
++    testBugM5_SafeReducedChi2AndStrictWeakOrdering();
++    std::cout << "[PASS] testBugM5_SafeReducedChi2AndStrictWeakOrdering\n";
++
++    testNormalDeduplicationAndDirectionTagging();
++    std::cout << "[PASS] testNormalDeduplicationAndDirectionTagging\n";
++
++    testTieBreakDeterminism();
++    std::cout << "[PASS] testTieBreakDeterminism\n";
++  } catch (const std::exception& ex) {
++    std::cerr << "[FAIL] MergeTracksAlg_test: " << ex.what() << "\n";
++    return 1;
++  }
++  std::cout << "ALL MergeTracksAlg_test CHECKS PASSED (6/6)\n";
++  return 0;
++}

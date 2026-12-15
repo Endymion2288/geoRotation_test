@@ -228,6 +228,9 @@ def _write_synthetic_mc24_mu_shard(
     event_id_override: np.ndarray | None = None,
     unrot_sigma_scale: float = 1.0,
     rot_sigma_scale: float = 1.0,
+    col_ids: tuple[int, ...] = (0, 1, 2, 3),
+    include_z_branches: bool = False,
+    merge_fwd_frac: float = 0.65,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Create a synthetic MC24 muon `compact.root` (`mc24_events` + `mc24_tracks`) + `summary.json`."""
     shard_dir.mkdir(parents=True, exist_ok=True)
@@ -264,13 +267,18 @@ def _write_synthetic_mc24_mu_shard(
         "n_clus_0": np.full(n_events, 4, dtype=np.int32),
     }
 
-    tr_lists: dict[str, list[Any]] = {k: [] for k in s16a.MC24_TRACK_BRANCHES}
+    tr_branch_names = list(s16a.MC24_TRACK_BRANCHES) + (["z0_mm", "z1_mm"] if include_z_branches else [])
+    tr_lists: dict[str, list[Any]] = {k: [] for k in tr_branch_names}
     streams_summary: dict[str, dict[str, Any]] = {}
 
     for b_id in builds:
-        for c_id in (0, 1, 2, 3):
-            is_4st = c_id in (2, 3)
-            is_fwd = c_id in (1, 3)
+        for c_id in col_ids:
+            if b_id == 0 and c_id == 5:
+                # official_master merge runs --noIFT (3st_merge only, col_id=4)
+                continue
+            is_4st = c_id in (2, 3, 5)
+            is_merge = c_id in (4, 5)
+            is_fwd_default = c_id in (1, 3)
             n_prl_good = 0
             n_prl_flip = 0
             n_prl_4_good = 0
@@ -295,6 +303,7 @@ def _write_synthetic_mc24_mu_shard(
                 qr = 1 if qop > 0.0 else -1
                 p0 = abs(1.0 / qop)
                 in0 = 6 if (is_4st and b_id != 0) else 0
+                is_fwd_flag = (1 if (float((ev_i * 7 + c_id) % 100) / 100.0) < merge_fwd_frac else 0) if is_merge else (1 if is_fwd_default else 0)
 
                 tr_lists["event_row"].append(np.int32(ev_i))
                 tr_lists["source_entry"].append(np.int32(source_entry[ev_i]))
@@ -318,11 +327,14 @@ def _write_synthetic_mc24_mu_shard(
                 tr_lists["r_max_mm"].append(np.float32(45.0))
                 tr_lists["x_vetonu_mm"].append(np.float32(12.0))
                 tr_lists["y_vetonu_mm"].append(np.float32(-10.0))
-                tr_lists["is_forward"].append(np.int8(1 if is_fwd else 0))
+                tr_lists["is_forward"].append(np.int8(is_fwd_flag))
                 tr_lists["prop_err"].append(np.int8(0))
                 tr_lists["track_truth_bc"].append(np.int32(10001))
                 tr_lists["track_truth_pdg"].append(np.int32(primary_pdg[ev_i]))
                 tr_lists["truth_hit_ratio"].append(np.float32(0.95))
+                if include_z_branches:
+                    tr_lists["z0_mm"].append(np.float32(-1900.0 if in0 > 0 else 15.0))
+                    tr_lists["z1_mm"].append(np.float32(2450.0))
 
                 n_trk_tot += 1
                 n_prl_good += 1
@@ -344,8 +356,21 @@ def _write_synthetic_mc24_mu_shard(
                 "n_prl_full4st_flip": n_prl_4_flip,
             }
 
+    float_cols = {
+        "p0_GeV",
+        "px0_GeV",
+        "py0_GeV",
+        "pz0_GeV",
+        "chi2",
+        "r_max_mm",
+        "x_vetonu_mm",
+        "y_vetonu_mm",
+        "truth_hit_ratio",
+        "z0_mm",
+        "z1_mm",
+    }
     tr_dict = {
-        k: np.asarray(v, dtype=(np.float32 if k in ("p0_GeV", "px0_GeV", "py0_GeV", "pz0_GeV", "chi2", "r_max_mm", "x_vetonu_mm", "y_vetonu_mm", "truth_hit_ratio") else np.int32))
+        k: np.asarray(v, dtype=(np.float32 if k in float_cols else np.int32))
         for k, v in tr_lists.items()
     }
     for k in ("build_id", "col_id", "q_reco", "is_forward", "prop_err"):
@@ -1097,11 +1122,17 @@ class TestStage16MatrixEstimatorsAndPipeline(unittest.TestCase):
             self.assertLessEqual(master_idx["max_rel_diff"], 1.0e-12)
             self.assertTrue(master_idx["faser_mpl_style_active"])
 
-            # Verify every single dataset produced all 9 PNGs + 9 PDFs + 9-page report PDF
+            # Verify every single dataset produced all 9 PNGs + 9 PDFs + 9-page report PDF with relative paths
+            self.assertEqual(matrix["out_dir"], ".")
+            self.assertEqual(master_idx["output_dir"], ".")
+            self.assertEqual(master_idx["matrix_json"], "stage16_matrix_summary.json")
             for ds_id in ("private_muon", "mc24_muon", "private_electron", "official_mc24_electron"):
+                self.assertEqual(matrix["dataset_summary_paths"][ds_id], f"{ds_id}/stage16_dataset_summary.json")
                 ds_dir = out_fig / ds_id
                 fidx = json.loads((ds_dir / "figures_index.json").read_text(encoding="utf-8"))
                 self.assertEqual(fidx["n_figures"], 9)
+                self.assertEqual(fidx["output_dir"], ds_id)
+                self.assertEqual(fidx["report_pdf"], f"stage16_{ds_id}_report.pdf")
                 self.assertTrue(fidx["reconciliation_ok"])
                 self.assertLessEqual(fidx["max_rel_diff"], 1.0e-12)
                 self.assertTrue(fidx["faser_mpl_style_active"])
@@ -1110,8 +1141,10 @@ class TestStage16MatrixEstimatorsAndPipeline(unittest.TestCase):
                 self.assertGreater((ds_dir / f"stage16_{ds_id}_report.pdf").stat().st_size, 5000)
                 self.assertTrue((ds_dir / "bin_counts.json").is_file())
                 for f_row in fidx["figures"]:
-                    self.assertTrue(Path(f_row["png"]).is_file())
-                    self.assertTrue(Path(f_row["pdf"]).is_file())
+                    self.assertFalse(Path(f_row["png"]).is_absolute())
+                    self.assertFalse(Path(f_row["pdf"]).is_absolute())
+                    self.assertTrue((ds_dir / f_row["png"]).is_file())
+                    self.assertTrue((ds_dir / f_row["pdf"]).is_file())
                     self.assertLessEqual(f_row["max_rel_diff"], 1.0e-12)
 
     def test_interp_theory_closed_form_misid_accuracy_and_fallback(self) -> None:
@@ -1520,7 +1553,496 @@ class TestStage16MatrixEstimatorsAndPipeline(unittest.TestCase):
             self.assertTrue(fidx["reconciliation_ok"])
             self.assertLessEqual(fidx["max_rel_diff"], 1.0e-12)
             self.assertTrue(fidx["faser_mpl_style_active"])
+            self.assertEqual(fidx["report_pdf"], "stage16_official_mc22_100020_electron_report.pdf")
             self.assertTrue((out_fig / "stage16_official_mc22_100020_electron_report.pdf").is_file())
+
+    def test_mc24_eloss_formula_closure_against_stage11_task04_json(self) -> None:
+        """Stage 11 Task 4 Fermi-plateau + screened-radiative fit closes < 0.06% on BOTH S1 and IFT."""
+        task4_json = Path(
+            "/eos/home-x/xcheng/FASER/geoRotation_test_results/stage11_physics_tasks"
+            "/task04_muon_eloss/analytical_eloss_transport_aperture_mean.json"
+        )
+        self.assertTrue(task4_json.is_file(), f"Frozen Stage 11 Task 4 JSON missing: {task4_json}")
+        data = json.loads(task4_json.read_text(encoding="utf-8"))
+        nodes = data["energies"]
+        self.assertEqual(len(nodes), 22)
+
+        e_arr = np.array([float(n["E_GeV"]) for n in nodes], dtype=np.float64)
+        for surface, ref_extractor in (
+            ("upstream_S1", lambda n: float(n["upstream_S1"]["full_median_GeV"])),
+            ("upstream_IFT", lambda n: float(n["cumulative_after"]["I3"]["full_median_GeV"])),
+        ):
+            ref_de = np.array([ref_extractor(n) for n in nodes], dtype=np.float64)
+            pred_de = s16a.compute_mc24_muon_eloss_gev(e_arr, surface)
+            pred_pcorr = s16a.compute_mc24_muon_p_corr_gev(e_arr, surface)
+            ref_pcorr = e_arr - ref_de
+            rel_err = np.abs(pred_de - ref_de) / ref_pcorr
+            max_err = float(np.max(rel_err))
+            self.assertLess(
+                max_err,
+                0.0006,
+                f"{surface} Task 4 eloss closure failed: max |pred - ref| / p_corr = {max_err:.6f} >= 0.0006",
+            )
+            self.assertTrue(np.allclose(pred_pcorr, e_arr - pred_de, rtol=0.0, atol=1.0e-12))
+
+            # Scalar vs vector parity
+            for i in (0, 10, 21):
+                self.assertAlmostEqual(
+                    float(s16a.compute_mc24_muon_eloss_gev(float(e_arr[i]), surface)),
+                    float(pred_de[i]),
+                    places=12,
+                )
+                self.assertAlmostEqual(
+                    float(s16a.compute_mc24_muon_p_corr_gev(float(e_arr[i]), surface)),
+                    float(pred_pcorr[i]),
+                    places=12,
+                )
+
+        # Invalid surface and non-positive energy guards
+        with self.assertRaises(ValueError):
+            s16a.compute_mc24_muon_eloss_gev(100.0, "unknown_surface")
+        self.assertTrue(math.isnan(float(s16a.compute_mc24_muon_eloss_gev(-5.0, "upstream_S1"))))
+
+    def test_mc24_muon_eloss_three_source_join_and_pcorr_drop(self) -> None:
+        """mc24_muon_eloss joins frozen+refresh+merge, drops p_corr<10 GeV (never floors), records merge_diagnostics."""
+        rng = np.random.default_rng(162026)
+        with tempfile.TemporaryDirectory(prefix="s16_eloss_join_") as tmp:
+            root = Path(tmp)
+            frz = root / "frozen"
+            ref = root / "refresh"
+            mrg = root / "merge"
+            mrg_bad_ev = root / "merge_bad_ev"
+            mrg_bad_p = root / "merge_bad_p"
+
+            # Include 40 events at p_gen=11.0 GeV (p_corr_S1 ~ 7.75 GeV < 10, p_corr_IFT ~ 7.95 GeV < 10!)
+            # plus 420 events spanning [18..3800] GeV
+            n_low = 40
+            n_hi = 420
+            p_choices = np.array([18.0, 70.0, 260.0, 850.0, 1450.0, 2200.0, 3800.0], dtype=np.float32)
+            p_gen_all = np.concatenate(
+                [np.full(n_low, 11.0, dtype=np.float32), p_choices[np.arange(n_hi) % p_choices.size]]
+            )
+            n_tot = int(p_gen_all.size)
+
+            p_gen, ev_id = _write_synthetic_mc24_mu_shard(
+                frz / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=n_tot,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=p_gen_all,
+                col_ids=(0, 1, 2, 3),
+                include_z_branches=False,
+            )
+            _write_synthetic_mc24_mu_shard(
+                ref / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=n_tot,
+                builds=(1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=ev_id,
+                col_ids=(0, 1, 2, 3),
+                include_z_branches=False,
+            )
+            _write_synthetic_mc24_mu_shard(
+                mrg / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=n_tot,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=ev_id,
+                col_ids=(4, 5),
+                include_z_branches=True,
+                merge_fwd_frac=0.70,
+            )
+
+            summary = s16a._analyze_mc24_muon_eloss(
+                frozen_dir=frz,
+                refresh_dir=ref,
+                merge_dir=mrg,
+                workers=1,
+                n_boot_iqr=100,
+                n_boot_gauss=50,
+                seed=42,
+            )
+            self.assertEqual(summary["dataset_id"], "mc24_muon_eloss")
+            self.assertEqual(summary["primary_direction"], "merge")
+            self.assertEqual(summary["available_directions"], ["bwd", "fwd", "merge"])
+            self.assertEqual(set(summary["curves"].keys()), set(s16a.EMPIRICAL_CURVES_5))
+            for ckey in s16a.EMPIRICAL_CURVES_5:
+                self.assertEqual(set(summary["curves"][ckey]["by_direction"].keys()), {"bwd", "fwd", "merge"})
+
+            # Check p_corr < 10 GeV dropped (never floored!)
+            emeta = summary["metadata"]["eloss_model"]
+            self.assertEqual(emeta["n_dropped_p_corr_lt_10_s1"], n_low)
+            self.assertEqual(emeta["n_dropped_p_corr_lt_10_ift"], n_low)
+            for ckey in s16a.EMPIRICAL_CURVES_5:
+                for d in ("bwd", "fwd", "merge"):
+                    pts = summary["curves"][ckey]["by_direction"][d]["by_selection"]["prl2412_matched"]["points"]
+                    tot_sel = sum(p["n_selected"] for p in pts)
+                    self.assertEqual(tot_sel, n_hi, f"{ckey}/{d} should exclude all {n_low} p_corr<10 events")
+                    # First bin [10, 25) should have mean p_corr strictly below 18.0 GeV (after eloss subtraction)
+                    self.assertGreater(pts[0]["p_center_GeV"], 10.0)
+                    self.assertLess(pts[0]["p_center_GeV"], 16.0)
+
+            # Check merge_diagnostics populated cleanly from z0_mm and is_forward
+            mdiag = summary["metadata"]["merge_diagnostics"]
+            self.assertEqual(set(mdiag.keys()), set(s16a.EMPIRICAL_CURVES_5))
+            self.assertAlmostEqual(mdiag["s16_rot_3st"]["frac_is_forward"], 0.70, delta=0.05)
+            self.assertAlmostEqual(mdiag["s16_rot_3st"]["median_z0_mm"], 15.0, places=3)
+            self.assertAlmostEqual(mdiag["s16_rot_3st"]["frac_z0_lt_m1500"], 0.0, places=6)
+            self.assertAlmostEqual(mdiag["s16_rot_4st"]["median_z0_mm"], -1900.0, places=3)
+            self.assertAlmostEqual(mdiag["s16_rot_4st"]["frac_z0_lt_m1500"], 1.0, places=6)
+
+            # Check paired ratios exist for all 3 directions
+            self.assertEqual(set(summary["paired_ratios"].keys()), {"bwd", "fwd", "merge"})
+            self.assertIn("s16_rot_3st_over_s16_rot_4st", summary["paired_ratios"]["merge"]["prl2412_matched"])
+
+            # Join mismatch guards on merge_dir
+            bad_ev = ev_id.copy()
+            bad_ev[5] += 777
+            _write_synthetic_mc24_mu_shard(
+                mrg_bad_ev / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=n_tot,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=bad_ev,
+                col_ids=(4, 5),
+                include_z_branches=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "event_id mismatch"):
+                s16a._analyze_mc24_muon_eloss(
+                    frozen_dir=frz, refresh_dir=ref, merge_dir=mrg_bad_ev, workers=1, n_boot_iqr=50, n_boot_gauss=50, seed=1
+                )
+
+            bad_p = p_gen.copy()
+            bad_p[0] = np.float32(float(bad_p[0]) + 5.0e-5)
+            _write_synthetic_mc24_mu_shard(
+                mrg_bad_p / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=n_tot,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=bad_p,
+                event_id_override=ev_id,
+                col_ids=(4, 5),
+                include_z_branches=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "Delta p_gen"):
+                s16a._analyze_mc24_muon_eloss(
+                    frozen_dir=frz, refresh_dir=ref, merge_dir=mrg_bad_p, workers=1, n_boot_iqr=50, n_boot_gauss=50, seed=1
+                )
+
+            # CLI --dataset all gating check: excluded without --mc24-mu-merge-dir/--include-eloss, included with either
+            out_no = root / "out_no_eloss"
+            s16a.main(
+                [
+                    "--dataset", "all", "--workers", "1",
+                    "--mc24-mu-frozen-dir", str(frz), "--mc24-mu-refresh-dir", str(ref),
+                    "--out-dir", str(out_no), "--bootstrap-iqr-reps", "60", "--bootstrap-gauss-reps", "40",
+                ]
+            )
+            m_no = json.loads((out_no / "stage16_matrix_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(m_no["datasets_present"], ["mc24_muon"])
+
+            out_yes = root / "out_with_eloss"
+            s16a.main(
+                [
+                    "--dataset", "all", "--workers", "1",
+                    "--mc24-mu-frozen-dir", str(frz), "--mc24-mu-refresh-dir", str(ref),
+                    "--include-eloss",
+                    "--out-dir", str(out_yes), "--bootstrap-iqr-reps", "60", "--bootstrap-gauss-reps", "40",
+                ]
+            )
+            m_yes = json.loads((out_yes / "stage16_matrix_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(m_yes["datasets_present"]), {"mc24_muon", "mc24_muon_eloss"})
+
+    def test_polish_fixes_handlelength_bonferroni_lb_and_relative_paths(self) -> None:
+        """Polish Fix 1 (handlelength=2.8), Fix 2 (Bonferroni LB filtering), Fix 3 (relative paths + resolver)."""
+        rng = np.random.default_rng(7122026)
+        with tempfile.TemporaryDirectory(prefix="s16_polish_") as tmp:
+            root = Path(tmp)
+            frz = root / "frozen"
+            mrg = root / "merge"
+
+            p_gen, ev_id = _write_synthetic_mc24_mu_shard(
+                frz / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=350,
+                builds=(0, 1, 2),
+                rng=rng,
+                col_ids=(0, 1, 2, 3),
+            )
+            _write_synthetic_mc24_mu_shard(
+                mrg / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=350,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=ev_id,
+                col_ids=(4, 5),
+                include_z_branches=True,
+            )
+
+            summary = s16a._analyze_mc24_muon_eloss(
+                frozen_dir=frz,
+                refresh_dir=None,
+                merge_dir=mrg,
+                workers=1,
+                n_boot_iqr=80,
+                n_boot_gauss=50,
+                seed=9,
+            )
+
+            # Inject 4 synthetic k_den==0 Bonferroni LB rows into s16_unrot_3st_over_s16_rot_3st (bwd):
+            #   1) k_num=1, lb95=0.05 -> suppressed (both k_num<3 and lb95<0.2)
+            #   2) k_num=2, lb95=0.60 -> suppressed (k_num<3)
+            #   3) k_num=4, lb95=0.15 -> suppressed (lb95<0.2)
+            #   4) k_num=5, lb95=0.45 -> KEPT!
+            synthetic_rows = [
+                {"bin_key": "10_25", "p_center_GeV": 16.0, "k_num": 1, "k_den": 0, "ratio": None, "ratio_ci95": [None, None], "ratio_lb95_bonferroni": 0.05},
+                {"bin_key": "25_50", "p_center_GeV": 36.0, "k_num": 2, "k_den": 0, "ratio": None, "ratio_ci95": [None, None], "ratio_lb95_bonferroni": 0.60},
+                {"bin_key": "50_100", "p_center_GeV": 72.0, "k_num": 4, "k_den": 0, "ratio": None, "ratio_ci95": [None, None], "ratio_lb95_bonferroni": 0.15},
+                {"bin_key": "100_200", "p_center_GeV": 140.0, "k_num": 5, "k_den": 0, "ratio": None, "ratio_ci95": [None, None], "ratio_lb95_bonferroni": 0.45},
+            ]
+            summary["paired_ratios"]["bwd"]["prl2412_matched"]["s16_unrot_3st_over_s16_rot_3st"] = list(synthetic_rows)
+
+            legend_handlelengths: list[tuple[str, float]] = []
+            orig_save = s16f._save_fig
+
+            def _spy_save_fig(fig, out_dir, pdf_report, fig_id, title, reference, idx_rows, tracker):
+                for ax_i, ax in enumerate(fig.axes):
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        legend_handlelengths.append((f"{fig_id}:ax{ax_i}", float(leg.handlelength)))
+                return orig_save(fig, out_dir, pdf_report, fig_id, title, reference, idx_rows, tracker)
+
+            with mock.patch.object(s16f, "_save_fig", side_effect=_spy_save_fig):
+                fidx = s16f.render_dataset_suite(summary, root / "fig_bwd", direction="bwd")
+                cmp_idx = s16f.render_eloss_direction_compare(summary, root / "fig_cmp", directions=("bwd", "fwd", "merge"))
+
+            # Polish Fix 1: ALL legends across resolution, Mis-ID, and comparison have handlelength == 2.8
+            self.assertGreater(len(legend_handlelengths), 15)
+            for tag, hl in legend_handlelengths:
+                self.assertAlmostEqual(hl, 2.8, places=6, msg=f"Legend {tag} had handlelength={hl}, expected 2.8")
+
+            # Polish Fix 2: ONLY (k_num=5, lb95=0.45) plotted; 3 suppressed recorded in bin_counts.json; summary unchanged!
+            bc = json.loads((root / "fig_bwd" / "bin_counts.json").read_text(encoding="utf-8"))
+            r_entry = bc["figures"]["fig09_misid_combined"]["ratios"]["s16_unrot_3st_over_s16_rot_3st"]
+            self.assertEqual(r_entry["lb_x"], [140.0])
+            self.assertEqual(r_entry["lb_y"], [0.45])
+            self.assertEqual(r_entry["lb_suppressed_count"], 3)
+            self.assertGreaterEqual(bc["figures"]["fig09_misid_combined"]["lb_suppressed_count"], 3)
+            # Summary JSON rows untouched
+            self.assertEqual(len(summary["paired_ratios"]["bwd"]["prl2412_matched"]["s16_unrot_3st_over_s16_rot_3st"]), 4)
+
+            # Polish Fix 3: relative paths in figures_index.json & resolver relative-first + absolute compat
+            self.assertEqual(fidx["output_dir"], "fig_bwd")
+            self.assertEqual(fidx["report_pdf"], "stage16_mc24_muon_eloss_report.pdf")
+            self.assertEqual(cmp_idx["output_dir"], "fig_cmp")
+            self.assertEqual(cmp_idx["figures"][0]["png"], "fig10_eloss_direction_compare.png")
+            self.assertEqual(cmp_idx["figures"][0]["pdf"], "fig10_eloss_direction_compare.pdf")
+
+            # Test _resolve_dataset_summary_path with relative path (preferred) and legacy absolute path
+            mat_dir = root / "mat_dir"
+            ds_file = mat_dir / "mc24_muon_eloss" / "stage16_dataset_summary.json"
+            ds_file.parent.mkdir(parents=True)
+            ds_file.write_text("{}\n", encoding="utf-8")
+            mat_path = mat_dir / "stage16_matrix_summary.json"
+            self.assertEqual(
+                s16f._resolve_dataset_summary_path(mat_path, "mc24_muon_eloss", "mc24_muon_eloss/stage16_dataset_summary.json"),
+                ds_file,
+            )
+            self.assertEqual(
+                s16f._resolve_dataset_summary_path(mat_path, "mc24_muon_eloss", str(ds_file)),
+                ds_file,
+            )
+            # Relocated legacy absolute path pointing to nonexistent /pool/condor/...
+            self.assertEqual(
+                s16f._resolve_dataset_summary_path(mat_path, "mc24_muon_eloss", "/pool/condor/old/mc24_muon_eloss/stage16_dataset_summary.json"),
+                ds_file,
+            )
+
+    def test_mc24_muon_eloss_three_direction_and_fig10_reconciliation(self) -> None:
+        """Non-overwriting 3-direction rendering (bwd/fwd/merge) + global shared ylim + fig10 reconciliation."""
+        rng = np.random.default_rng(20261215)
+        with tempfile.TemporaryDirectory(prefix="s16_eloss_3dir_") as tmp:
+            root = Path(tmp)
+            frz = root / "frozen"
+            ref = root / "refresh"
+            mrg = root / "merge"
+            out_ana = root / "analysis"
+            out_fig = root / "figures"
+
+            p_gen, ev_id = _write_synthetic_mc24_mu_shard(
+                frz / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=350,
+                builds=(0, 1, 2),
+                rng=rng,
+                col_ids=(0, 1, 2, 3),
+            )
+            _write_synthetic_mc24_mu_shard(
+                ref / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=350,
+                builds=(1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=ev_id,
+                col_ids=(0, 1, 2, 3),
+            )
+            _write_synthetic_mc24_mu_shard(
+                mrg / "shard_100047_f00",
+                dataset_id=100047,
+                file_id=0,
+                skip=0,
+                n_events=350,
+                builds=(0, 1, 2),
+                rng=rng,
+                p_gen_override=p_gen,
+                event_id_override=ev_id,
+                col_ids=(4, 5),
+                include_z_branches=True,
+            )
+
+            # 1) Single-dataset --dataset mc24_muon_eloss + --all-directions must NOT touch figures/mc24_muon/
+            sentinel_dir = out_fig / "mc24_muon"
+            sentinel_dir.mkdir(parents=True)
+            sentinel = sentinel_dir / "sentinel.txt"
+            sentinel.write_text("do-not-overwrite\n", encoding="utf-8")
+
+            rc_ana = s16a.main(
+                [
+                    "--dataset", "mc24_muon_eloss", "--workers", "1",
+                    "--mc24-mu-frozen-dir", str(frz),
+                    "--mc24-mu-refresh-dir", str(ref),
+                    "--mc24-mu-merge-dir", str(mrg),
+                    "--out-dir", str(out_ana),
+                    "--bootstrap-iqr-reps", "100", "--bootstrap-gauss-reps", "60",
+                ]
+            )
+            self.assertEqual(rc_ana, 0)
+            eloss_json = out_ana / "mc24_muon_eloss" / "stage16_dataset_summary.json"
+            self.assertTrue(eloss_json.is_file())
+
+            # Verify dynamic single-line desc per direction
+            self.assertEqual(
+                s16f._get_dataset_title_and_desc("mc24_muon_eloss", "bwd", "prl2412_matched")[1],
+                "Official MC24 Muons (Post-W p_corr), Backward PRL2412",
+            )
+            self.assertEqual(
+                s16f._get_dataset_title_and_desc("mc24_muon_eloss", "fwd", "prl2412_matched")[1],
+                "Official MC24 Muons (Post-W p_corr), Forward PRL2412",
+            )
+            self.assertEqual(
+                s16f._get_dataset_title_and_desc("mc24_muon_eloss", "merge", "prl2412_matched")[1],
+                "Official MC24 Muons (Post-W p_corr), Merged PRL2412",
+            )
+
+            rc_fig = s16f.main(
+                [
+                    "--dataset-json", str(eloss_json),
+                    "--output-dir", str(out_fig),
+                    "--all-directions",
+                ]
+            )
+            self.assertEqual(rc_fig, 0)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-overwrite\n")
+
+            res_ylims: list[list[float]] = []
+            mis_ylims: list[list[float]] = []
+            for d in ("bwd", "fwd", "merge"):
+                sub = out_fig / f"mc24_muon_eloss_{d}"
+                fidx = json.loads((sub / "figures_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(fidx["n_figures"], 9)
+                self.assertEqual(fidx["direction"], d)
+                self.assertEqual(fidx["output_dir"], f"mc24_muon_eloss_{d}")
+                self.assertEqual(fidx["report_pdf"], f"stage16_mc24_muon_eloss_{d}_report.pdf")
+                self.assertTrue(fidx["reconciliation_ok"])
+                self.assertLessEqual(fidx["max_rel_diff"], 1.0e-12)
+                self.assertTrue(fidx["faser_mpl_style_active"])
+                self.assertTrue((sub / f"stage16_mc24_muon_eloss_{d}_report.pdf").is_file())
+                self.assertTrue((sub / "bin_counts.json").is_file())
+                for row in fidx["figures"]:
+                    self.assertFalse(Path(row["png"]).is_absolute())
+                    self.assertTrue((sub / row["png"]).is_file())
+                    self.assertTrue((sub / row["pdf"]).is_file())
+                res_ylims.append(fidx["shared_resolution_ylim"])
+                mis_ylims.append(fidx["shared_misid_ylim_pct"])
+
+            # Global shared y-limits identical across all 3 directions!
+            self.assertEqual(res_ylims[0], res_ylims[1])
+            self.assertEqual(res_ylims[0], res_ylims[2])
+            self.assertEqual(mis_ylims[0], mis_ylims[1])
+            self.assertEqual(mis_ylims[0], mis_ylims[2])
+
+            # Check bonus comparison fig10
+            cmp_dir = out_fig / "mc24_muon_eloss_compare"
+            cidx = json.loads((cmp_dir / "figures_index.json").read_text(encoding="utf-8"))
+            self.assertEqual(cidx["n_figures"], 1)
+            self.assertTrue(cidx["reconciliation_ok"])
+            self.assertLessEqual(cidx["max_rel_diff"], 1.0e-12)
+            self.assertTrue(cidx["faser_mpl_style_active"])
+            self.assertGreater(cidx["total_points_checked"], 0)
+            self.assertTrue((cmp_dir / "fig10_eloss_direction_compare.png").is_file())
+            self.assertTrue((cmp_dir / "fig10_eloss_direction_compare.pdf").is_file())
+            self.assertTrue((cmp_dir / "bin_counts.json").is_file())
+
+            # 2) Matrix mode (--dataset all + --mc24-mu-merge-dir) auto-renders mc24_muon + 3-dir eloss + fig10!
+            out_ana_m = root / "analysis_mat"
+            out_fig_m = root / "figures_mat"
+            rc_am = s16a.main(
+                [
+                    "--dataset", "all", "--workers", "1",
+                    "--mc24-mu-frozen-dir", str(frz),
+                    "--mc24-mu-refresh-dir", str(ref),
+                    "--mc24-mu-merge-dir", str(mrg),
+                    "--out-dir", str(out_ana_m),
+                    "--bootstrap-iqr-reps", "80", "--bootstrap-gauss-reps", "50",
+                ]
+            )
+            self.assertEqual(rc_am, 0)
+            rc_fm = s16f.main(
+                [
+                    "--matrix-json", str(out_ana_m / "stage16_matrix_summary.json"),
+                    "--output-dir", str(out_fig_m),
+                ]
+            )
+            self.assertEqual(rc_fm, 0)
+            midx = json.loads((out_fig_m / "matrix_figures_index.json").read_text(encoding="utf-8"))
+            self.assertEqual(midx["output_dir"], ".")
+            self.assertEqual(midx["matrix_json"], "stage16_matrix_summary.json")
+            self.assertEqual(
+                set(midx["datasets"].keys()),
+                {"mc24_muon", "mc24_muon_eloss_bwd", "mc24_muon_eloss_fwd", "mc24_muon_eloss_merge", "mc24_muon_eloss_compare"},
+            )
+            self.assertEqual(midx["total_figures"], 9 + 27 + 1)
+            self.assertTrue(midx["all_reconciliation_ok"])
+            self.assertLessEqual(midx["max_rel_diff"], 1.0e-12)
 
 
 if __name__ == "__main__":
