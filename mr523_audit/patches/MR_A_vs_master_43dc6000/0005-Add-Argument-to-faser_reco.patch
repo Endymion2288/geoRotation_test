@@ -1,0 +1,50 @@
+From 760078ef0f8a7a7869cad07d6eb204f3e42b7c67 Mon Sep 17 00:00:00 2001
+From: Pawan Johnson <pawan.p.johnson@gmail.com>
+Date: Sat, 26 Dec 2026 10:33:25 +0530
+Subject: [PATCH 05/10] Add Argument to faser_reco
+
+---
+ .../Reconstruction/scripts/faser_reco.py            | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+index 83fb9fae..5ff86562 100755
+--- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
++++ b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+@@ -62,8 +62,8 @@ parser.add_argument("--keepAllWaveforms", action="store_true",
+                     help="Keep all raw waveforms in output dataset")
+ parser.add_argument("--keepOverflow", action="store_true",
+                     help="Keep all raw waveforms for overflows")
+-
+-
++parser.add_argument("--rotateACTS", action="store_true",
++                    help="Rotate ACTS geometry frame")
+ 
+ args = parser.parse_args()
+ 
+@@ -215,7 +215,12 @@ if useCKF:
+     # Use alma-9 specific file
+     print(">>> Using alma9 specific ACTS material file! <<<")
+     configFlags.TrackingGeometry.MaterialSource = "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
+-
++    # TODO: Make dedicated FlagsConfig for ActsReco
++    if args.rotateACTS:
++        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)
++    else:
++        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", False)
++        
+ # Must use original input string here, as pathlib mangles double // in path names
+ configFlags.Input.Files = [ args.file_path ]
+ 
+@@ -232,8 +237,6 @@ configFlags.Output.ESDFileName = f"{filestem}-ESD.root"
+ configFlags.Output.doWriteESD = False
+ configFlags.addFlag("Output.doWritexAOD", True)
+ 
+-# TODO: Make dedicated FlagsConfig for ActsReco
+-configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)
+ 
+ # Try fixing metadata for reading real data
+ if not args.isMC:
+-- 
+2.52.1
+

@@ -1,0 +1,3646 @@
+diff --git a/Control/CalypsoConfiguration/python/AllConfigFlags.py b/Control/CalypsoConfiguration/python/AllConfigFlags.py
+index 20b6768f..b912c4c3 100644
+--- a/Control/CalypsoConfiguration/python/AllConfigFlags.py
++++ b/Control/CalypsoConfiguration/python/AllConfigFlags.py
+@@ -5,20 +5,18 @@ from AthenaConfiguration.AllConfigFlags import initConfigFlags as athenaConfigFl
+ # from AthenaConfiguration.AthConfigFlags import AthConfigFlags
+ # from AthenaCommon.SystemOfUnits import TeV
+ # from AthenaConfiguration.AutoConfigFlags import GetFileMD, GetDetDescrInfo
+-import six
+-
+-
+-def _moduleExists (modName):
+-    if six.PY34:
+-        import importlib
+-        return importlib.util.find_spec (modName) is not None
+-    else:
+-        import imp
+-        try:
+-           imp.find_module (modName)
+-        except ImportError:
++def _moduleExists(modName):
++    import importlib.util
++    if not modName:
++        return False
++    parts = modName.split(".")
++    for idx in range(1, len(parts) + 1):
++        spec = importlib.util.find_spec(".".join(parts[:idx]))
++        if spec is None:
+             return False
+-        return True
++        if idx < len(parts) and spec.submodule_search_locations is None:
++            return False
++    return True
+ 
+ 
+ def _addFlagsCategory (acf, name, generator, modName = None):
+@@ -126,6 +124,12 @@ def _createCfgFlags():
+     from CalypsoConfiguration.GeoModelConfigFlags import modifyGeoModelConfigFlags
+     fcf = modifyGeoModelConfigFlags(fcf)
+ 
++    if _moduleExists("FaserActsGeometry.FaserActsGeometryConfigFlags"):
++        from FaserActsGeometry.FaserActsGeometryConfigFlags import (
++            createFaserActsGeometryConfigFlags,
++        )
++        fcf.join(createFaserActsGeometryConfigFlags())
++
+     # acf.addFlag('GeoModel.Layout', 'atlas') # replaces global.GeoLayout
+     # acf.addFlag("GeoModel.AtlasVersion", lambda prevFlags : GetFileMD(prevFlags.Input.Files).get("GeoAtlas",None) or "ATLAS-R2-2016-01-00-01") #
+     # acf.addFlag("GeoModel.Align.Dynamic", lambda prevFlags : (not prevFlags.Detector.Simulate))
+diff --git a/Control/CalypsoExample/Reconstruction/CMakeLists.txt b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+index b2cc7b4e..cc3aa330 100644
+--- a/Control/CalypsoExample/Reconstruction/CMakeLists.txt
++++ b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+@@ -37,6 +37,13 @@ atlas_add_test( ProdRecoPilotTracks
+     POST_EXEC_SCRIPT nopost.sh
+   )
+ 
++atlas_add_test( ProdRecoPilotTracksRotated
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_reconstruction.py --geom TI12Data --rotateACTS
++    ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-pilot_tracks-filtered.raw
++    PROPERTIES TIMEOUT 300
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
+ # Test of TI12Data02 geometry (should auto-select from run number)
+ atlas_add_test( ProdRecoTI12-02-2022
+     SCRIPT scripts/faser_reco.py ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-006525-filtered.raw
+diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+index 5ff86562..336acf01 100755
+--- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
++++ b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+@@ -208,18 +208,15 @@ else:
+ # Check if we want to override global conditions tag
+ if len(args.cond):
+     configFlags.IOVDb.GlobalTag = args.cond
+-    print(f"Override global tag configFlags.IOVDb.GlobalTag = {args.config}") 
++    print(f"Override global tag configFlags.IOVDb.GlobalTag = {args.cond}")
++
++configFlags.TrackingGeometry.ActsGeometryRotation = args.rotateACTS
+ 
+ if useCKF:
+     # Enable ACTS material corrections, this crashes testbeam geometries
+     # Use alma-9 specific file
+     print(">>> Using alma9 specific ACTS material file! <<<")
+     configFlags.TrackingGeometry.MaterialSource = "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
+-    # TODO: Make dedicated FlagsConfig for ActsReco
+-    if args.rotateACTS:
+-        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)
+-    else:
+-        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", False)
+         
+ # Must use original input string here, as pathlib mangles double // in path names
+ configFlags.Input.Files = [ args.file_path ]
+diff --git a/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py b/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
+index 1c2ccdb4..7f14a6f1 100644
+--- a/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
++++ b/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
+@@ -1,6 +1,7 @@
+ """Reconstruct a raw-data test sample and check the objects written to xAOD."""
+ 
+ import argparse
++import math
+ import os
+ from pathlib import Path
+ import subprocess
+@@ -26,6 +27,31 @@ class CheckReconstruction(Alg):
+         objects = self.evtStore.retrieve(self.collection_type, self.collection_name)
+         if objects.size() > 0:
+             self.events_with_objects += 1
++            if self.collection_type == "TrackCollection":
++                for trk in objects:
++                    params = trk.trackParameters()
++                    if not params or params.size() == 0:
++                        self.msg.error("Track in %s has no trackParameters", self.collection_name)
++                        return StatusCode.Failure
++                    for tp in params:
++                        pos = tp.position()
++                        mom = tp.momentum()
++                        vals = (pos.x(), pos.y(), pos.z(), mom.x(), mom.y(), mom.z())
++                        if not all(math.isfinite(v) for v in vals):
++                            self.msg.error("Non-finite track parameters in %s", self.collection_name)
++                            return StatusCode.Failure
++                        if not (-2000.0 <= pos.z() <= 2800.0 and abs(pos.x()) < 500.0 and abs(pos.y()) < 500.0):
++                            self.msg.error(
++                                "Track position (%.2f, %.2f, %.2f) outside GeoModel bounds",
++                                pos.x(), pos.y(), pos.z(),
++                            )
++                            return StatusCode.Failure
++                        if abs(mom.z()) <= abs(mom.x()):
++                            self.msg.error(
++                                "Track momentum (%.2f, %.2f, %.2f) inconsistent with GeoModel beam axis",
++                                mom.x(), mom.y(), mom.z(),
++                            )
++                            return StatusCode.Failure
+         return StatusCode.Success
+ 
+     def check_output(self):
+@@ -61,8 +87,11 @@ def main(args):
+         check = CheckReconstruction("TrackCollection", "CKFTrackCollectionWithoutIFT")
+ 
+     with TemporaryDirectory(prefix="FaserReconstruction-") as workdir:
+-        subprocess.run(["faser_reco.py", "--geom", args.geom, str(raw_file)],
+-                       cwd=workdir, check=True)
++        reco_cmd = ["faser_reco.py", "--geom", args.geom]
++        if args.rotateACTS:
++            reco_cmd.append("--rotateACTS")
++        reco_cmd.append(str(raw_file))
++        subprocess.run(reco_cmd, cwd=workdir, check=True)
+         xaod_file = Path(workdir) / f"{raw_file.stem}-xAOD.root"
+         if not xaod_file.is_file():
+             raise FileNotFoundError(f"Reconstruction did not write {xaod_file.name}")
+@@ -100,4 +129,5 @@ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("raw_file", type=Path)
+     parser.add_argument("--geom", choices=("TestBeamData", "TI12Data"), required=True)
++    parser.add_argument("--rotateACTS", action="store_true", help="Rotate ACTS geometry frame")
+     raise SystemExit(main(parser.parse_args()))
+diff --git a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+index 2ada61ec..aa5f7156 100644
+--- a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
++++ b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+@@ -32,4 +32,12 @@ atlas_add_component(
+ 
+ atlas_install_python_modules( python/*.py )
+ atlas_install_scripts( scripts/*.py scripts/*.sh )
++
++atlas_add_test( NtupleFrameRoundtrip_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ntuple_frame_roundtrip.py
++    --geom TI12Data03
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../Control/CalypsoExample/rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++    PROPERTIES TIMEOUT 600
++    POST_EXEC_SCRIPT nopost.sh
++  )
+  
+diff --git a/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py b/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py
+index f7d1ab3f..63ffaf91 100644
+--- a/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py
++++ b/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py
+@@ -24,12 +24,20 @@ def NtupleDumperAlgCfg(flags, OutName, **kwargs):
+     actsExtrapolationTool.MaxSteps = 10000
+     actsExtrapolationTool.TrackingGeometryTool = actsTrackingGeometryTool
+ 
++    vertexingTool = CompFactory.FaserTracking.PointOfClosestApproachSearchTool(
++        "PointOfClosestApproachSearchTool"
++    )
++    vertexingTool.TrackingGeometryTool = actsTrackingGeometryTool
++    vertexingTool.ExtrapolationTool = actsExtrapolationTool
++
+     if not flags.Detector.EnablePreshower:
+         kwargs.setdefault("preshowerCalibratedContainer", "")
+     
+     NtupleDumperAlg = CompFactory.NtupleDumperAlg("NtupleDumperAlg",**kwargs)
+     NtupleDumperAlg.ForceIsMC = 1 if flags.Input.isMC else 0
++    NtupleDumperAlg.TrackingGeometryTool = actsTrackingGeometryTool
+     NtupleDumperAlg.ExtrapolationTool = actsExtrapolationTool
++    NtupleDumperAlg.VertexingTool = vertexingTool
+     acc.addEventAlgo(NtupleDumperAlg)
+ 
+     thistSvc = CompFactory.THistSvc()
+diff --git a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+index dc7af91e..a69e06f6 100755
+--- a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
++++ b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+@@ -86,6 +86,8 @@ parser.add_argument("--fluka", action='store_true',
+                     help="Add FLUKA weights to ntuple")
+ parser.add_argument("--genie", action='store_true',
+                     help="Add Genie weights to ntuple")
++parser.add_argument("--rotateACTS", action='store_true',
++                    help="Rotate ACTS geometry frame")
+ # parser.add_argument("--pixelPreshower", action='store_true',
+                     # help="Enable pixel preshower geometry and PixelLayer track extrapolation branches")
+ 
+@@ -326,6 +328,7 @@ configFlags.Detector.GeometryFaserSCT = True
+ # ! TODO: This needs to happen through AutoConfig, Fix this
+ if configFlags.GeoModel.FaserVersion == "FASERNU-05":
+     configFlags.Detector.GeometryFaserPixel = True
++configFlags.TrackingGeometry.ActsGeometryRotation = args.rotateACTS
+ 
+ configFlags.lock()
+ 
+diff --git a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
+index 210250dc..694c3576 100644
+--- a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
++++ b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
+@@ -32,7 +32,6 @@
+ #include "Acts/Geometry/GeometryIdentifier.hpp"
+ #include "Acts/Geometry/TrackingGeometry.hpp"
+ #include "Acts/Surfaces/Surface.hpp"
+-#include "Acts/Utilities/Helpers.hpp"
+ 
+ #include <GaudiKernel/StatusCode.h>
+ #include <cmath>
+@@ -800,10 +799,6 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+ {
+   clearTree();
+ 
+-  const auto& fgctx = m_trackingGeometryTool->getGeometryContext();
+-  const bool geometryRotation = fgctx.geometryRotation;
+-  const auto rot = fgctx.rotationMatrix();
+-
+   // Define waveform channels on first event
+   if (m_first) {
+     initializeChannelMap();
+@@ -1646,10 +1641,6 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+     m_propagationError = 0;
+   }
+ 
+-  // get geometry context
+-  FaserActsGeometryContext faserGeometryContext = m_trackingGeometryTool->getNominalGeometryContext();
+-  auto gctx = faserGeometryContext.context();
+-
+   // Write out all truth particle barcodes that have a momentum larger than MinMomentum (default is 50 GeV)
+   std::map<int, size_t> truthParticleCount {};
+   if (isMC) {
+@@ -1783,55 +1774,32 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+     m_nHit1.push_back(stationMap.count(1));
+     m_nHit2.push_back(stationMap.count(2));
+     m_nHit3.push_back(stationMap.count(3));
+-    
+ 
+     m_charge.push_back( (int) upstreamParameters->charge() );
+-    
+-    auto posUp = rot.transpose() * (upstreamParameters->position());
+-    auto momUp = rot.transpose() * (upstreamParameters->momentum());
+-    auto posDown = rot.transpose() * (downstreamParameters->position());
+-    auto momDown = rot.transpose() * (downstreamParameters->momentum());
+-    
+-    m_xup.push_back(posUp.x());
+-    m_yup.push_back(posUp.y());
+-    m_zup.push_back(posUp.z());
+-    m_pxup.push_back(momUp.x());
+-    m_pyup.push_back(momUp.y());
+-    m_pzup.push_back(momUp.z());
+-    m_pup.push_back(sqrt( pow(momUp.x(),2) + pow(momUp.y(),2) + pow(momUp.z(),2) ));
+-
+-    m_xdown.push_back(posDown.x());
+-    m_ydown.push_back(posDown.y());
+-    m_zdown.push_back(posDown.z());
+-    m_pxdown.push_back(momDown.x());
+-    m_pydown.push_back(momDown.y());
+-    m_pzdown.push_back(momDown.z());
+-    m_pdown.push_back(sqrt( pow(momDown.x(),2) + pow(momDown.y(),2) + pow(momDown.z(),2) ));
+-
+-
+-   // m_xup.push_back(upstreamParameters->position().z());
+-   // m_yup.push_back(upstreamParameters->position().y());
+-   // m_zup.push_back(upstreamParameters->position().x());
+-   // m_pxup.push_back(upstreamParameters->momentum().z());
+-   // m_pyup.push_back(upstreamParameters->momentum().y());
+-   // m_pzup.push_back(upstreamParameters->momentum().x());
+-   // m_pup.push_back(sqrt( pow(upstreamParameters->momentum().x(),2) + pow(upstreamParameters->momentum().y(),2) + pow(upstreamParameters->momentum().z(),2) ));
+-
+-   // m_xdown.push_back(downstreamParameters->position().z());
+-   // m_ydown.push_back(downstreamParameters->position().y());
+-   // m_zdown.push_back(downstreamParameters->position().x());
+-   // m_pxdown.push_back(downstreamParameters->momentum().z());
+-   // m_pydown.push_back(downstreamParameters->momentum().y());
+-   // m_pzdown.push_back(downstreamParameters->momentum().x());
+-   // m_pdown.push_back(sqrt( pow(downstreamParameters->momentum().x(),2) + pow(downstreamParameters->momentum().y(),2) + pow(downstreamParameters->momentum().z(),2) ));
++
++    m_xup.push_back(upstreamParameters->position().x());
++    m_yup.push_back(upstreamParameters->position().y());
++    m_zup.push_back(upstreamParameters->position().z());
++    m_pxup.push_back(upstreamParameters->momentum().x());
++    m_pyup.push_back(upstreamParameters->momentum().y());
++    m_pzup.push_back(upstreamParameters->momentum().z());
++    m_pup.push_back(sqrt( pow(upstreamParameters->momentum().x(),2) + pow(upstreamParameters->momentum().y(),2) + pow(upstreamParameters->momentum().z(),2) ));
++
++    m_xdown.push_back(downstreamParameters->position().x());
++    m_ydown.push_back(downstreamParameters->position().y());
++    m_zdown.push_back(downstreamParameters->position().z());
++    m_pxdown.push_back(downstreamParameters->momentum().x());
++    m_pydown.push_back(downstreamParameters->momentum().y());
++    m_pzdown.push_back(downstreamParameters->momentum().z());
++    m_pdown.push_back(sqrt( pow(downstreamParameters->momentum().x(),2) + pow(downstreamParameters->momentum().y(),2) + pow(downstreamParameters->momentum().z(),2) ));
+ 
+     // find and store the position of the measurement on track with the largest radius
+     double maxRadius = 0;
+     Amg::Vector3D positionAtMaxRadius {};
+     for (const Trk::TrackParameters* trackParameters : *track->trackParameters()) {
+-      if (radius(rot.transpose() * (trackParameters->position())) > maxRadius) {
+-        maxRadius = radius(rot.transpose() * (trackParameters->position()));
+-        positionAtMaxRadius = rot.transpose() * (trackParameters->position());
++      if (radius(trackParameters->position()) > maxRadius) {
++        maxRadius = radius(trackParameters->position());
++        positionAtMaxRadius = trackParameters->position();
+       }
+     }
+     m_r_atMaxRadius.push_back(maxRadius);
+@@ -1905,7 +1873,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+           m_t_st_y[station].push_back(positions[station].y());
+           m_t_st_z[station].push_back(positions[station].z());
+         }
+-       
++
+         auto momenta = m_fiducialParticleTool->getTruthMomenta(truthParticle->barcode());
+         for (int station = 0; station < 4; ++station) {
+           m_t_st_px[station].push_back(momenta[station].x());
+@@ -1936,6 +1904,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+         m_t_pz.push_back(truthParticle->pz());
+         m_t_theta.push_back(truthParticle->p4().Theta());
+         m_t_phi.push_back(truthParticle->p4().Phi());
++        // std::cout << "Filling t_P with " << truthParticle->p4().P() << std::endl;
+         m_t_p.push_back(truthParticle->p4().P());
+         m_t_pT.push_back(truthParticle->p4().Pt());
+         m_t_eta.push_back(truthParticle->p4().Eta());
+@@ -1993,117 +1962,67 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+     m_yCalo.push_back(999999);
+     m_thetaxCalo.push_back(999999);
+     m_thetayCalo.push_back(999999);
+-    
+-    // Define paramters for track extrapolation from most upstream measurement
+-    
+-    // Propagate in the active ACTS coordinate system; store results in original FASER coordinates.
+-    // geometryRotation must be the same configuration used to build the tracking geometry.
+-    
+-    Acts::RotationMatrix3 rotation1 = Acts::RotationMatrix3::Identity();
+-    rotation1.col(0) = Acts::Vector3(0, -1, 0);
+-    rotation1.col(1) = Acts::Vector3(0, 0, -1);
+-    rotation1.col(2) = Acts::Vector3(1, 0, 0);
+-
+-    auto makePlane = [&](double originalZ) -> std::shared_ptr<const Acts::PlaneSurface> {
+-      if (geometryRotation) {
+-        Acts::Translation3 translation(originalZ, 0., 0.);
+-        return Acts::Surface::makeShared<Acts::PlaneSurface>(
+-            Acts::Transform3(translation * rotation1));
+-      }
+-      return Acts::Surface::makeShared<Acts::PlaneSurface>(
+-          Acts::Vector3(0., 0., originalZ), Acts::Vector3(0., 0., 1.));
+-    };
+-
+-    auto makeStartParameters = [&](const Trk::TrackParameters* trackParameters) {
+-      Amg::Vector3D position = trackParameters->position();
+-      Amg::Vector3D momentum = trackParameters->momentum();
+-      auto surface = makePlane(geometryRotation ? position.x() : position.z());
+-      auto localResult = surface->globalToLocal(gctx, position);
+-      if (!localResult.ok()) {
+-        throw std::runtime_error("globalToLocal transformation failed");
+-      }
+-      Acts::BoundVector parameters = Acts::BoundVector::Zero();
+-      parameters[Acts::eBoundLoc0] = localResult.value().x();
+-      parameters[Acts::eBoundLoc1] = localResult.value().y();
+-      parameters[Acts::eBoundPhi] = momentum.phi();
+-      parameters[Acts::eBoundTheta] = momentum.theta();
+-      parameters[Acts::eBoundQOverP] =
+-          trackParameters->charge() / (momentum.mag() * 1_MeV);
+-      parameters[Acts::eBoundTime] = 0.;
+-      Acts::BoundSquareMatrix covariance = Acts::BoundSquareMatrix::Identity();
+-      return Acts::BoundTrackParameters(
+-          std::move(surface), parameters, covariance, Acts::ParticleHypothesis::muon());
+-    };
+-
+-    auto startParameters_up = makeStartParameters(upstreamParameters);
+-    auto startParameters_down = makeStartParameters(downstreamParameters);
+-
+-    // Only the output is transformed back; propagation is never performed in the output frame.
+-    auto storeExtrapolation = [&](const Acts::BoundTrackParameters& result,
+-                                  auto& xOutput, auto& yOutput,
+-                                  auto& thetaXOutput, auto& thetaYOutput) {
+-      Acts::Vector3 position = result.position(gctx);
+-      Acts::Vector3 momentum = result.momentum();
+-      position = (rot.transpose() * position).eval();
+-      momentum = (rot.transpose() * momentum).eval();
+-      xOutput[m_longTracks] = position.x();
+-      yOutput[m_longTracks] = position.y();
+-      thetaXOutput[m_longTracks] = std::atan2(momentum.x(), momentum.z());
+-      thetaYOutput[m_longTracks] = std::atan2(momentum.y(), momentum.z());
+-    };
+-
+-    auto targetSurface_VetoNu = makePlane(-3112.0);
+-    auto targetParameters_VetoNu = m_extrapolationTool->propagate(
+-        ctx, startParameters_up, *targetSurface_VetoNu, Acts::Direction::Backward);
+-    if (targetParameters_VetoNu) {
+-      storeExtrapolation(*targetParameters_VetoNu, m_xVetoNu, m_yVetoNu, m_thetaxVetoNu, m_thetayVetoNu);
++
++    // Define GeoModel track states for extrapolation from most upstream and downstream measurements
++    GeoModelExtrapolationState startState_up;
++    startState_up.position = upstreamParameters->position();
++    startState_up.momentum = upstreamParameters->momentum();
++    startState_up.charge = upstreamParameters->charge();
++
++    GeoModelExtrapolationState startState_down;
++    startState_down.position = downstreamParameters->position();
++    startState_down.momentum = downstreamParameters->momentum();
++    startState_down.charge = downstreamParameters->charge();
++
++    // Extrapolate track to scintillators
++    if (auto target_VetoNu = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_up, -3112.0)) {
++      m_xVetoNu[m_longTracks] = target_VetoNu->position.x();
++      m_yVetoNu[m_longTracks] = target_VetoNu->position.y();
++      m_thetaxVetoNu[m_longTracks] = atan(target_VetoNu->momentum[0] / target_VetoNu->momentum[2]);
++      m_thetayVetoNu[m_longTracks] = atan(target_VetoNu->momentum[1] / target_VetoNu->momentum[2]);
+     } else {
+       ATH_MSG_INFO("vetoNu null targetParameters");
+     }
+ 
+-    auto targetSurface_Veto1 = makePlane(-1769.65);
+-    auto targetParameters_Veto1 = m_extrapolationTool->propagate(
+-        ctx, startParameters_up, *targetSurface_Veto1, posUp.z() > -1769.65 ? Acts::Direction::Backward : Acts::Direction::Forward); // If hit starts in IFT go forward otherwise backward
+-    if (targetParameters_Veto1) {
+-      storeExtrapolation(*targetParameters_Veto1, m_xVetoStation1, m_yVetoStation1, m_thetaxVetoStation1, m_thetayVetoStation1);
++    if (auto target_Veto1 = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_up, -1769.65)) {
++      m_xVetoStation1[m_longTracks] = target_Veto1->position.x();
++      m_yVetoStation1[m_longTracks] = target_Veto1->position.y();
++      m_thetaxVetoStation1[m_longTracks] = atan(target_Veto1->momentum[0] / target_Veto1->momentum[2]);
++      m_thetayVetoStation1[m_longTracks] = atan(target_Veto1->momentum[1] / target_Veto1->momentum[2]);
+     } else {
+       ATH_MSG_INFO("veto1 null targetParameters");
+     }
+ 
+-    auto targetSurface_Veto2 = makePlane(-1609.65);
+-    auto targetParameters_Veto2 = m_extrapolationTool->propagate(
+-        ctx, startParameters_up, *targetSurface_Veto2, posUp.z() > -1609.65 ? Acts::Direction::Backward : Acts::Direction::Forward); // If hit starts in IFT go forward otherwise backward
+-    if (targetParameters_Veto2) {
+-      storeExtrapolation(*targetParameters_Veto2, m_xVetoStation2, m_yVetoStation2, m_thetaxVetoStation2, m_thetayVetoStation2);
++    if (auto target_Veto2 = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_up, -1609.65)) {
++      m_xVetoStation2[m_longTracks] = target_Veto2->position.x();
++      m_yVetoStation2[m_longTracks] = target_Veto2->position.y();
++      m_thetaxVetoStation2[m_longTracks] = atan(target_Veto2->momentum[0] / target_Veto2->momentum[2]);
++      m_thetayVetoStation2[m_longTracks] = atan(target_Veto2->momentum[1] / target_Veto2->momentum[2]);
+     } else {
+       ATH_MSG_INFO("veto2 null targetParameters");
+     }
+ 
+-    auto targetSurface_Trig = makePlane(0.0);
+-    auto targetParameters_Trig = m_extrapolationTool->propagate(
+-        ctx, startParameters_up, *targetSurface_Trig, posUp.z() >= 0.0 ? Acts::Direction::Backward : Acts::Direction::Forward); // must extrapolate backwards to trig plane if track starts in station 1
+-    if (targetParameters_Trig) {
+-      storeExtrapolation(*targetParameters_Trig, m_xTrig, m_yTrig, m_thetaxTrig, m_thetayTrig);
++    if (auto target_Trig = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_up, 0.0)) {
++      m_xTrig[m_longTracks] = target_Trig->position.x();
++      m_yTrig[m_longTracks] = target_Trig->position.y();
++      m_thetaxTrig[m_longTracks] = atan(target_Trig->momentum[0] / target_Trig->momentum[2]);
++      m_thetayTrig[m_longTracks] = atan(target_Trig->momentum[1] / target_Trig->momentum[2]);
+     } else {
+       ATH_MSG_INFO("Trig null targetParameters");
+     }
+ 
+-    // TODO: Adapt Pixel Preshower extrapolation to the rotated ACTS geometry.
+     if (m_usePixelPreshower) {
+       for (int i = 0; i < 4; ++i) {
+         if (m_pixelSurfaces[i].empty()) continue;
+ 
+-        auto referenceSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-            Acts::Vector3(0, 0, m_pixelLayerReferenceZ[i]), Acts::Vector3(0, 0, 1));
+-        std::optional<const Acts::BoundTrackParameters> referenceParameters =
+-            m_extrapolationTool->propagate(
+-                ctx, startParameters_down, *referenceSurface, Acts::Direction::Forward);
+-        if (!referenceParameters) {
++        const auto referenceState =
++            m_extrapolationTool->propagateToGeoModelZ(ctx, startState_down, m_pixelLayerReferenceZ[i]);
++        if (!referenceState) {
+           ATH_MSG_INFO("PixelLayer" << i << " null referenceParameters");
+           continue;
+         }
+ 
+-        const auto referencePosition = referenceParameters->position(gctx);
++        const auto& referencePosition = referenceState->position;
+         const PixelSurfaceGeometry* closestSurface = nullptr;
+         double closestDistance2 = std::numeric_limits<double>::max();
+         for (const auto& surface : m_pixelSurfaces[i]) {
+@@ -2117,75 +2036,62 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+         }
+         if (!closestSurface) continue;
+ 
+-        auto targetSurface_Pixel = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-            closestSurface->center, closestSurface->normal);
+-        std::optional<const Acts::BoundTrackParameters> targetParameters_Pixel =
+-            m_extrapolationTool->propagate(ctx, startParameters_down, *targetSurface_Pixel, Acts::Direction::Forward);
+-        if (targetParameters_Pixel) {
+-          auto targetPosition_Pixel = targetParameters_Pixel->position(gctx);
+-          auto targetMomentum_Pixel = targetParameters_Pixel->momentum();
+-          m_xPixelLayer[i][m_longTracks] = targetPosition_Pixel.x();
+-          m_yPixelLayer[i][m_longTracks] = targetPosition_Pixel.y();
+-          m_thetaxPixelLayer[i][m_longTracks] = atan(targetMomentum_Pixel[0] / targetMomentum_Pixel[2]);
+-          m_thetayPixelLayer[i][m_longTracks] = atan(targetMomentum_Pixel[1] / targetMomentum_Pixel[2]);
++        if (auto target_Pixel = m_extrapolationTool->propagateToGeoModelPlane(
++                ctx, startState_down, closestSurface->center, closestSurface->normal)) {
++          m_xPixelLayer[i][m_longTracks] = target_Pixel->position.x();
++          m_yPixelLayer[i][m_longTracks] = target_Pixel->position.y();
++          m_thetaxPixelLayer[i][m_longTracks] = atan(target_Pixel->momentum[0] / target_Pixel->momentum[2]);
++          m_thetayPixelLayer[i][m_longTracks] = atan(target_Pixel->momentum[1] / target_Pixel->momentum[2]);
+         } else {
+           ATH_MSG_INFO("PixelLayer" << i << " null targetParameters");
+         }
+       }
+ 
+       for (int plate = 0; plate < 2; ++plate) {
+-        auto targetSurface_PreshowerScint = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-            m_preshowerScintCenter[plate], m_preshowerScintNormal[plate]);
+-        std::optional<const Acts::BoundTrackParameters> targetParameters_PreshowerScint =
+-            m_extrapolationTool->propagate(
+-                ctx, startParameters_down, *targetSurface_PreshowerScint,
+-                Acts::Direction::Forward);
+-        if (targetParameters_PreshowerScint) {
+-          const auto targetPosition = targetParameters_PreshowerScint->position(gctx);
+-          const auto targetMomentum = targetParameters_PreshowerScint->momentum();
+-          m_xPreshowerScint[plate][m_longTracks] = targetPosition.x();
+-          m_yPreshowerScint[plate][m_longTracks] = targetPosition.y();
++        if (auto target_PreshowerScint = m_extrapolationTool->propagateToGeoModelPlane(
++                ctx, startState_down, m_preshowerScintCenter[plate], m_preshowerScintNormal[plate])) {
++          m_xPreshowerScint[plate][m_longTracks] = target_PreshowerScint->position.x();
++          m_yPreshowerScint[plate][m_longTracks] = target_PreshowerScint->position.y();
+           m_thetaxPreshowerScint[plate][m_longTracks] =
+-              atan(targetMomentum[0] / targetMomentum[2]);
++              atan(target_PreshowerScint->momentum[0] / target_PreshowerScint->momentum[2]);
+           m_thetayPreshowerScint[plate][m_longTracks] =
+-              atan(targetMomentum[1] / targetMomentum[2]);
++              atan(target_PreshowerScint->momentum[1] / target_PreshowerScint->momentum[2]);
+         } else {
+           ATH_MSG_INFO("Preshower " << (plate == 0 ? "front" : "rear")
+                        << " scintillator null targetParameters");
+         }
+       }
+-    }else{
+-      auto targetSurface_Preshower1 = makePlane(2582.68);
+-      auto targetParameters_Preshower1 = m_extrapolationTool->propagate(
+-          ctx, startParameters_down, *targetSurface_Preshower1, Acts::Direction::Forward);
+-      if (targetParameters_Preshower1) {
+-        storeExtrapolation(*targetParameters_Preshower1, m_xPreshower1, m_yPreshower1, m_thetaxPreshower1, m_thetayPreshower1);
++    } else {
++      if (auto target_Preshower1 = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_down, 2582.68)) {
++        m_xPreshower1[m_longTracks] = target_Preshower1->position.x();
++        m_yPreshower1[m_longTracks] = target_Preshower1->position.y();
++        m_thetaxPreshower1[m_longTracks] = atan(target_Preshower1->momentum[0] / target_Preshower1->momentum[2]);
++        m_thetayPreshower1[m_longTracks] = atan(target_Preshower1->momentum[1] / target_Preshower1->momentum[2]);
+       } else {
+         ATH_MSG_INFO("Preshower1 null targetParameters");
+       }
+ 
+-      auto targetSurface_Preshower2 = makePlane(2657.68);
+-      auto targetParameters_Preshower2 = m_extrapolationTool->propagate(
+-          ctx, startParameters_down, *targetSurface_Preshower2, Acts::Direction::Forward);
+-      if (targetParameters_Preshower2) {
+-        storeExtrapolation(*targetParameters_Preshower2, m_xPreshower2, m_yPreshower2, m_thetaxPreshower2, m_thetayPreshower2);
++      if (auto target_Preshower2 = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_down, 2657.68)) {
++        m_xPreshower2[m_longTracks] = target_Preshower2->position.x();
++        m_yPreshower2[m_longTracks] = target_Preshower2->position.y();
++        m_thetaxPreshower2[m_longTracks] = atan(target_Preshower2->momentum[0] / target_Preshower2->momentum[2]);
++        m_thetayPreshower2[m_longTracks] = atan(target_Preshower2->momentum[1] / target_Preshower2->momentum[2]);
+       } else {
+         ATH_MSG_INFO("Preshower2 null targetParameters");
+       }
+     }
+ 
+-    auto targetSurface_Calo = makePlane(2760.0);
+-    auto targetParameters_Calo = m_extrapolationTool->propagate(
+-        ctx, startParameters_down, *targetSurface_Calo, Acts::Direction::Forward);
+-    if (targetParameters_Calo) {
+-      storeExtrapolation(*targetParameters_Calo, m_xCalo, m_yCalo, m_thetaxCalo, m_thetayCalo);
++    if (auto target_Calo = m_extrapolationTool->propagateToGeoModelZ(ctx, startState_down, 2760.0)) {
++      m_xCalo[m_longTracks] = target_Calo->position.x();
++      m_yCalo[m_longTracks] = target_Calo->position.y();
++      m_thetaxCalo[m_longTracks] = atan(target_Calo->momentum[0] / target_Calo->momentum[2]);
++      m_thetayCalo[m_longTracks] = atan(target_Calo->momentum[1] / target_Calo->momentum[2]);
+     } else {
+       ATH_MSG_INFO("Calo null targetParameters");
+     }
+ 
+     m_longTracks++;
+-    } //end loop over tracks
+-
++  } //end loop over tracks
+   // std::cout << "number of reco tracks: " << m_longTracks << std::endl; 
+ 
+   // Clear old vertex values
+@@ -2202,139 +2108,44 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+   m_vertex_pz1 = 0.;
+   m_vertex_p1 = 0.;
+ 
+-  // Vertex reconstruction
+   if (m_runVertexing && goodTracks.size() >= 2) {
+-    m_two_tracks++;
+-  
++    m_two_tracks ++;
++
+     // sort tracks by momentum and reconstruct vertex
+-    std::sort(goodTracks.begin(), goodTracks.end(), [geometryRotation](const Trk::Track *lhs, const Trk::Track *rhs){
+-      if (geometryRotation){
+-        return lhs->trackParameters()->front()->momentum().x() < rhs->trackParameters()->front()->momentum().x();
+-      }else{
+-          return lhs->trackParameters()->front()->momentum().z() < rhs->trackParameters()->front()->momentum().z();
+-      }
++    std::sort(goodTracks.begin(), goodTracks.end(), [](const Trk::Track *lhs, const Trk::Track *rhs){
++      return lhs->trackParameters()->front()->momentum().z() < rhs->trackParameters()->front()->momentum().z();
+     });
+     std::vector<const Trk::Track*> lowMomentumTracks {goodTracks[0], goodTracks[1]};
+-  
+-  
+-    // Perform vertex reconstruction in the current geometry.
+-    std::optional<FaserTracking::POCA> vertex =
+-        m_vertexingTool->getVertex(lowMomentumTracks);
+-  
++
++    std::optional<FaserTracking::POCA> vertex = m_vertexingTool->getVertex(lowMomentumTracks);
+     if (vertex) {
+-  
+-      // Vertex position in the current reconstruction coordinates.
+-      Eigen::Vector3d vertexPosition = vertex->position;
+-  
+-      // Coordinate along the beam direction in the current geometry.
+-      // beforeGeo: z-axis
+-      // afterGeo:  x-axis
+-      double vertexBeamCoordinate =
+-          geometryRotation ? vertexPosition.x() : vertexPosition.z();
+-  
+-      // Extrapolate tracks BEFORE converting the vertex position.
+-      auto vertexTrackParameters0 =
+-          m_vertexingTool->extrapolateTrack(
+-              goodTracks[0], vertexBeamCoordinate);
+-  
+-      auto vertexTrackParameters1 =
+-          m_vertexingTool->extrapolateTrack(
+-              goodTracks[1], vertexBeamCoordinate);
+-  
+-      // Convert vertex position back to original FASER coordinates.
+-      if (geometryRotation) {
+-        vertexPosition = (rot.transpose() * vertexPosition).eval();
+-      }
+-  
+-      m_vertex_x = vertexPosition.x();
+-      m_vertex_y = vertexPosition.y();
+-      m_vertex_z = vertexPosition.z();
+-  
++      Eigen::Vector3d position = vertex->position;
++      m_vertex_x = position.x();
++      m_vertex_y = position.y();
++      m_vertex_z = position.z();
+       m_vertex_chi2 = vertex->chi2;
+       m_verticies++;
+-  
+-      // Store momentum of track 0 in original FASER coordinates.
++
++      // get track parameters of two tracks with lowest momentum at vertex
++      auto vertexTrackParameters0 = m_vertexingTool->extrapolateTrack(goodTracks[0], m_vertex_z);
+       if (vertexTrackParameters0) {
+-  
+-        Eigen::Vector3d momentum0 =
+-            vertexTrackParameters0->momentum();
+-  
+-        if (geometryRotation) {
+-          momentum0 = (rot.transpose() * momentum0).eval();
+-        }
+-  
+-        // Convert GeV to MeV.
+-        m_vertex_px0 = momentum0.x() * 1e3;
+-        m_vertex_py0 = momentum0.y() * 1e3;
+-        m_vertex_pz0 = momentum0.z() * 1e3;
+-  
+-        m_vertex_p0 = momentum0.norm() * 1e3;
++	// convert momentum from GeV to MeV
++	m_vertex_px0 = vertexTrackParameters0->momentum().x() * 1e3;
++	m_vertex_py0 = vertexTrackParameters0->momentum().y() * 1e3;
++	m_vertex_pz0 = vertexTrackParameters0->momentum().z() * 1e3;
++	m_vertex_p0 = std::sqrt(m_vertex_px0*m_vertex_px0 + m_vertex_py0*m_vertex_py0 + m_vertex_pz0*m_vertex_pz0);
+       }
+-  
+-      // Store momentum of track 1 in original FASER coordinates.
++      auto vertexTrackParameters1 = m_vertexingTool->extrapolateTrack(goodTracks[1], m_vertex_z);
+       if (vertexTrackParameters1) {
+-  
+-        Eigen::Vector3d momentum1 =
+-            vertexTrackParameters1->momentum();
+-  
+-        if (geometryRotation) {
+-          momentum1 = (rot.transpose() * momentum1).eval();
+-        }
+-  
+-        // Convert GeV to MeV.
+-        m_vertex_px1 = momentum1.x() * 1e3;
+-        m_vertex_py1 = momentum1.y() * 1e3;
+-        m_vertex_pz1 = momentum1.z() * 1e3;
+-  
+-        m_vertex_p1 = momentum1.norm() * 1e3;
++	// convert momentum from GeV to MeV
++	m_vertex_px1 = vertexTrackParameters1->momentum().x() * 1e3;
++	m_vertex_py1 = vertexTrackParameters1->momentum().y() * 1e3;
++	m_vertex_pz1 = vertexTrackParameters1->momentum().z() * 1e3;
++	m_vertex_p1 = std::sqrt(m_vertex_px1*m_vertex_px1 + m_vertex_py1*m_vertex_py1 + m_vertex_pz1*m_vertex_pz1);
+       }
+     }
+   }
+ 
+-
+-
+-  //if (m_runVertexing && goodTracks.size() >= 2) {
+-  //  m_two_tracks ++;
+-  //  
+-  //  // sort tracks by momentum and reconstruct vertex
+-  //  std::sort(goodTracks.begin(), goodTracks.end(), [](const Trk::Track *lhs, const Trk::Track *rhs){
+-  //    if (geometryRotation){
+-  //      return lhs->trackParameters()->front()->momentum().x() < rhs->trackParameters()->front()->momentum().x();
+-  //    }else{
+-  //        return lhs->trackParameters()->front()->momentum().z() < rhs->trackParameters()->front()->momentum().z();
+-  //    }
+-  //  });
+-  //  std::vector<const Trk::Track*> lowMomentumTracks {goodTracks[0], goodTracks[1]};
+-
+-  //  std::optional<FaserTracking::POCA> vertex = m_vertexingTool->getVertex(lowMomentumTracks);
+-  //  if (vertex) {
+-  //    Eigen::Vector3d position = vertex->position;
+-  //    m_vertex_x = position.x();
+-  //    m_vertex_y = position.y();
+-  //    m_vertex_z = position.z();
+-  //    m_vertex_chi2 = vertex->chi2;
+-  //    m_verticies++;
+-  //    
+-  //    // get track parameters of two tracks with lowest momentum at vertex
+-  //    auto vertexTrackParameters0 = m_vertexingTool->extrapolateTrack(goodTracks[0], m_vertex_z);
+-  //    if (vertexTrackParameters0) {
+-  //      // convert momentum from GeV to MeV
+-  //      m_vertex_px0 = vertexTrackParameters0->momentum().x() * 1e3;
+-  //      m_vertex_py0 = vertexTrackParameters0->momentum().y() * 1e3;
+-  //      m_vertex_pz0 = vertexTrackParameters0->momentum().z() * 1e3;
+-  //      m_vertex_p0 = std::sqrt(m_vertex_px0*m_vertex_px0 + m_vertex_py0*m_vertex_py0 + m_vertex_pz0*m_vertex_pz0);
+-  //    }
+-  //    auto vertexTrackParameters1 = m_vertexingTool->extrapolateTrack(goodTracks[1], m_vertex_z);
+-  //    if (vertexTrackParameters1) {
+-  //      // convert momentum from GeV to MeV
+-  //      m_vertex_px1 = vertexTrackParameters1->momentum().x() * 1e3;
+-  //      m_vertex_py1 = vertexTrackParameters1->momentum().y() * 1e3;
+-  //      m_vertex_pz1 = vertexTrackParameters1->momentum().z() * 1e3;
+-  //      m_vertex_p1 = std::sqrt(m_vertex_px1*m_vertex_px1 + m_vertex_py1*m_vertex_py1 + m_vertex_pz1*m_vertex_pz1);
+-  //    }
+-  //  }
+-  //}
+-
+   if (!isMC) {
+     if (m_doTrackFilter) { // filter events: colliding bunches have at least one long track, non-colliding bunches have at least one long track or one calo module with raw_peak > 3 mV
+       if (m_longTracks == 0 && abs(m_distanceToCollidingBCID) <= 1) {
+diff --git a/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py b/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py
+new file mode 100644
+index 00000000..b21e16ba
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py
+@@ -0,0 +1,232 @@
++#!/usr/bin/env python
++"""Verify Option A cross-frame roundtrip: rotated xAOD read by NtupleDumperAlg with ActsGeometryRotation OFF vs ON."""
++
++import argparse
++import math
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++TRACK_VEC_BRANCHES = (
++    "Track_x0", "Track_y0", "Track_z0",
++    "Track_px0", "Track_py0", "Track_pz0",
++    "Track_x1", "Track_y1", "Track_z1",
++    "Track_px1", "Track_py1", "Track_pz1",
++    "Track_X_atVetoNu", "Track_Y_atVetoNu", "Track_ThetaX_atVetoNu", "Track_ThetaY_atVetoNu",
++    "Track_X_atVetoStation1", "Track_Y_atVetoStation1", "Track_ThetaX_atVetoStation1", "Track_ThetaY_atVetoStation1",
++    "Track_X_atVetoStation2", "Track_Y_atVetoStation2", "Track_ThetaX_atVetoStation2", "Track_ThetaY_atVetoStation2",
++    "Track_X_atTrig", "Track_Y_atTrig", "Track_ThetaX_atTrig", "Track_ThetaY_atTrig",
++    "Track_X_atPreshower1", "Track_Y_atPreshower1", "Track_ThetaX_atPreshower1", "Track_ThetaY_atPreshower1",
++    "Track_X_atPreshower2", "Track_Y_atPreshower2", "Track_ThetaX_atPreshower2", "Track_ThetaY_atPreshower2",
++    "Track_X_atCalo", "Track_Y_atCalo", "Track_ThetaX_atCalo", "Track_ThetaY_atCalo",
++)
++
++VERTEX_SCALAR_BRANCHES = (
++    "vertex_x", "vertex_y", "vertex_z", "vertex_chi2",
++    "vertex_px0", "vertex_py0", "vertex_pz0",
++    "vertex_px1", "vertex_py1", "vertex_pz1",
++)
++
++GEOM_MAP = {
++    "TI12Data05": ("FASERNU-05", "OFLCOND-FASER-06"),
++    "TI12Data04": ("FASERNU-04", "OFLCOND-FASER-06"),
++    "TI12Data03": ("FASERNU-03", "OFLCOND-FASER-04"),
++    "TI12DataCaloNu": ("FASERNU-CALONU", "OFLCOND-FASER-CALONU"),
++}
++
++
++def run_ntuple_dumper(xaod_file: Path, outfile: Path, geom: str, rotate_acts: bool) -> int:
++    """Invoke NtupleDumperAlgCfg directly (isolated from upstream faser_ntuple_maker.py CLI quirks)."""
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++
++    Configurable.configurableRun3Behavior = True
++
++    if geom not in GEOM_MAP:
++        raise ValueError(f"Unsupported geometry: {geom}")
++
++    configFlags = initConfigFlags()
++    configFlags.Input.Files = [str(xaod_file)]
++    configFlags.GeoModel.FaserVersion, configFlags.IOVDb.GlobalTag = GEOM_MAP[geom]
++    configFlags.Input.isMC = False
++    configFlags.IOVDb.DatabaseInstance = "CONDBR3"
++    configFlags.Input.ProjectName = "data21"
++    configFlags.Common.isOnline = False
++    configFlags.Beam.NumberOfCollisions = 0.0
++    configFlags.Detector.GeometryFaserSCT = True
++    if configFlags.GeoModel.FaserVersion == "FASERNU-05":
++        configFlags.Detector.GeometryFaserPixel = True
++    configFlags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    configFlags.lock()
++
++    acc = MainServicesCfg(configFlags)
++    acc.merge(PoolReadCfg(configFlags))
++    acc.merge(GhostBustersCfg(configFlags))
++
++    extra_kwargs = {"TrackType": "forward", "UseIFT": False}
++    if geom == "TI12Data05":
++        extra_kwargs["UsePixelPreshower"] = True
++
++    acc.merge(
++        NtupleDumperAlgCfg(
++            configFlags,
++            str(outfile),
++            DoBlinding=False,
++            OnlyBlinded=False,
++            DoScintFilter=False,
++            DoTrackFilter=False,
++            DoTrigFilter=False,
++            UseLateTriggers=False,
++            StableOnly=False,
++            CosmicsOnly=False,
++            DoRandomFilter=False,
++            DoRandomOnlyFilter=False,
++            VetoVetoNuTimeDifference=33.165,
++            PreshowerVetoNuTimeDifference=53.625,
++            **extra_kwargs,
++        )
++    )
++
++    event_loop_mgr = CompFactory.AthenaEventLoopMgr()
++    event_loop_mgr.EventPrintoutInterval = 1000
++    acc.addService(event_loop_mgr)
++
++    replica_svc = acc.getService("DBReplicaSvc")
++    replica_svc.COOLSQLiteVetoPattern = ""
++    replica_svc.UseCOOLSQLite = True
++    replica_svc.UseCOOLFrontier = False
++    replica_svc.UseGeomSQLite = True
++
++    sc = acc.run(maxEvents=-1)
++    return 0 if sc.isSuccess() else 1
++
++
++def compare_ntuples(unrot_path: Path, rot_path: Path, tol: float) -> int:
++    import ROOT
++
++    f_unrot = ROOT.TFile.Open(str(unrot_path))
++    f_rot = ROOT.TFile.Open(str(rot_path))
++    if not f_unrot or f_unrot.IsZombie() or not f_rot or f_rot.IsZombie():
++        print("FAIL: could not open output PHYS ROOT files")
++        return 1
++
++    t_unrot = f_unrot.Get("nt")
++    t_rot = f_rot.Get("nt")
++    if not t_unrot or not t_rot:
++        print("FAIL: missing 'nt' TTree")
++        return 1
++
++    n_unrot = t_unrot.GetEntries()
++    n_rot = t_rot.GetEntries()
++    if n_unrot == 0 or n_unrot != n_rot:
++        print(f"FAIL: entry count mismatch: unrot={n_unrot}, rot={n_rot}")
++        return 1
++
++    total_tracks = 0
++    max_diff = 0.0
++    worst_branch = ""
++    for i in range(n_unrot):
++        t_unrot.GetEntry(i)
++        t_rot.GetEntry(i)
++        if t_unrot.longTracks != t_rot.longTracks:
++            print(f"FAIL: event {i} longTracks mismatch: {t_unrot.longTracks} vs {t_rot.longTracks}")
++            return 1
++        total_tracks += t_unrot.longTracks
++
++        for bname in TRACK_VEC_BRANCHES:
++            v0 = getattr(t_unrot, bname)
++            v1 = getattr(t_rot, bname)
++            if len(v0) != len(v1):
++                print(f"FAIL: event {i} branch {bname} length mismatch: {len(v0)} vs {len(v1)}")
++                return 1
++            for a, b in zip(v0, v1):
++                if not (math.isfinite(a) and math.isfinite(b)):
++                    print(f"FAIL: event {i} branch {bname} non-finite value ({a}, {b})")
++                    return 1
++                diff = abs(a - b)
++                if diff > max_diff:
++                    max_diff = diff
++                    worst_branch = bname
++
++        for bname in VERTEX_SCALAR_BRANCHES:
++            a = float(getattr(t_unrot, bname))
++            b = float(getattr(t_rot, bname))
++            if not (math.isfinite(a) and math.isfinite(b)):
++                print(f"FAIL: event {i} branch {bname} non-finite value ({a}, {b})")
++                return 1
++            diff = abs(a - b)
++            if diff > max_diff:
++                max_diff = diff
++                worst_branch = bname
++
++    if total_tracks == 0:
++        print(f"FAIL: no reconstructed tracks found across {n_unrot} events")
++        return 1
++    if max_diff > tol:
++        print(f"FAIL: max cross-frame diff {max_diff:.3e} on {worst_branch} exceeds tol {tol:.3e}")
++        return 1
++
++    print(
++        f"PASS: compared {n_unrot} events ({total_tracks} tracks); "
++        f"max cross-frame diff = {max_diff:.3e} ({worst_branch or 'none'})"
++    )
++    return 0
++
++
++def main(args) -> int:
++    if args.run_dumper:
++        if args.outfile is None:
++            raise ValueError("--outfile is required with --run-dumper")
++        return run_ntuple_dumper(args.raw_file.resolve(), args.outfile.resolve(), args.geom, args.rotateACTS)
++
++    raw_file = args.raw_file.resolve()
++    if not raw_file.is_file():
++        raise FileNotFoundError(f"Raw input file does not exist: {raw_file}")
++
++    with TemporaryDirectory(prefix="FaserNtupleRoundtrip-") as workdir:
++        wdir = Path(workdir)
++        reco_cmd = ["faser_reco.py", "--geom", args.geom, "--rotateACTS"]
++        if args.nevents > 0:
++            reco_cmd += ["-n", str(args.nevents)]
++        reco_cmd.append(str(raw_file))
++        subprocess.run(reco_cmd, cwd=wdir, check=True)
++
++        xaod_file = wdir / f"{raw_file.stem}-xAOD.root"
++        if not xaod_file.is_file():
++            raise FileNotFoundError(f"Reconstruction did not write {xaod_file}")
++
++        this_script = str(Path(__file__).resolve())
++        unrot_dir = wdir / "dumper_unrot"
++        rot_dir = wdir / "dumper_rot"
++        unrot_dir.mkdir()
++        rot_dir.mkdir()
++        phys_unrot = wdir / "phys_unrot.root"
++        phys_rot = wdir / "phys_rot.root"
++        base_dumper = [sys.executable, this_script, "--run-dumper", "--geom", args.geom]
++        subprocess.run(
++            base_dumper + ["--outfile", str(phys_unrot), str(xaod_file)],
++            cwd=unrot_dir, check=True,
++        )
++        subprocess.run(
++            base_dumper + ["--rotateACTS", "--outfile", str(phys_rot), str(xaod_file)],
++            cwd=rot_dir, check=True,
++        )
++        return compare_ntuples(phys_unrot, phys_rot, args.tol)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("raw_file", type=Path)
++    parser.add_argument("--geom", default="TI12Data03")
++    parser.add_argument("-n", "--nevents", type=int, default=20)
++    parser.add_argument("--tol", type=float, default=1e-5)
++    parser.add_argument("--run-dumper", action="store_true", help=argparse.SUPPRESS)
++    parser.add_argument("--outfile", type=Path, default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--rotateACTS", action="store_true", help=argparse.SUPPRESS)
++    raise SystemExit(main(parser.parse_args()))
+diff --git a/Tracking/Acts/ActsInterop/ActsInterop/CurvilinearCovarianceTransforms.h b/Tracking/Acts/ActsInterop/ActsInterop/CurvilinearCovarianceTransforms.h
+new file mode 100644
+index 00000000..86ef0bdf
+--- /dev/null
++++ b/Tracking/Acts/ActsInterop/ActsInterop/CurvilinearCovarianceTransforms.h
+@@ -0,0 +1,314 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef ACTSINTEROP_CURVILINEARCOVARIANCETRANSFORMS_H
++#define ACTSINTEROP_CURVILINEARCOVARIANCETRANSFORMS_H
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/Geometry/GeometryContext.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Surfaces/Surface.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <memory>
++
++namespace FaserActs {
++
++inline constexpr double kAngularJacobianMinSinTheta = 1e-12;
++inline constexpr double kMinPlaneProjectionCosine = 1e-6;
++
++/// Athena Trk::CurvilinearUVT orthonormal transverse basis (uF x vF = tF).
++inline void athenaCurvilinearBasis(const Acts::Vector3& dirFaser,
++                                   Acts::Vector3& uF,
++                                   Acts::Vector3& vF) {
++  const Acts::Vector3 tF = dirFaser.normalized();
++  const Acts::Vector3 ref = (std::abs(tF.z()) < 0.99)
++                                ? Acts::Vector3::UnitZ()
++                                : Acts::Vector3::UnitX();
++  uF = (-(tF.cross(ref))).normalized();
++  vF = tF.cross(uF).normalized();
++}
++
++namespace detail {
++
++inline void sphericalTangentBasis(const Acts::Vector3& dirUnit,
++                                  Acts::Vector3& ePhi,
++                                  Acts::Vector3& eTheta,
++                                  double& sinTheta) {
++  sinTheta = std::hypot(dirUnit.x(), dirUnit.y());
++  if (sinTheta > 1e-15) {
++    ePhi = Acts::Vector3(-dirUnit.y() / sinTheta, dirUnit.x() / sinTheta, 0.0);
++    eTheta = ePhi.cross(dirUnit).normalized();
++  } else {
++    ePhi = Acts::Vector3::UnitY();
++    eTheta = ePhi.cross(dirUnit).normalized();
++    ePhi = dirUnit.cross(eTheta).normalized();
++  }
++}
++
++inline Eigen::Matrix2d parallacticRotation(const Acts::Vector3& dirFUnit,
++                                           const Acts::RotationMatrix3& R,
++                                           double& sinThetaF,
++                                           double& sinThetaA) {
++  const Acts::Vector3 dirAUnit = (R * dirFUnit).normalized();
++  Acts::Vector3 ePhiF, eThetaF, ePhiA, eThetaA;
++  sphericalTangentBasis(dirFUnit, ePhiF, eThetaF, sinThetaF);
++  sphericalTangentBasis(dirAUnit, ePhiA, eThetaA, sinThetaA);
++  const Acts::Vector3 rEPhiF = R * ePhiF;
++  double c = ePhiA.dot(rEPhiF);
++  double s = eThetaA.dot(rEPhiF);
++  const double norm = std::hypot(c, s);
++  if (norm > 0.0) {
++    c /= norm;
++    s /= norm;
++  } else {
++    c = 1.0;
++    s = 0.0;
++  }
++  Eigen::Matrix2d q;
++  q << c, -s, s, c;
++  return q;
++}
++
++}  // namespace detail
++
++/// Exact d(phi_A, theta_A) / d(phi_F, theta_F) for arbitrary SO(3) rotation R.
++inline Eigen::Matrix2d angularJacobianGeoModelToActs(
++    const Acts::Vector3& dirFaser,
++    const Acts::Transform3& geomodelToActs) {
++  double sinThetaF = 0.0;
++  double sinThetaA = 0.0;
++  const Eigen::Matrix2d q = detail::parallacticRotation(
++      dirFaser.normalized(), geomodelToActs.linear(), sinThetaF, sinThetaA);
++  const double sF = std::max(sinThetaF, kAngularJacobianMinSinTheta);
++  const double sA = std::max(sinThetaA, kAngularJacobianMinSinTheta);
++  Eigen::Matrix2d j;
++  j(0, 0) = (sF / sA) * q(0, 0);
++  j(0, 1) = (1.0 / sA) * q(0, 1);
++  j(1, 0) = sF * q(1, 0);
++  j(1, 1) = q(1, 1);
++  return j;
++}
++
++/// Exact inverse d(phi_F, theta_F) / d(phi_A, theta_A) satisfying J^{A->F} J^{F->A} = I_2.
++inline Eigen::Matrix2d angularJacobianActsToGeoModel(
++    const Acts::Vector3& dirActive,
++    const Acts::Transform3& geomodelToActs) {
++  const Acts::RotationMatrix3 R = geomodelToActs.linear();
++  const Acts::Vector3 dirFUnit = (R.transpose() * dirActive.normalized()).normalized();
++  double sinThetaF = 0.0;
++  double sinThetaA = 0.0;
++  const Eigen::Matrix2d q =
++      detail::parallacticRotation(dirFUnit, R, sinThetaF, sinThetaA);
++  const double sF = std::max(sinThetaF, kAngularJacobianMinSinTheta);
++  const double sA = std::max(sinThetaA, kAngularJacobianMinSinTheta);
++  Eigen::Matrix2d j;
++  j(0, 0) = (sA / sF) * q(0, 0);
++  j(0, 1) = (1.0 / sF) * q(1, 0);
++  j(1, 0) = sA * q(0, 1);
++  j(1, 1) = q(1, 1);
++  return j;
++}
++
++/// Convert ACTS bound 6x6 covariance (mm, rad, GeV^-1) to GeoModel Athena curvilinear 5x5 (mm, rad, MeV^-1).
++inline Eigen::Matrix<double, 5, 5> actsBoundToGeoModelCurvilinearCovariance(
++    const Acts::BoundSquareMatrix& actsCov,
++    const Acts::GeometryContext& gctx,
++    const Acts::Surface& srcSurface,
++    const Acts::Vector3& posActive,
++    const Acts::Vector3& dirActive,
++    const Acts::Transform3& geomodelToActs) {
++  auto nanMat = []() {
++    return Eigen::Matrix<double, 5, 5>::Constant(
++        std::numeric_limits<double>::quiet_NaN());
++  };
++  if (!actsCov.topLeftCorner<5, 5>().allFinite() || !posActive.allFinite() ||
++      !dirActive.allFinite() || !(dirActive.squaredNorm() > 0.0)) {
++    return nanMat();
++  }
++  const Acts::RotationMatrix3 R = geomodelToActs.linear();
++  const Acts::Vector3 dirAUnit = dirActive.normalized();
++  const Acts::Vector3 dirFUnit = (R.transpose() * dirAUnit).normalized();
++  Acts::Vector3 uF, vF;
++  athenaCurvilinearBasis(dirFUnit, uF, vF);
++
++  const Acts::RotationMatrix3 srcFrame =
++      srcSurface.referenceFrame(gctx, posActive, dirAUnit);
++  const Acts::Vector3 uSF = R.transpose() * srcFrame.col(0);
++  const Acts::Vector3 vSF = R.transpose() * srcFrame.col(1);
++
++  Eigen::Matrix<double, 5, 5> J = Eigen::Matrix<double, 5, 5>::Zero();
++  J(0, 0) = uF.dot(uSF);
++  J(0, 1) = uF.dot(vSF);
++  J(1, 0) = vF.dot(uSF);
++  J(1, 1) = vF.dot(vSF);
++  J.block<2, 2>(2, 2) = angularJacobianActsToGeoModel(dirAUnit, geomodelToActs);
++  J(4, 4) = Acts::UnitConstants::MeV;  // GeV^-1 -> MeV^-1
++
++  const Eigen::Matrix<double, 5, 5> out =
++      J * actsCov.topLeftCorner<5, 5>() * J.transpose();
++  if (!out.allFinite()) {
++    return nanMat();
++  }
++  return 0.5 * (out + out.transpose());
++}
++
++/// Convert GeoModel Athena curvilinear 5x5 covariance (mm, rad, MeV^-1) to ACTS bound 6x6 (mm, rad, GeV^-1)
++/// on a matching Athena curvilinear plane surface (J_loc = I_2).
++inline Acts::BoundSquareMatrix geoModelCurvilinearToActsBoundCovariance(
++    const Eigen::Matrix<double, 5, 5>& atlasCov,
++    const Acts::Vector3& dirFaser,
++    const Acts::Transform3& geomodelToActs) {
++  auto nanMat = []() {
++    return Acts::BoundSquareMatrix::Constant(
++        std::numeric_limits<double>::quiet_NaN());
++  };
++  if (!atlasCov.allFinite() || !dirFaser.allFinite() ||
++      !(dirFaser.squaredNorm() > 0.0)) {
++    return nanMat();
++  }
++  Eigen::Matrix<double, 5, 5> J = Eigen::Matrix<double, 5, 5>::Identity();
++  J.block<2, 2>(2, 2) =
++      angularJacobianGeoModelToActs(dirFaser.normalized(), geomodelToActs);
++  J(4, 4) = 1.0 / Acts::UnitConstants::MeV;  // MeV^-1 -> GeV^-1
++
++  const Eigen::Matrix<double, 5, 5> cov5 = J * atlasCov * J.transpose();
++  if (!cov5.allFinite()) {
++    return nanMat();
++  }
++  Acts::BoundSquareMatrix out = Acts::BoundSquareMatrix::Identity();
++  out.topLeftCorner<5, 5>() = 0.5 * (cov5 + cov5.transpose());
++  out(Acts::eBoundTime, Acts::eBoundTime) = 1.0;
++  return out;
++}
++
++/// Convert GeoModel Athena curvilinear 5x5 covariance (mm, rad, MeV^-1) to ACTS bound 6x6 (mm, rad, GeV^-1)
++/// on an arbitrary planar destination surface via exact oblique ray projection (J^{C->S} J^{S->C} = I_5).
++inline Acts::BoundSquareMatrix geoModelCurvilinearToActsBoundCovariance(
++    const Eigen::Matrix<double, 5, 5>& atlasCov,
++    const Acts::GeometryContext& gctx,
++    const Acts::Surface& dstSurface,
++    const Acts::Vector3& posActive,
++    const Acts::Vector3& dirFaser,
++    const Acts::Transform3& geomodelToActs) {
++  auto nanMat = []() {
++    return Acts::BoundSquareMatrix::Constant(
++        std::numeric_limits<double>::quiet_NaN());
++  };
++  if (!atlasCov.allFinite() || !posActive.allFinite() ||
++      !dirFaser.allFinite() || !(dirFaser.squaredNorm() > 0.0)) {
++    return nanMat();
++  }
++  const Acts::RotationMatrix3 R = geomodelToActs.linear();
++  const Acts::Vector3 tF = dirFaser.normalized();
++  const Acts::Vector3 tA = (R * tF).normalized();
++  Acts::Vector3 uF, vF;
++  athenaCurvilinearBasis(tF, uF, vF);
++
++  const Acts::RotationMatrix3 dstFrame =
++      dstSurface.referenceFrame(gctx, posActive, tA);
++  const Acts::Vector3 uDF = R.transpose() * dstFrame.col(0);
++  const Acts::Vector3 vDF = R.transpose() * dstFrame.col(1);
++  const Acts::Vector3 nDF = R.transpose() * dstFrame.col(2);
++
++  const double denom = tF.dot(nDF);
++  if (!std::isfinite(denom) || std::abs(denom) <= kMinPlaneProjectionCosine) {
++    return nanMat();
++  }
++  const Acts::Vector3 uProj = uF - (uF.dot(nDF) / denom) * tF;
++  const Acts::Vector3 vProj = vF - (vF.dot(nDF) / denom) * tF;
++
++  Eigen::Matrix<double, 5, 5> J = Eigen::Matrix<double, 5, 5>::Zero();
++  J(0, 0) = uDF.dot(uProj);
++  J(0, 1) = uDF.dot(vProj);
++  J(1, 0) = vDF.dot(uProj);
++  J(1, 1) = vDF.dot(vProj);
++  J.block<2, 2>(2, 2) = angularJacobianGeoModelToActs(tF, geomodelToActs);
++  J(4, 4) = 1.0 / Acts::UnitConstants::MeV;  // MeV^-1 -> GeV^-1
++
++  const Eigen::Matrix<double, 5, 5> cov5 = J * atlasCov * J.transpose();
++  if (!cov5.allFinite()) {
++    return nanMat();
++  }
++  Acts::BoundSquareMatrix out = Acts::BoundSquareMatrix::Identity();
++  out.topLeftCorner<5, 5>() = 0.5 * (cov5 + cov5.transpose());
++  out(Acts::eBoundTime, Acts::eBoundTime) = 1.0;
++  return out;
++}
++
++/// Target plane at GeoModel z = zFaser with local axes (+y_F, +x_F, -z_F).
++inline std::shared_ptr<Acts::PlaneSurface> makeTargetPlaneSurface(
++    double zFaser, const Acts::Transform3& geomodelToActs) {
++  Acts::RotationMatrix3 rotFaser;
++  rotFaser.col(0) = Acts::Vector3(0.0, 1.0, 0.0);
++  rotFaser.col(1) = Acts::Vector3(1.0, 0.0, 0.0);
++  rotFaser.col(2) = Acts::Vector3(0.0, 0.0, -1.0);
++  const Acts::Transform3 unrot =
++      Acts::Translation3(0.0, 0.0, zFaser) * rotFaser;
++  return Acts::Surface::makeShared<Acts::PlaneSurface>(geomodelToActs * unrot);
++}
++
++/// Arbitrary GeoModel plane transformed into the active ACTS frame.
++inline std::shared_ptr<Acts::PlaneSurface> makeGeoModelPlaneSurface(
++    const Acts::Vector3& centerFaser,
++    const Acts::Vector3& normalFaser,
++    const Acts::Transform3& geomodelToActs) {
++  const Acts::Vector3 nF = normalFaser.normalized();
++  Acts::Transform3 unrot = Acts::Transform3::Identity();
++  if (std::abs(nF.z()) > 1.0 - 1e-12) {
++    Acts::RotationMatrix3 rotFaser;
++    if (nF.z() > 0.0) {
++      rotFaser.col(0) = Acts::Vector3(0.0, -1.0, 0.0);
++      rotFaser.col(1) = Acts::Vector3(1.0, 0.0, 0.0);
++      rotFaser.col(2) = Acts::Vector3(0.0, 0.0, 1.0);
++    } else {
++      rotFaser.col(0) = Acts::Vector3(0.0, 1.0, 0.0);
++      rotFaser.col(1) = Acts::Vector3(1.0, 0.0, 0.0);
++      rotFaser.col(2) = Acts::Vector3(0.0, 0.0, -1.0);
++    }
++    unrot = Acts::Translation3(centerFaser) * rotFaser;
++  } else {
++    const auto tmp =
++        Acts::Surface::makeShared<Acts::PlaneSurface>(centerFaser, nF);
++    unrot = tmp->transform(Acts::GeometryContext{});
++  }
++  return Acts::Surface::makeShared<Acts::PlaneSurface>(geomodelToActs * unrot);
++}
++
++/// Athena curvilinear plane at GeoModel (posFaser, dirFaser) transformed into the active ACTS frame.
++inline std::shared_ptr<Acts::PlaneSurface> makeAthenaCurvilinearPlaneSurface(
++    const Acts::Vector3& posFaser,
++    const Acts::Vector3& dirFaser,
++    const Acts::Transform3& geomodelToActs) {
++  const Acts::Vector3 tF = dirFaser.normalized();
++  Acts::Vector3 uF, vF;
++  athenaCurvilinearBasis(tF, uF, vF);
++  Acts::RotationMatrix3 rotFaser;
++  rotFaser.col(0) = uF;
++  rotFaser.col(1) = vF;
++  rotFaser.col(2) = tF;
++  const Acts::Transform3 unrot = Acts::Translation3(posFaser) * rotFaser;
++  return Acts::Surface::makeShared<Acts::PlaneSurface>(geomodelToActs * unrot);
++}
++
++/// Plane-normal sign-invariant navigation direction in GeoModel coordinates.
++inline Acts::Direction signedPlaneNavigationDirection(
++    const Acts::Vector3& startPosFaser,
++    const Acts::Vector3& startMomFaser,
++    const Acts::Vector3& planeCenterFaser,
++    const Acts::Vector3& planeNormalFaser) {
++  return ((planeCenterFaser - startPosFaser).dot(planeNormalFaser) *
++              startMomFaser.dot(planeNormalFaser) >= 0.0)
++             ? Acts::Direction::Forward
++             : Acts::Direction::Backward;
++}
++
++}  // namespace FaserActs
++
++#endif
+diff --git a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
+index 16a4185f..06890517 100644
+--- a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
++++ b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
+@@ -89,7 +89,7 @@ class MeasurementCalibratorAdapter {
+   }
+ 
+  private:
+-  const MeasurementCalibrator& m_calibrator;
++  MeasurementCalibrator m_calibrator;
+   const MeasurementContainer& m_measurements;
+   const ClusterContainer* m_clusters;
+ };
+diff --git a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+index ee339226..62c2f612 100755
+--- a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+@@ -8,7 +8,7 @@ find_package( Eigen )
+ find_package( Boost )
+ find_package( nlohmann_json )
+ 
+-find_package( Acts COMPONENTS Core )
++find_package( Acts COMPONENTS Core PluginJson )
+ 
+ atlas_add_library( FaserActsGeometryLib 
+                         src/FaserActsSurfaceMappingTool.cxx
+@@ -97,3 +97,16 @@ atlas_add_test( FaserActsGeometryBoundaryRotated_test
+                 PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                 PROPERTIES TIMEOUT 300
+                 POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( FaserActsFrameTransforms_test
++                SOURCES test/FaserActsFrameTransforms_test.cxx
++                INCLUDE_DIRS ${CLHEP_INCLUDE_DIRS} ${EIGEN_INCLUDE_DIRS}
++                LINK_LIBRARIES ${CLHEP_LIBRARIES} ${EIGEN_LIBRARIES}
++                FaserActsGeometryLib
++                ActsInteropLib
++                ActsCore
++                ActsPluginJson
++                MagFieldConditions
++                MagFieldElements
++                nlohmann_json::nlohmann_json
++                POST_EXEC_SCRIPT nopost.sh)
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+index a134c96b..fc06212e 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+@@ -13,25 +13,39 @@
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ #include "Acts/MagneticField/MagneticFieldProvider.hpp"
+ 
++#include <stdexcept>
++#include <system_error>
++
+ class FASERMagneticFieldWrapper final : public Acts::MagneticFieldProvider {
+ 
+ public:
+ 
+   struct Cache {
+ 
+-    Cache(const Acts::MagneticFieldContext mctx)
+-    : m_faserField{mctx.get<const FaserFieldCacheCondObj*>()} {
++    Cache(const Acts::MagneticFieldContext& mctx)
++    : m_faserField{mctx.hasValue() ? mctx.get<const FaserFieldCacheCondObj*>() : nullptr} {
++      if (m_faserField == nullptr) {
++        throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++      }
+       m_faserField->getInitializedCache(fieldCache);
+     }
+ 
+     Cache(const Cache& other) : m_faserField{other.m_faserField} {
++      if (m_faserField == nullptr) {
++        throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++      }
+       m_faserField->getInitializedCache(fieldCache);
+     }
+ 
+     Cache& operator=(const Cache& other) {
+-      m_faserField = other.m_faserField;
+-      fieldCache = {};
+-      m_faserField->getInitializedCache(fieldCache);
++      if (this != &other) {
++        if (other.m_faserField == nullptr) {
++          throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++        }
++        m_faserField = other.m_faserField;
++        fieldCache = {};
++        m_faserField->getInitializedCache(fieldCache);
++      }
+       return *this;
+     }
+ 
+@@ -41,11 +55,11 @@ public:
+       const FaserFieldCacheCondObj* m_faserField;
+   };
+ 
+-  //FASERMagneticFieldWrapper() = default;
++  explicit FASERMagneticFieldWrapper(const Acts::Transform3& geomodelToActsTransform)
++  : m_geomodelToActsTransform(geomodelToActsTransform) {}
++
+   FASERMagneticFieldWrapper(const FaserActsGeometryContext& fgctx)
+   : m_geomodelToActsTransform(fgctx.transformation()) {}
+-  // Why keep only the transformation why not keep a pointer to the context?
+-
+ 
+   MagneticFieldProvider::Cache 
+   makeCache(const Acts::MagneticFieldContext& mctx) const override {
+@@ -54,22 +68,26 @@ public:
+ 
+   Acts::Result<Acts::Vector3>
+   getField(const Acts::Vector3& actsPosition, Acts::MagneticFieldProvider::Cache& gcache) const override {
++    if (!actsPosition.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::invalid_argument));
++    }
+     Cache& cache = gcache.as<Cache>();
+-    
+-    // These values are in geomodel coordinates.
+-    // Maybe we delegate this to a function?
+-    Acts::Vector3 geomodelPositionVector =  m_geomodelToActsTransform.inverse() * actsPosition;
+-    double geomodelBField[3];
+-    double geomodelPosition[3];
+-    geomodelPosition[0] = geomodelPositionVector.x();
+-    geomodelPosition[1] = geomodelPositionVector.y();
+-    geomodelPosition[2] = geomodelPositionVector.z();
+-    cache.fieldCache.getField(geomodelPosition, geomodelBField);
+-    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
+ 
+-    // Convert back to ACTS field
+-    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
+-    actsBField *= m_bFieldUnit; // kT -> T;
++    const Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
++    double geomodelBField[3]{0.0, 0.0, 0.0};
++    const double geomodelPosition[3]{
++        geomodelPositionVector.x(), geomodelPositionVector.y(), geomodelPositionVector.z()};
++    cache.fieldCache.getField(geomodelPosition, geomodelBField);
++    const Acts::Vector3 geomodelBFieldVector{geomodelBField[0], geomodelBField[1], geomodelBField[2]};
++
++    // Rotate B as a free vector (linear part only) and convert kT -> ACTS T.
++    Acts::Vector3 actsBField = m_geomodelToActsTransform.linear() * geomodelBFieldVector;
++    actsBField *= m_bFieldUnit;
++    if (!actsBField.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::result_out_of_range));
++    }
+ 
+     return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+@@ -79,29 +97,32 @@ public:
+                    Acts::ActsMatrix<3, 3>& gradient,
+                    Acts::MagneticFieldProvider::Cache& gcache) const override
+   {
++    if (!actsPosition.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::invalid_argument));
++    }
+     Cache& cache = gcache.as<Cache>();
+ 
+-    // Geomodel Calulations
+-    Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
+-    double geomodelPosition[3];
+-    geomodelPosition[0] = geomodelPositionVector.x();
+-    geomodelPosition[1] = geomodelPositionVector.y();
+-    geomodelPosition[2] = geomodelPositionVector.z();
+-    double geomodelBField[3];
+-    double grad[9];
++    const Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
++    const double geomodelPosition[3]{
++        geomodelPositionVector.x(), geomodelPositionVector.y(), geomodelPositionVector.z()};
++    double geomodelBField[3]{0.0, 0.0, 0.0};
++    double grad[9]{0.0};
+     cache.fieldCache.getField(geomodelPosition, geomodelBField, grad);
+-    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
++    const Acts::Vector3 geomodelBFieldVector{geomodelBField[0], geomodelBField[1], geomodelBField[2]};
+     Acts::ActsMatrix<3, 3> geomodelGradient;
+-    geomodelGradient << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8]; 
+-
++    geomodelGradient << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8];
++
++    const Acts::RotationMatrix3 linear = m_geomodelToActsTransform.linear();
++    Acts::Vector3 actsBField = linear * geomodelBFieldVector;
++    actsBField *= m_bFieldUnit;  // kT -> T
++    const Acts::ActsMatrix<3, 3> actsGradient =
++        (linear * geomodelGradient * linear.transpose()) * m_bFieldUnit;
++    if (!actsBField.allFinite() || !actsGradient.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::result_out_of_range));
++    }
+ 
+-    // Convert back to ACTS field
+-    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
+-    Acts::ActsMatrix<3, 3>  actsGradient =  m_geomodelToActsTransform.linear() * geomodelGradient * m_geomodelToActsTransform.linear().inverse();
+-    actsBField = actsBField *= m_bFieldUnit; // kT -> T;
+-    actsGradient *= m_bFieldUnit;
+-    
+-    // Copy gradient to input argument
+     gradient = actsGradient;
+     return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
+new file mode 100644
+index 00000000..26785c55
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
+@@ -0,0 +1,106 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef FASERACTSGEOMETRY_TRANSFORMINGJSONMATERIALDECORATOR_H
++#define FASERACTSGEOMETRY_TRANSFORMINGJSONMATERIALDECORATOR_H
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Common.hpp"
++#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Geometry/TrackingVolume.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/IMaterialDecorator.hpp"
++#include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
++#include "Acts/Surfaces/Surface.hpp"
++#include "Acts/Utilities/BinUtility.hpp"
++#include "Acts/Utilities/Logger.hpp"
++
++#include <nlohmann/json.hpp>
++
++#include <atomic>
++#include <cstddef>
++#include <fstream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <tuple>
++
++class TransformingJsonMaterialDecorator final : public Acts::IMaterialDecorator {
++ public:
++  TransformingJsonMaterialDecorator(
++      const Acts::MaterialMapJsonConverter::Config& rConfig,
++      const std::string& jsonFileName,
++      const Acts::Transform3& geomodelToActs,
++      Acts::Logging::Level level) {
++    std::ifstream ifj(jsonFileName);
++    if (!ifj.is_open()) {
++      throw std::runtime_error("Cannot open ACTS material map: " + jsonFileName);
++    }
++    nlohmann::json j;
++    ifj >> j;
++    Acts::MaterialMapJsonConverter converter(rConfig, level);
++    std::tie(m_surfaceMaterialMap, m_volumeMaterialMap) =
++        converter.jsonToMaterialMaps(j);
++
++    const bool isRotated = !geomodelToActs.isApprox(Acts::Transform3::Identity(), 1e-6);
++    const Acts::RotationMatrix3 targetLin = geomodelToActs.linear();
++    if (isRotated && !m_volumeMaterialMap.empty()) {
++      throw std::runtime_error(
++          "Cannot transform non-empty volume material map in memory; "
++          "regenerate volume material in rotated frame: " + jsonFileName);
++    }
++    for (auto& [gid, matPtr] : m_surfaceMaterialMap) {
++      const auto* bsm =
++          dynamic_cast<const Acts::BinnedSurfaceMaterial*>(matPtr.get());
++      if (!bsm) {
++        continue;  // HomogeneousSurfaceMaterial is rotation-invariant
++      }
++      const Acts::RotationMatrix3 mapLin = bsm->binUtility().transform().linear();
++      if (mapLin.isApprox(targetLin, 1e-4)) {
++        continue;  // Already in target frame (unrotated->unrotated or rotated->rotated)
++      }
++      if (isRotated && mapLin.isApprox(Acts::RotationMatrix3::Identity(), 1e-4)) {
++        Acts::BinUtility rotatedBu(geomodelToActs);
++        rotatedBu += bsm->binUtility();  // T_A = T_{F->A} * T_F, preserves all BinningData
++        matPtr = std::make_shared<const Acts::BinnedSurfaceMaterial>(
++            rotatedBu, bsm->fullMaterial(),
++            bsm->factor(Acts::Direction::Positive,
++                        Acts::MaterialUpdateStage::PostUpdate),
++            bsm->mappingType());
++        continue;
++      }
++      // Rejects rotated JSON in unrotated mode and invalid/transposed rotation matrices.
++      throw std::runtime_error(
++          "Material map rotation mismatch or invalid rotation matrix in: " + jsonFileName);
++    }
++  }
++
++  void decorate(Acts::Surface& surface) const override {
++    surface.assignSurfaceMaterial(nullptr);
++    if (auto it = m_surfaceMaterialMap.find(surface.geometryId());
++        it != m_surfaceMaterialMap.end()) {
++      surface.assignSurfaceMaterial(it->second);
++      m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++
++  std::size_t decoratedSurfaceCount() const {
++    return m_decoratedSurfaceCount.load(std::memory_order_relaxed);
++  }
++
++  void decorate(Acts::TrackingVolume& volume) const override {
++    volume.assignVolumeMaterial(nullptr);
++    if (auto it = m_volumeMaterialMap.find(volume.geometryId());
++        it != m_volumeMaterialMap.end()) {
++      volume.assignVolumeMaterial(it->second);
++    }
++  }
++
++ private:
++  Acts::MaterialMapJsonConverter::SurfaceMaterialMap m_surfaceMaterialMap;
++  Acts::MaterialMapJsonConverter::VolumeMaterialMap m_volumeMaterialMap;
++  mutable std::atomic<std::size_t> m_decoratedSurfaceCount{0};
++};
++
++#endif
+diff --git a/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md b/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md
+new file mode 100644
+index 00000000..7186e7d5
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md
+@@ -0,0 +1,50 @@
++# ACTS Geometry Rotation (`--rotateACTS`)
++
++## 1. Coordinate Mapping
++
++When `TrackingGeometry.ActsGeometryRotation` is `True` (default `False`), the
++ACTS internal global frame is rotated by $R_y(+\pi/2)$ relative to GeoModel so
++that the FASER beam axis (`+z_F`) lies along the ACTS equatorial axis (`+x_A`),
++eliminating the polar $\theta \to 0$ coordinate singularity in ACTS tracking:
++
++$$
++(x_A,\, y_A,\, z_A) = (z_F,\, y_F,\, -x_F), \qquad
++R = \begin{pmatrix} 0 & 0 & 1 \\ 0 & 1 & 0 \\ -1 & 0 & 0 \end{pmatrix}.
++$$
++
++`FaserActsGeometryContext::transformation()` returns `Transform3(R)` when
++rotated and `Transform3::Identity()` when unrotated; `beamAxis()` returns
++`binX` or `binZ` accordingly.
++
++## 2. Boundary Persistence Contract (Option A)
++
++All persisted Athena objects (`Trk::Track`, `Trk::CurvilinearParameters`,
++`NtupleDumper` branches, and POCA vertices) remain in the physical **GeoModel**
++frame regardless of `TrackingGeometry.ActsGeometryRotation`:
++
++- **ACTS $\to$ Athena** (`CreateTrkTrackTool`): transforms position, momentum,
++  and 5×5 curvilinear covariance back to GeoModel via
++  `ActsInterop/CurvilinearCovarianceTransforms.h`.
++- **Athena $\to$ ACTS** (`KalmanFitterTool`, `FaserActsExtrapolationTool`):
++  maps GeoModel `Trk::Track` states into the active ACTS frame using exact
++  oblique ray projection ($J^{C\to S} J^{S\to C} = I_5$).
++- An xAOD produced with `--rotateACTS` can be read identically by
++  `faser_ntuple_maker.py` with `--rotateACTS` either OFF or ON.
++
++## 3. Material Maps & Extrapolation Facade
++
++- `TransformingJsonMaterialDecorator` rotates unrotated `BinnedSurfaceMaterial`
++  maps in memory via `Acts::BinUtility(geomodelToActs) += bsm->binUtility()`,
++  accepts already-rotated maps idempotently, and rejects mismatched/transposed
++  rotations or non-empty volume material maps in rotated mode.
++- `IFaserActsExtrapolationTool::propagateToGeoModelPlane` and
++  `propagateToGeoModelZ` provide a frame-agnostic GeoModel interface used by
++  `NtupleDumperAlg` and `PointOfClosestApproachSearchTool`.
++
++## 4. CLI & Equatorial Seed Prior
++
++Enable rotation with `--rotateACTS` on `faser_reco.py` or
++`faser_ntuple_maker.py` (sets `TrackingGeometry.ActsGeometryRotation = True`).
++In rotated mode `CKF2Config.py` / `TI12CKF2Config.py` / `CKF2Alignment.py` set
++`sigma_phi = sigma_theta` (`2.9e-4 rad`) instead of the unrotated polar
++`3.3e-2 rad` prior.
+diff --git a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+index 99ee440d..7c59bb66 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
++++ b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+@@ -7,6 +7,10 @@ FaserActsExtrapolationTool,FaserActsMaterialTrackWriterSvc,FaserActsMaterialJson
+ 
+ def ActsTrackingGeometrySvcCfg(configFlags, name = "ActsTrackingGeometrySvc" , **kwargs) :
+   result = ComponentAccumulator()
++  kwargs.setdefault(
++      "GeometryRotation",
++      configFlags.TrackingGeometry.ActsGeometryRotation,
++  )
+   actsTrackingGeometrySvc = FaserActsTrackingGeometrySvc(name = "FaserActsTrackingGeometrySvc", **kwargs)
+ 
+   if configFlags.TrackingGeometry.MaterialSource == "Input":
+@@ -15,12 +19,6 @@ def ActsTrackingGeometrySvcCfg(configFlags, name = "ActsTrackingGeometrySvc" , *
+   if configFlags.TrackingGeometry.MaterialSource.find(".json") != -1:  
+     actsTrackingGeometrySvc.UseMaterialMap = True
+     actsTrackingGeometrySvc.MaterialMapInputFile = configFlags.TrackingGeometry.MaterialSource
+-  # the flag is only defined by jobs that support the rotated geometry
+-  if configFlags.hasFlag("TrackingGeometry.ActsGeometryRotation"):
+-    actsTrackingGeometrySvc.GeometryRotation = configFlags.TrackingGeometry.ActsGeometryRotation
+-  # For now crash if the flag does not exist (testing for weird configs not from faser_reco)
+-  else:
+-    raise RuntimeError("configFlag:TrackingGeometry.ActsGeometryRotation not set.")
+   result.addService(actsTrackingGeometrySvc)
+   return result
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py b/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
+new file mode 100644
+index 00000000..65ecb914
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
+@@ -0,0 +1,10 @@
++# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++
++from AthenaConfiguration.AthConfigFlags import AthConfigFlags
++
++
++def createFaserActsGeometryConfigFlags():
++    fgf = AthConfigFlags()
++    # Rotate ACTS internal global frame by Ry(+pi/2): (x_A, y_A, z_A) = (z_F, y_F, -x_F).
++    fgf.addFlag("TrackingGeometry.ActsGeometryRotation", False)
++    return fgf
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx
+index e5175d09..adf8efc0 100755
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx
+@@ -101,34 +101,35 @@ StatusCode FaserActsExtrapolationAlg::execute(const EventContext& ctx) const
+   Acts::Vector3 momentum(
+       pt * std::cos(phi), pt * std::sin(phi), pt * std::sinh(eta));
+ 
+-  double theta = Acts::VectorHelpers::theta(momentum);
+-
+   double charge = rngEngine->flat() > 0.5 ? -1 : 1;
+ 
+   double qop =  charge / momentum.norm();
+ 
+-  std::shared_ptr<Acts::PerigeeSurface> surface
+-    = Acts::Surface::makeShared<Acts::PerigeeSurface>(Acts::Vector3(0, 0, 0));
+-
+-  double t = 0;
+-
+-  Acts::BoundVector pars;
+-  pars << x0, y0, phi, theta, qop, t;
+-  std::optional<Acts::BoundMatrix> cov = std::nullopt;
+-
+   if(charge != 0.) {
+       // Perigee, no alignment -> default geo context
+       FaserActsGeometryContext gctx
+         = m_extrapolationTool->trackingGeometryTool()->getNominalGeometryContext();
+-      auto anygctx = gctx.context();
++      const Acts::Transform3 trafo = gctx.transformation();
++      const Acts::Vector3 activeMomentum = trafo.linear() * momentum;
++
++      std::shared_ptr<Acts::PerigeeSurface> surface
++        = Acts::Surface::makeShared<Acts::PerigeeSurface>(trafo);
++
++      double t = 0;
++
++      Acts::BoundVector pars;
++      pars << x0, y0, Acts::VectorHelpers::phi(activeMomentum),
++          Acts::VectorHelpers::theta(activeMomentum), qop, t;
++      std::optional<Acts::BoundMatrix> cov = std::nullopt;
++
+       Acts::GenericBoundTrackParameters startParameters(std::move(surface), std::move(pars), std::move(cov), Acts::ParticleHypothesis::pion());
+       auto output = m_extrapolationTool->propagationSteps(ctx, startParameters);
+       m_propStepWriterSvc->write(output.first);
+       writeStepsObj(output.first);
+       if(m_writeMaterialTracks){
+ 	Acts::RecordedMaterialTrack track;
+-	track.first.first = Acts::Vector3(0,0,0);
+-	track.first.second = momentum;
++	track.first.first = trafo * Acts::Vector3(0,0,0);
++	track.first.second = activeMomentum;
+ 	track.second = std::move(output.second);
+ 	m_materialTrackWriterSvc->write(track);
+       }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx
+index 089db9f8..a6eafe1c 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx
+@@ -11,6 +11,7 @@
+ // PACKAGE
+ // #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h"
+ // #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "ActsInterop/Logger.h"
+ 
+ // ACTS
+@@ -28,6 +29,7 @@
+ #include <boost/variant/static_visitor.hpp>
+ 
+ // STL
++#include <cmath>
+ #include <iostream>
+ #include <memory>
+ 
+@@ -80,35 +82,46 @@ FaserActsExtrapolationTool::initialize()
+   
+   Acts::Navigator navigator( Acts::Navigator::Config{ trackingGeometry } );
+ 
+-  if (m_fieldMode == "FASER") {
++  if (m_fieldMode != "FASER" && m_fieldMode != "Constant") {
++    ATH_MSG_ERROR("Unsupported FieldMode '" << m_fieldMode << "'; expected 'FASER' or 'Constant'.");
++    return StatusCode::FAILURE;
++  }
++
++  m_useConstantField = (m_fieldMode == "Constant");
++  ATH_CHECK( m_fieldCondObjInputKey.initialize(!m_useConstantField) );
++  const FaserActsGeometryContext fgctx = m_trackingGeometryTool->getNominalGeometryContext();
++
++  if (!m_useConstantField) {
+     ATH_MSG_INFO("Using FASER magnetic field service");
+-    ATH_CHECK( m_fieldCondObjInputKey.initialize() );
+-    const auto& fgctx = m_trackingGeometryTool->getNominalGeometryContext();
+     auto bField = std::make_shared<FASERMagneticFieldWrapper>(fgctx);
+-    //auto bField = std::make_shared<FASERMagneticFieldWrapper>();
+     auto stepper = Acts::EigenStepper<>(std::move(bField));
+-    auto propagator = Acts::Propagator<decltype(stepper), Acts::Navigator>(std::move(stepper),
+-                                                                      std::move(navigator), Acts::getDefaultLogger("ExtrapolationTool", Acts::Logging::ERROR));
++    auto propagator = Acts::Propagator<decltype(stepper), Acts::Navigator>(
++        std::move(stepper), std::move(navigator),
++        Acts::getDefaultLogger("ExtrapolationTool", Acts::Logging::ERROR));
+     m_varProp = std::make_unique<VariantPropagator>(propagator);
+   }
+-  else if (m_fieldMode == "Constant") {
+-    if (m_constantFieldVector.value().size() != 3)
+-    {
+-      ATH_MSG_ERROR("Incorrect field vector size. Using empty field.");
+-      return StatusCode::FAILURE; 
++  else {
++    if (m_constantFieldVector.value().size() != 3) {
++      ATH_MSG_ERROR("Incorrect field vector size (" << m_constantFieldVector.value().size()
++                    << "); expected 3.");
++      return StatusCode::FAILURE;
+     }
+-    
+-    Acts::Vector3 constantFieldVector = Acts::Vector3(m_constantFieldVector[0], 
+-                                                      m_constantFieldVector[1], 
+-                                                      m_constantFieldVector[2]);
+-
+-    ATH_MSG_INFO("Using constant magnetic field: (Bx, By, Bz) = (" << m_constantFieldVector[0] << ", " 
+-                                                                   << m_constantFieldVector[1] << ", " 
+-                                                                   << m_constantFieldVector[2] << ")");
+-    auto bField = std::make_shared<Acts::ConstantBField>(constantFieldVector);
++
++    const Acts::Vector3 faserField(
++        m_constantFieldVector[0], m_constantFieldVector[1], m_constantFieldVector[2]);
++    if (!faserField.allFinite()) {
++      ATH_MSG_ERROR("ConstantFieldVector contains non-finite entries.");
++      return StatusCode::FAILURE;
++    }
++
++    m_activeConstantField =
++        (fgctx.transformation().linear() * faserField) * Acts::UnitConstants::T;
++    ATH_MSG_INFO("Using constant magnetic field (GeoModel T): (Bx, By, Bz) = ("
++                 << faserField.x() << ", " << faserField.y() << ", " << faserField.z() << ")");
++    auto bField = std::make_shared<Acts::ConstantBField>(m_activeConstantField);
+     auto stepper = Acts::EigenStepper<>(std::move(bField));
+-    auto propagator = Acts::Propagator<decltype(stepper), Acts::Navigator>(std::move(stepper),
+-                                                                      std::move(navigator));
++    auto propagator = Acts::Propagator<decltype(stepper), Acts::Navigator>(
++        std::move(stepper), std::move(navigator));
+     m_varProp = std::make_unique<VariantPropagator>(propagator);
+   }
+   
+@@ -141,9 +154,8 @@ FaserActsExtrapolationTool::propagationSteps(const EventContext& ctx,
+     Options options(anygctx, mctx);
+     options.pathLimit = pathLimit;
+ 
+-    options.loopProtection
+-      = (Acts::VectorHelpers::perp(startParameters.momentum())
+-          < m_ptLoopers * 1_MeV);
++    options.loopProtection =
++        shouldEnableLoopProtection(startParameters.momentum(), gctx.transformation());
+ 
+     options.maxStepSize = m_maxStepSize * 1_m;
+     options.maxSteps = m_maxStep;
+@@ -213,9 +225,8 @@ FaserActsExtrapolationTool::propagate(const EventContext& ctx,
+   Options options(anygctx, mctx);
+   options.pathLimit = pathLimit;
+ 
+-  options.loopProtection
+-    = (Acts::VectorHelpers::perp(startParameters.momentum())
+-       < m_ptLoopers * 1_MeV);
++  options.loopProtection =
++      shouldEnableLoopProtection(startParameters.momentum(), gctx.transformation());
+   options.maxStepSize = m_maxStepSize * 1_m;
+   options.maxSteps = m_maxStep;
+   options.direction = navDir;
+@@ -263,9 +274,8 @@ FaserActsExtrapolationTool::propagationSteps(const EventContext& ctx,
+   Options options(anygctx, mctx);
+   options.pathLimit = pathLimit;
+ 
+-  options.loopProtection
+-    = (Acts::VectorHelpers::perp(startParameters.momentum())
+-       < m_ptLoopers * 1_MeV);
++  options.loopProtection =
++      shouldEnableLoopProtection(startParameters.momentum(), gctx.transformation());
+   options.maxStepSize = m_maxStepSize * 1_m;
+   options.maxSteps = m_maxStep;
+   options.direction = navDir;
+@@ -331,9 +341,8 @@ FaserActsExtrapolationTool::propagate(const EventContext& ctx,
+   Options options(anygctx, mctx);
+   options.pathLimit = pathLimit;
+ 
+-  options.loopProtection
+-    = (Acts::VectorHelpers::perp(startParameters.momentum())
+-       < m_ptLoopers * 1_MeV);
++  options.loopProtection =
++      shouldEnableLoopProtection(startParameters.momentum(), gctx.transformation());
+   options.maxStepSize = m_maxStepSize * 1_m;
+   options.maxSteps = m_maxStep;
+   options.direction = navDir;
+@@ -356,7 +365,126 @@ FaserActsExtrapolationTool::propagate(const EventContext& ctx,
+   return parameters;
+ }
+ 
++bool FaserActsExtrapolationTool::shouldEnableLoopProtection(
++    const Acts::Vector3& momActive,
++    const Acts::Transform3& geomodelToActs) const {
++  using namespace Acts::UnitLiterals;
++  Acts::Vector3 bHatActive;
++  if (m_useConstantField) {
++    const double bNorm = m_activeConstantField.norm();
++    if (bNorm <= 0.0) {
++      return false;
++    }
++    bHatActive = m_activeConstantField / bNorm;
++  } else {
++    // FASER dipole field is predominantly along GeoModel +x_F.
++    bHatActive = geomodelToActs.linear() * Acts::Vector3::UnitX();
++  }
++  return momActive.cross(bHatActive).norm() < m_ptLoopers * 1_MeV;
++}
++
++std::optional<GeoModelExtrapolationState>
++FaserActsExtrapolationTool::propagateToGeoModelPlane(
++    const EventContext& ctx,
++    const GeoModelExtrapolationState& startState,
++    const Acts::Vector3& planeCenter,
++    const Acts::Vector3& planeNormal,
++    std::optional<Acts::Direction> navDir,
++    double pathLimit) const {
++  using namespace Acts::UnitLiterals;
++  if (!startState.position.allFinite() || !startState.momentum.allFinite() ||
++      !std::isfinite(startState.charge) || startState.charge == 0.0 ||
++      !planeCenter.allFinite() || !planeNormal.allFinite()) {
++    return std::nullopt;
++  }
++  const double pMeV = startState.momentum.norm();
++  if (!(pMeV > 0.0) || !(planeNormal.norm() > 0.0)) {
++    return std::nullopt;
++  }
++
++  const FaserActsGeometryContext& fgctx = m_trackingGeometryTool->getGeometryContext(ctx);
++  const Acts::Transform3 trafo = fgctx.transformation();
++  const Acts::Transform3 invTrafo = trafo.inverse();
++
++  const Acts::Vector3 dirFaser = startState.momentum / pMeV;
++  const Acts::Vector3 dirActive = (trafo.linear() * dirFaser).normalized();
++  auto startSurface =
++      FaserActs::makeAthenaCurvilinearPlaneSurface(startState.position, dirFaser, trafo);
++
++  Acts::BoundVector params = Acts::BoundVector::Zero();
++  params[Acts::eBoundLoc0] = 0.0;
++  params[Acts::eBoundLoc1] = 0.0;
++  params[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dirActive);
++  params[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dirActive);
++  params[Acts::eBoundQOverP] = startState.charge / (pMeV * 1_MeV);  // ACTS GeV^-1
++  params[Acts::eBoundTime] = 0.0;
++
++  std::optional<Acts::BoundSquareMatrix> actsCov = std::nullopt;
++  if (startState.covariance.has_value()) {
++    const Acts::BoundSquareMatrix converted =
++        FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            *startState.covariance, dirFaser, trafo);
++    if (!converted.allFinite()) {
++      return std::nullopt;
++    }
++    actsCov = converted;
++  }
++
++  const Acts::BoundTrackParameters startParams(
++      std::move(startSurface), params, actsCov, Acts::ParticleHypothesis::muon());
++  auto targetSurface =
++      FaserActs::makeGeoModelPlaneSurface(planeCenter, planeNormal, trafo);
++  const Acts::Direction dir = navDir.value_or(
++      FaserActs::signedPlaneNavigationDirection(
++          startState.position, startState.momentum, planeCenter, planeNormal));
++
++  const auto endParams = propagate(ctx, startParams, *targetSurface, dir, pathLimit);
++  if (!endParams.has_value()) {
++    return std::nullopt;
++  }
++
++  const Acts::GeometryContext anygctx = fgctx.context();
++  const Acts::Vector3 endPosActive = endParams->position(anygctx);
++  const Acts::Vector3 endMomActive = endParams->momentum();
++  const Acts::Vector3 endDirActive = endParams->direction();
++  if (!endPosActive.allFinite() || !endMomActive.allFinite() ||
++      !endDirActive.allFinite()) {
++    return std::nullopt;
++  }
++
++  GeoModelExtrapolationState out;
++  out.position = invTrafo * endPosActive;
++  out.momentum = (invTrafo.linear() * endMomActive) / 1_MeV;  // GeV -> MeV
++  out.charge = endParams->charge();
++
++  if (endParams->covariance().has_value()) {
++    const Eigen::Matrix<double, 5, 5> curvCov =
++        FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            *endParams->covariance(), anygctx, *targetSurface,
++            endPosActive, endDirActive, trafo);
++    if (curvCov.allFinite()) {
++      out.covariance = curvCov;
++    }
++    const Acts::RotationMatrix3 dstFrame =
++        targetSurface->referenceFrame(anygctx, endPosActive, endDirActive);
++    const Acts::Vector3 uF = invTrafo.linear() * dstFrame.col(0);
++    const Acts::Vector3 vF = invTrafo.linear() * dstFrame.col(1);
++    Eigen::Matrix2d projXY;
++    projXY.col(0) = uF.head<2>();
++    projXY.col(1) = vF.head<2>();
++    const Eigen::Matrix2d xyCov =
++        projXY * endParams->covariance()->topLeftCorner<2, 2>() * projXY.transpose();
++    if (xyCov.allFinite()) {
++      out.transverseXYCov = 0.5 * (xyCov + xyCov.transpose());
++    }
++  }
++  return out;
++}
++
+ Acts::MagneticFieldContext FaserActsExtrapolationTool::getMagneticFieldContext(const EventContext& ctx) const {
++  if (m_useConstantField) {
++    return Acts::MagneticFieldContext{};
++  }
+   SG::ReadCondHandle<FaserFieldCacheCondObj> readHandle{m_fieldCondObjInputKey, ctx};
+   if (!readHandle.isValid()) {
+      std::stringstream msg;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.h
+index ae20229c..fb2ea785 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.h
+@@ -100,6 +100,16 @@ public:
+             Acts::Direction navDir = Acts::Direction::Forward, 
+             double pathLimit = std::numeric_limits<double>::max()) const override;
+ 
++  virtual
++  std::optional<GeoModelExtrapolationState>
++  propagateToGeoModelPlane(
++      const EventContext& ctx,
++      const GeoModelExtrapolationState& startState,
++      const Acts::Vector3& planeCenter,
++      const Acts::Vector3& planeNormal,
++      std::optional<Acts::Direction> navDir = std::nullopt,
++      double pathLimit = std::numeric_limits<double>::max()) const override;
++
+   virtual
+   const IFaserActsTrackingGeometryTool*
+   trackingGeometryTool() const override
+@@ -113,8 +123,13 @@ public:
+ 
+ 
+ private:
++  bool shouldEnableLoopProtection(const Acts::Vector3& momActive,
++                                  const Acts::Transform3& geomodelToActs) const;
++
+   std::unique_ptr<ActsExtrapolationDetail::VariantPropagator> m_varProp;
+   std::unique_ptr<const Acts::Logger> m_logger{nullptr};
++  bool m_useConstantField{false};
++  Acts::Vector3 m_activeConstantField{Acts::Vector3::Zero()};
+ 
+   // Read handle for conditions object to get the field cache
+   SG::ReadCondHandleKey<FaserFieldCacheCondObj> m_fieldCondObjInputKey {this, "FaserFieldCacheCondObj", "fieldCondObj", "Name of the Magnetic Field conditions object key"};
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+index f28b5892..527ef45d 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+@@ -29,7 +29,6 @@
+ #include "FaserActsGeometry/CuboidVolumeBuilder.h"
+ #include "Acts/ActsVersion.hpp"
+ #include "Acts/Definitions/Units.hpp"
+-#include <Acts/Plugins/Json/JsonMaterialDecorator.hpp>
+ #include <Acts/Plugins/Json/MaterialMapJsonConverter.hpp>
+ 
+ // PACKAGE
+@@ -37,6 +36,7 @@
+ #include "FaserActsGeometry/FaserActsDetectorElement.h"
+ #include "FaserActsGeometry/FaserActsAlignmentStore.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
+ #include "ActsInterop/IdentityHelper.h"
+ #include "ActsInterop/Logger.h"
+ 
+@@ -87,16 +87,27 @@ FaserActsTrackingGeometrySvc::initialize()
+ 
+   Acts::TrackingGeometryBuilder::Config tgbConfig;
+ 
++  // Default geometry context, this is nominal
++  FaserActsGeometryContext constructionContext;
++  constructionContext.construction = true;
++  constructionContext.geometryRotation = m_geometryRotation;
++
++  std::shared_ptr<const TransformingJsonMaterialDecorator> jsonMatDeco;
+   if (m_useMaterialMap) {
+     std::shared_ptr<const Acts::IMaterialDecorator> matDeco = nullptr;
+-    std::string matFile = m_materialMapInputFile;
++    const std::string& matFile = m_materialMapInputFile;
+     ATH_MSG_INFO("Configured to use material input: " << matFile);
+     if (matFile.find(".json") != std::string::npos) {
+-      // Set up the converter first
+       Acts::MaterialMapJsonConverter::Config jsonGeoConvConfig;
+-      // Set up the json-based decorator
+-      matDeco = std::make_shared<const Acts::JsonMaterialDecorator>(
+-          jsonGeoConvConfig, m_materialMapInputFile, Acts::Logging::INFO);
++      try {
++        jsonMatDeco = std::make_shared<const TransformingJsonMaterialDecorator>(
++            jsonGeoConvConfig, matFile, constructionContext.transformation(),
++            Acts::Logging::INFO);
++        matDeco = jsonMatDeco;
++      } catch (const std::exception& e) {
++        ATH_MSG_ERROR(e.what());
++        return StatusCode::FAILURE;
++      }
+     }
+     tgbConfig.materialDecorator = matDeco;
+   }
+@@ -119,12 +130,6 @@ FaserActsTrackingGeometrySvc::initialize()
+     = std::make_shared<const Acts::TrackingGeometryBuilder>(tgbConfig,
+ 	makeActsAthenaLogger(this, std::string("TrkGeomBldr"), std::string("ActsTGSvc")));
+ 
+-
+-  // default geometry context, this is nominal
+-  FaserActsGeometryContext constructionContext;
+-  constructionContext.construction = true;
+-  constructionContext.geometryRotation = m_geometryRotation;
+-
+   m_trackingGeometry = trackingGeometryBuilder
+     ->trackingGeometry(constructionContext.context());
+ 
+@@ -134,7 +139,15 @@ FaserActsTrackingGeometrySvc::initialize()
+       auto rotation = surface->transform(constructionContext.context()).rotation();
+       ATH_MSG_VERBOSE("ACTS surface " <<  surface->geometryId() << " has center " << center.transpose() << ", local X axis at " << rotation.col(0).transpose() <<", local Z axis at " << rotation.col(2).transpose());
+     } 
+-  ); 
++  );
++  if (m_useMaterialMap && jsonMatDeco != nullptr) {
++    const std::size_t nDecoratedSurfaces = jsonMatDeco->decoratedSurfaceCount();
++    if (nDecoratedSurfaces < 9) {
++      ATH_MSG_WARNING("Only " << nDecoratedSurfaces
++                      << " surfaces decorated with material (expected >= 9 active silicon planes; "
++                         "check geometry epoch / GID compatibility).");
++    }
++  }
+ 
+   ATH_MSG_VERBOSE("Building nominal alignment store");
+   FaserActsAlignmentStore* nominalAlignmentStore = new FaserActsAlignmentStore();
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+index 98f4760c..1303dcfb 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+@@ -14,6 +14,7 @@
+ // STL
+ #include <iostream>
+ #include <memory>
++#include <stdexcept>
+ 
+ FaserActsTrackingGeometryTool::FaserActsTrackingGeometryTool(const std::string& type, const std::string& name,
+     const IInterface* parent) 
+@@ -48,6 +49,7 @@ FaserActsTrackingGeometryTool::getGeometryContext(const EventContext& ctx) const
+ 
+   if(!rch.isValid()) {
+     ATH_MSG_ERROR("Creating alignment context failed: read cond handle invalid!");
++    throw std::runtime_error("Invalid FaserActsGeometryContext ReadCondHandle");
+   }
+ 
+   return **rch;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+index 62578e56..49695e6a 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+@@ -36,6 +36,7 @@ StatusCode FaserNominalAlignmentCondAlg::initialize() {
+ 
+   if (m_cs.retrieve().isFailure()) {
+     ATH_MSG_ERROR("unable to retrieve CondSvc");
++    return StatusCode::FAILURE;
+   }
+ 
+   if (m_wchk.initialize().isFailure()) {
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+new file mode 100644
+index 00000000..f84c9fd2
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+@@ -0,0 +1,360 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
++#include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
++
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/HomogeneousVolumeMaterial.hpp"
++#include "Acts/Material/Material.hpp"
++#include "Acts/Material/MaterialSlab.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Utilities/BinUtility.hpp"
++#include "Acts/Utilities/Helpers.hpp"
++#include "CLHEP/Units/SystemOfUnits.h"
++#include "MagFieldConditions/FaserFieldCacheCondObj.h"
++#include "MagFieldElements/FaserFieldMap.h"
++
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <nlohmann/json.hpp>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++int g_failures = 0;
++
++void expect(bool cond, const std::string& msg) {
++  if (!cond) {
++    std::cerr << "FAIL: " << msg << "\n";
++    ++g_failures;
++  }
++}
++
++struct TempFile {
++  std::filesystem::path path;
++  explicit TempFile(const std::string& tag)
++      : path(std::filesystem::temp_directory_path() /
++             ("faser_frame_test_" + tag + "_" + std::to_string(getpid()) + ".json")) {}
++  ~TempFile() {
++    std::error_code ec;
++    std::filesystem::remove(path, ec);
++  }
++};
++
++void testContextAndMagneticField() {
++  using namespace Acts::UnitLiterals;
++
++  FaserActsGeometryContext unrot;
++  unrot.geometryRotation = false;
++  expect(unrot.transformation().isApprox(Acts::Transform3::Identity(), 1e-12), "unrot identity");
++  expect(unrot.beamAxis() == Acts::BinningValue::binZ, "unrot beamAxis == binZ");
++
++  FaserActsGeometryContext rot;
++  rot.geometryRotation = true;
++  const Acts::RotationMatrix3 R = rot.rotationMatrix();
++  expect((R.transpose() * R).isApprox(Acts::RotationMatrix3::Identity(), 1e-12), "R orthogonal");
++  expect(std::abs(R.determinant() - 1.0) < 1e-12, "det(R) == +1");
++  expect((R * Acts::Vector3(1.0, 2.0, 3.0)).isApprox(Acts::Vector3(3.0, 2.0, -1.0), 1e-12),
++         "Ry(+pi/2) mapping");
++  expect(rot.beamAxis() == Acts::BinningValue::binX, "rot beamAxis == binX");
++
++  // Translated + rotated transform verifies linear()-only B rotation (no translation leakage).
++  const Acts::Transform3 shifted =
++      Acts::Translation3(120.0, -45.0, 330.0) * rot.transformation();
++  FASERMagneticFieldWrapper wrapper(shifted);
++
++  bool threwNull = false;
++  try {
++    const FaserFieldCacheCondObj* nullObj = nullptr;
++    (void)wrapper.makeCache(Acts::MagneticFieldContext(nullObj));
++  } catch (const std::invalid_argument&) {
++    threwNull = true;
++  }
++  expect(threwNull, "null FaserFieldCacheCondObj rejected");
++
++  MagField::FaserFieldMap emptyMap;
++  FaserFieldCacheCondObj condObj;
++  condObj.initialize(1.0, &emptyMap);
++  const FaserFieldCacheCondObj* condPtr = &condObj;
++  auto cache = wrapper.makeCache(Acts::MagneticFieldContext(condPtr));
++
++  // Query non-zero GeoModel point outside empty map -> default 0.1 gauss isotropic in GeoModel.
++  const Acts::Vector3 posF(10.0, 20.0, 30.0);
++  const Acts::Vector3 posA = shifted * posF;
++  const double defaultB = 0.1 * CLHEP::gauss;
++  const Acts::Vector3 expectedB =
++      (R * Acts::Vector3(defaultB, defaultB, defaultB)) * (1000.0 * 1_T);
++
++  const auto bRes = wrapper.getField(posA, cache);
++  expect(bRes.ok() && bRes.value().isApprox(expectedB, 1e-12), "getField linear rotation");
++
++  Acts::ActsMatrix<3, 3> grad = Acts::ActsMatrix<3, 3>::Ones();
++  const auto gRes = wrapper.getFieldGradient(posA, grad, cache);
++  expect(gRes.ok() && gRes.value().isApprox(expectedB, 1e-12), "getFieldGradient B value");
++  expect(grad.isApprox(Acts::ActsMatrix<3, 3>::Zero(), 1e-12), "getFieldGradient finite zero");
++
++  const Acts::Vector3 nanPos(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
++  expect(!wrapper.getField(nanPos, cache).ok(), "getField rejects NaN");
++  expect(!wrapper.getFieldGradient(nanPos, grad, cache).ok(), "getFieldGradient rejects NaN");
++}
++
++void testCurvilinearCovarianceTransforms() {
++  FaserActsGeometryContext rotCtx;
++  rotCtx.geometryRotation = true;
++
++  const std::vector<Acts::Transform3> transforms = {
++      Acts::Transform3::Identity(),
++      rotCtx.transformation(),
++      Acts::Transform3(Eigen::AngleAxisd(0.7, Acts::Vector3(1.0, 2.0, 3.0).normalized())),
++  };
++
++  const std::vector<Acts::Vector3> dirs = {
++      Acts::Vector3(0.0, 0.0, 1.0),
++      Acts::Vector3(0.0, 0.0, -1.0),
++      Acts::Vector3(1.0, 0.0, 0.0),
++      Acts::Vector3(-1.0, 0.0, 0.0),
++      Acts::Vector3(1e-8, 0.0, 1.0).normalized(),
++      Acts::Vector3(0.02, -0.03, 0.99935).normalized(),
++      Acts::Vector3(0.25, -0.35, 0.9028).normalized(),
++      Acts::Vector3(0.30, 0.40, -0.8660).normalized(),
++  };
++
++  // Fixed SPD ACTS 6x6 covariance (mm, rad, GeV^-1).
++  Acts::BoundSquareMatrix seedCov = Acts::BoundSquareMatrix::Identity();
++  seedCov.topLeftCorner<5, 5>() <<
++      4.0,   0.3,  1e-4, -2e-4,  5e-5,
++      0.3,   9.0, -1e-4,  3e-4, -4e-5,
++      1e-4, -1e-4, 2e-6,  4e-7,  1e-7,
++     -2e-4,  3e-4, 4e-7,  3e-6, -2e-7,
++      5e-5, -4e-5, 1e-7, -2e-7,  1e-5;
++
++  const Acts::GeometryContext gctx{};
++  const Acts::Vector3 posF(12.0, -7.0, 150.0);
++
++  for (const auto& trafo : transforms) {
++    const bool isId = trafo.isApprox(Acts::Transform3::Identity(), 1e-12);
++    const auto targetPlane = FaserActs::makeTargetPlaneSurface(posF.z(), trafo);
++    const auto stereoPlane = FaserActs::makeGeoModelPlaneSurface(
++        posF, Acts::Vector3(0.02, -0.015, 0.99969).normalized(), trafo);
++
++    for (const auto& dirF : dirs) {
++      Acts::Vector3 uF, vF;
++      FaserActs::athenaCurvilinearBasis(dirF, uF, vF);
++      expect(uF.cross(vF).isApprox(dirF.normalized(), 1e-12), "Athena basis right-handed");
++
++      const Acts::Vector3 dirA = (trafo.linear() * dirF).normalized();
++      const Eigen::Matrix2d jFA = FaserActs::angularJacobianGeoModelToActs(dirF, trafo);
++      const Eigen::Matrix2d jAF = FaserActs::angularJacobianActsToGeoModel(dirA, trafo);
++      const bool isExactAxisRot = isId || trafo.isApprox(rotCtx.transformation(), 1e-12);
++      const double sinF = std::hypot(dirF.x(), dirF.y());
++      const double sinA = std::hypot(dirA.x(), dirA.y());
++      expect(jFA.allFinite() && jAF.allFinite(), "J_ang finite");
++      if (isExactAxisRot || (sinF > 1e-3 && sinA > 1e-3)) {
++        expect((jAF * jFA).isApprox(Eigen::Matrix2d::Identity(), 1e-12), "J_ang roundtrip I_2");
++      }
++      if (isId) {
++        expect(jFA.isApprox(Eigen::Matrix2d::Identity(), 1e-12), "J_ang identity for R=I");
++      }
++
++      // Overload A roundtrip on matching Athena curvilinear plane.
++      const auto curvPlane = FaserActs::makeAthenaCurvilinearPlaneSurface(posF, dirF, trafo);
++      const Acts::Vector3 posA = trafo * posF;
++      const auto atlasA = FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++          seedCov, gctx, *curvPlane, posA, dirA, trafo);
++      const auto backA = FaserActs::geoModelCurvilinearToActsBoundCovariance(
++          atlasA, dirF, trafo);
++      expect(backA.topLeftCorner<5, 5>().isApprox(seedCov.topLeftCorner<5, 5>(), 1e-11),
++             "curvilinear overload A roundtrip");
++
++      // Overload B exact oblique ray roundtrip on target plane and tilted stereo plane.
++      for (const auto& plane : {targetPlane, stereoPlane}) {
++        const Acts::Vector3 nF = trafo.linear().transpose() * plane->normal(gctx);
++        if (std::abs(dirF.dot(nF)) <= 0.1) continue;
++        const auto atlasB = FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            seedCov, gctx, *plane, posA, dirA, trafo);
++        const auto backB = FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            atlasB, gctx, *plane, posA, dirF, trafo);
++        expect(backB.topLeftCorner<5, 5>().isApprox(seedCov.topLeftCorner<5, 5>(), 1e-11),
++               "oblique ray overload B roundtrip");
++      }
++    }
++  }
++
++  // Numerical derivative check of J_ang for Ry(+pi/2) at a general non-polar angle.
++  const double phiF = 0.43;
++  const double thetaF = 0.27;
++  const double eps = 1e-7;
++  auto dirFromAngles = [](double ph, double th) {
++    return Acts::Vector3(std::sin(th) * std::cos(ph),
++                         std::sin(th) * std::sin(ph),
++                         std::cos(th));
++  };
++  const Acts::Vector3 d0 = dirFromAngles(phiF, thetaF);
++  const Eigen::Matrix2d jAnalytic =
++      FaserActs::angularJacobianGeoModelToActs(d0, rotCtx.transformation());
++  auto anglesA = [&](double ph, double th) {
++    const Acts::Vector3 dA = rotCtx.rotationMatrix() * dirFromAngles(ph, th);
++    return Eigen::Vector2d(Acts::VectorHelpers::phi(dA), Acts::VectorHelpers::theta(dA));
++  };
++  Eigen::Matrix2d jNum;
++  jNum.col(0) = (anglesA(phiF + eps, thetaF) - anglesA(phiF - eps, thetaF)) / (2.0 * eps);
++  jNum.col(1) = (anglesA(phiF, thetaF + eps) - anglesA(phiF, thetaF - eps)) / (2.0 * eps);
++  expect((jAnalytic - jNum).cwiseAbs().maxCoeff() < 1e-6, "J_ang finite-difference match");
++
++  // Sign-invariant navigation direction check.
++  const Acts::Vector3 pIft(0.0, 0.0, -1860.0);
++  const Acts::Vector3 momFwd(0.0, 0.0, 100000.0);
++  const Acts::Vector3 veto1(0.0, 0.0, -1769.65);
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, veto1, Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "IFT -> Veto1 Forward (+z normal)");
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, veto1, -Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "IFT -> Veto1 Forward (-z normal)");
++}
++
++void testTransformingJsonMaterialDecorator() {
++  FaserActsGeometryContext rotCtx;
++  rotCtx.geometryRotation = true;
++  const Acts::Transform3 rotTrafo = rotCtx.transformation();
++
++  const Acts::GeometryIdentifier gid =
++      Acts::GeometryIdentifier().setVolume(1).setLayer(2).setSensitive(1);
++  const Acts::Material si = Acts::Material::fromMassDensity(93.7f, 465.2f, 28.0855f, 14.0f, 2.329e-3f);
++  Acts::MaterialSlabMatrix slabs(2, Acts::MaterialSlabVector(2));
++  slabs[0][0] = Acts::MaterialSlab(si, 0.1f);
++  slabs[0][1] = Acts::MaterialSlab(si, 0.2f);
++  slabs[1][0] = Acts::MaterialSlab(si, 0.3f);
++  slabs[1][1] = Acts::MaterialSlab(si, 0.4f);
++
++  const Acts::Transform3 baseShift(Acts::Translation3(10.0, -20.0, 150.0));
++  Acts::BinUtility unrotBu(2, -100.0f, 100.0f, Acts::open, Acts::binX, baseShift);
++  unrotBu += Acts::BinUtility(2, -100.0f, 100.0f, Acts::open, Acts::binY);
++  // ACTS v32 MaterialMapJsonConverter does not serialize arbitrary splitFactor values;
++  // "mappingType": "PostMapping" decodes to non-zero splitFactor = 1.0.
++  constexpr double kExpectedDecodedSplitFactor = 1.0;
++  auto unrotMat = std::make_shared<const Acts::BinnedSurfaceMaterial>(
++      unrotBu, slabs, kExpectedDecodedSplitFactor, Acts::MappingType::PostMapping);
++
++  auto writeMapJson = [](const std::filesystem::path& p,
++                         const Acts::MaterialMapJsonConverter::SurfaceMaterialMap& smap,
++                         const Acts::MaterialMapJsonConverter::VolumeMaterialMap& vmap,
++                         const Acts::Transform3* explicitRowMajorTransform = nullptr) {
++    Acts::MaterialMapJsonConverter::Config cfg;
++    Acts::MaterialMapJsonConverter conv(cfg, Acts::Logging::WARNING);
++    nlohmann::json j = conv.materialMapsToJson({smap, vmap});
++    if (explicitRowMajorTransform != nullptr) {
++      // ACTS v32.0.2 Transform3JsonConverter::toJson writes rotations transposed
++      // relative to fromJson; write explicit row-major rotation matching real
++      // row-major rotated JSON files and Acts::from_json.
++      const Acts::RotationMatrix3 lin = explicitRowMajorTransform->linear();
++      const Acts::Vector3 tr = explicitRowMajorTransform->translation();
++      j["Surfaces"]["entries"].at(0)["value"]["material"]["binUtility"]["transform"] = {
++          {"rotation", {lin(0, 0), lin(0, 1), lin(0, 2),
++                        lin(1, 0), lin(1, 1), lin(1, 2),
++                        lin(2, 0), lin(2, 1), lin(2, 2)}},
++          {"translation", {tr.x(), tr.y(), tr.z()}},
++      };
++    }
++    std::ofstream out(p);
++    out << j.dump(2);
++  };
++
++  Acts::MaterialMapJsonConverter::Config cfg;
++
++  // Case A: unrotated JSON transformed in memory for rotated geometry.
++  TempFile fUnrot("unrot");
++  writeMapJson(fUnrot.path, {{gid, unrotMat}}, {});
++  TransformingJsonMaterialDecorator decRot(cfg, fUnrot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surfRot = FaserActs::makeTargetPlaneSurface(150.0, rotTrafo);
++  surfRot->assignGeometryId(gid);
++  decRot.decorate(*surfRot);
++  const auto* bsmRot = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surfRot->surfaceMaterial());
++  expect(bsmRot != nullptr, "Case A decorated BinnedSurfaceMaterial");
++  if (bsmRot) {
++    expect(std::abs(bsmRot->factor(Acts::Direction::Positive,
++                                   Acts::MaterialUpdateStage::PostUpdate) -
++                    kExpectedDecodedSplitFactor) < 1e-12,
++           "Case A preserves non-zero splitFactor");
++    for (double xF : {-40.0, 60.0}) {
++      for (double yF : {-70.0, 30.0}) {
++        const Acts::Vector3 pF(xF, yF, 150.0);
++        const Acts::Vector3 pA = rotTrafo * pF;
++        expect(std::abs(bsmRot->materialSlab(pA).thickness() -
++                        unrotMat->materialSlab(pF).thickness()) < 1e-6,
++               "Case A rotated slab lookup matches unrotated");
++      }
++    }
++  }
++
++  // Case B & C: already-rotated JSON is idempotent in rotated mode and rejected in unrotated mode.
++  TempFile fRot("rot");
++  const Acts::Transform3 rotSurfaceTrf = rotTrafo * baseShift;
++  writeMapJson(fRot.path, {{gid, unrotMat}}, {}, &rotSurfaceTrf);
++  TransformingJsonMaterialDecorator decIdem(cfg, fRot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surfIdem = FaserActs::makeTargetPlaneSurface(150.0, rotTrafo);
++  surfIdem->assignGeometryId(gid);
++  decIdem.decorate(*surfIdem);
++  const auto* bsmIdem = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surfIdem->surfaceMaterial());
++  expect(bsmIdem != nullptr &&
++             std::abs(bsmIdem->materialSlab(rotTrafo * Acts::Vector3(60.0, 30.0, 150.0)).thickness() - 0.4f) < 1e-6,
++         "Case B rotated JSON idempotent");
++
++  bool threwRotInUnrot = false;
++  try {
++    TransformingJsonMaterialDecorator decBad(
++        cfg, fRot.path.string(), Acts::Transform3::Identity(), Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwRotInUnrot = true;
++  }
++  expect(threwRotInUnrot, "Case C rotated JSON rejected in unrotated mode");
++
++  // Case D: transposed R^T JSON rejected in rotated mode.
++  TempFile fTrans("trans");
++  const Acts::Transform3 transposedSurfaceTrf = rotTrafo.inverse() * baseShift;
++  writeMapJson(fTrans.path, {{gid, unrotMat}}, {}, &transposedSurfaceTrf);
++  bool threwTransposed = false;
++  try {
++    TransformingJsonMaterialDecorator decBad(cfg, fTrans.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwTransposed = true;
++  }
++  expect(threwTransposed, "Case D transposed R^T JSON rejected");
++
++  // Case E: non-empty volume material rejected in rotated mode.
++  TempFile fVol("vol");
++  auto volMat = std::make_shared<const Acts::HomogeneousVolumeMaterial>(si);
++  writeMapJson(fVol.path, {{gid, unrotMat}}, {{Acts::GeometryIdentifier().setVolume(1), volMat}});
++  bool threwVol = false;
++  try {
++    TransformingJsonMaterialDecorator decVol(cfg, fVol.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwVol = true;
++  }
++  expect(threwVol, "Case E non-empty Volumes rejected in rotated mode");
++}
++
++}  // namespace
++
++int main() {
++  testContextAndMagneticField();
++  testCurvilinearCovarianceTransforms();
++  testTransformingJsonMaterialDecorator();
++  if (g_failures > 0) {
++    std::cerr << "FaserActsFrameTransforms_test FAILED with " << g_failures << " error(s).\n";
++    return 1;
++  }
++  std::cout << "FaserActsFrameTransforms_test PASSED.\n";
++  return 0;
++}
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+index 3e7e4e12..40b6cfff 100644
+--- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+@@ -42,7 +42,7 @@ if __name__ == "__main__":
+     configFlags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
+     configFlags.GeoModel.FaserVersion = "FASERNU-03"
+     configFlags.Detector.GeometryFaserSCT = True
+-    configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", args.rotateACTS)
++    configFlags.TrackingGeometry.ActsGeometryRotation = args.rotateACTS
+     configFlags.lock()
+ 
+     acc = MainServicesCfg(configFlags)
+diff --git a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h
+index d8d802bd..8347e062 100644
+--- a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h
++++ b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h
+@@ -18,6 +18,18 @@
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ 
++#include <limits>
++#include <optional>
++
++/// GeoModel-frame track state for frame-agnostic extrapolation across ACTS rotations.
++struct GeoModelExtrapolationState {
++  Acts::Vector3 position{Acts::Vector3::Zero()};  // GeoModel [mm]
++  Acts::Vector3 momentum{Acts::Vector3::Zero()};  // GeoModel [MeV]
++  double charge{0.0};
++  std::optional<Eigen::Matrix<double, 5, 5>> covariance{std::nullopt};  // Athena curvilinear (mm, rad, MeV^-1)
++  std::optional<Eigen::Matrix2d> transverseXYCov{std::nullopt};         // Physical GeoModel (x_F, y_F) 2x2 cov [mm^2] on target plane
++};
++
+ /// Using some short hands for Recorded Material
+ using ActsRecordedMaterial = Acts::MaterialInteractor::result_type;
+ /// Finally the output of the propagation test
+@@ -67,6 +79,28 @@ class IFaserActsExtrapolationTool : virtual public IAlgTool {
+             Acts::Direction navDir = Acts::Direction::Forward,
+             double pathLimit = std::numeric_limits<double>::max()) const = 0;
+ 
++  virtual
++  std::optional<GeoModelExtrapolationState>
++  propagateToGeoModelPlane(
++      const EventContext& ctx,
++      const GeoModelExtrapolationState& startState,
++      const Acts::Vector3& planeCenter,
++      const Acts::Vector3& planeNormal,
++      std::optional<Acts::Direction> navDir = std::nullopt,
++      double pathLimit = std::numeric_limits<double>::max()) const = 0;
++
++  std::optional<GeoModelExtrapolationState>
++  propagateToGeoModelZ(
++      const EventContext& ctx,
++      const GeoModelExtrapolationState& startState,
++      double targetZ,
++      std::optional<Acts::Direction> navDir = std::nullopt,
++      double pathLimit = std::numeric_limits<double>::max()) const {
++    return propagateToGeoModelPlane(
++        ctx, startState, Acts::Vector3(0.0, 0.0, targetZ),
++        Acts::Vector3::UnitZ(), navDir, pathLimit);
++  }
++
+   virtual
+   const IFaserActsTrackingGeometryTool*
+   trackingGeometryTool() const = 0;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+index 55e1d7a9..28e6b536 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+@@ -39,8 +39,9 @@ def CKF2AlignmentCfg(flags, **kwargs):
+     track_seed_tool.removeIFT = False
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index 4517024d..73b39b82 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -45,8 +45,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     #sigma_theta = 3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+@@ -84,7 +85,6 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     trajectory_summary_writer_tool = CompFactory.RootTrajectorySummaryWriterTool()
+     trajectory_summary_writer_tool.noDiagnostics = kwargs.get("noDiagnostics", True)
+     trajectory_summary_writer_tool.FilePath = f"{actsOutputTag}_track_summary_ckf.root"
+-    trajectory_summary_writer_tool.writeMeasurements = True
+     trajectory_summary_writer_tool1 = CompFactory.RootTrajectorySummaryWriterTool()
+     #trajectory_summary_writer_tool1.noDiagnostics = kwargs.get("noDiagnostics", True)
+     trajectory_summary_writer_tool1.noDiagnostics = True
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+index 87101612..483a9b7a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+@@ -41,8 +41,9 @@ def TI12CKF2Cfg(flags, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+index f5be373d..bc872de4 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+@@ -7,6 +7,7 @@
+ #include "Identifier/Identifier.h"
+ #include "Acts/Geometry/GeometryIdentifier.hpp"
+ #include "Acts/Surfaces/PerigeeSurface.hpp"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "CircleFit.h"
+ #include "LinearFit.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
+@@ -201,9 +202,8 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+   m_sourceLinks = std::make_shared<std::vector<IndexSourceLink>>(sourceLinks);
+   // m_idLinks = std::make_shared<IdentifierLink>(identifierLinkMap);
+   m_measurements = std::make_shared<std::vector<Measurement>>(measurements);
+-  //@todo make sure this is correct 
+-  m_initialSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
++  m_initialSurface =
++      FaserActs::makeTargetPlaneSurface(origin, fgctx.transformation());
+   m_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(clusters);
+   m_used_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(used_clusters);
+   m_spacePoints = std::make_shared<std::vector<const Tracker::FaserSCT_SpacePoint*>>(spacePoints);
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
+index ad7298b2..a16f35e7 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
+@@ -3,7 +3,12 @@
+ 
+ #include <Acts/EventData/MultiTrajectoryHelpers.hpp>
+ #include "TrackerIdentifier/FaserSCT_ID.h"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "ActsInterop/IndexSourceLink.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++
++#include <algorithm>
++#include <cmath>
+ 
+ CreateTrkTrackTool::CreateTrkTrackTool(const std::string& type, const std::string& name, const IInterface* parent) :
+     AthAlgTool( type, name, parent ) {}
+@@ -47,6 +52,9 @@ CreateTrkTrackTool::createTrack(const Acts::GeometryContext &gctx, const CreateT
+         parm = std::move(ConvertActsTrackParameterToATLAS(actsParam, gctx));
+         typePattern.set(Trk::TrackStateOnSurface::Measurement);
+       }
++      if (!parm) {
++        continue;
++      }
+       std::unique_ptr<Tracker::FaserSCT_ClusterOnTrack> clusterOnTrack = nullptr;
+       if (state.hasUncalibratedSourceLink()) {
+         const Tracker::FaserSCT_Cluster* cluster = state.getUncalibratedSourceLink().template get<IndexSourceLink>().hit();
+@@ -63,9 +71,9 @@ CreateTrkTrackTool::createTrack(const Acts::GeometryContext &gctx, const CreateT
+ 	}
+       }
+       double nDoF = state.calibratedSize();
+-      const Trk::FitQualityOnSurface* quality = new Trk::FitQualityOnSurface(state.chi2(), nDoF);
++      const Trk::FitQualityOnSurface quality(state.chi2(), nDoF);
+       const Trk::TrackStateOnSurface* perState = new Trk::TrackStateOnSurface(
+-									      *quality,
++									      quality,
+ 									      std::move(clusterOnTrack), 
+ 									      std::move(parm),
+ 									      nullptr,
+@@ -83,20 +91,26 @@ CreateTrkTrackTool::createTrack(const Acts::GeometryContext &gctx, const CreateT
+   }
+ 
+   // create track state for the fitted track parameters at target surface and type it as hole
+-  if(fittedParams.has_value()){ 
+-    std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> type;
+-    type.set(Trk::TrackStateOnSurface::Hole);
+-    std::unique_ptr<Trk::TrackParameters> param = std::move(ConvertActsTrackParameterToATLAS(fittedParams.value(), gctx));
+-    Trk::FitQualityOnSurface* quality = new Trk::FitQualityOnSurface(-99, 0);  
+-    const Trk::TrackStateOnSurface* fittedParamsState = new Trk::TrackStateOnSurface(*quality, nullptr, std::move(param), nullptr, type); 
+-    if (!backwardPropagation) {
+-      finalTrajectory->insert(finalTrajectory->begin(), fittedParamsState);
+-    } else if (backwardPropagation) {
+-      finalTrajectory->push_back(fittedParamsState);
++  if (fittedParams.has_value()) {
++    std::unique_ptr<Trk::TrackParameters> param =
++        ConvertActsTrackParameterToATLAS(fittedParams.value(), gctx);
++    if (param) {
++      std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> type;
++      type.set(Trk::TrackStateOnSurface::Hole);
++      const Trk::FitQualityOnSurface quality(-99, 0);
++      const Trk::TrackStateOnSurface* fittedParamsState =
++          new Trk::TrackStateOnSurface(quality, nullptr, std::move(param), nullptr, type);
++      if (!backwardPropagation) {
++        finalTrajectory->insert(finalTrajectory->begin(), fittedParamsState);
++      } else {
++        finalTrajectory->push_back(fittedParamsState);
++      }
+     }
+   }
+ 
+-  std::unique_ptr<Trk::FitQuality> q = std::make_unique<Trk::FitQuality>(track.chi2(), static_cast<double>(track.nMeasurements() - 5));
++  const int nDoF = std::max(0, static_cast<int>(track.nMeasurements()) - 5);
++  std::unique_ptr<Trk::FitQuality> q =
++      std::make_unique<Trk::FitQuality>(track.chi2(), static_cast<double>(nDoF));
+   Trk::TrackInfo newInfo(Trk::TrackInfo::TrackFitter::KalmanFitter, Trk::ParticleHypothesis::muon);
+   std::unique_ptr<DataVector<const Trk::TrackStateOnSurface>> sink(finalTrajectory);
+   Trk::Track* tmpTrack = new Trk::Track(newInfo, std::move(sink), std::move(q));
+@@ -108,24 +122,48 @@ CreateTrkTrackTool::createTrack(const Acts::GeometryContext &gctx, const CreateT
+ std::unique_ptr<Trk::TrackParameters>
+ CreateTrkTrackTool::ConvertActsTrackParameterToATLAS(const Acts::BoundTrackParameters &actsParameter, const Acts::GeometryContext& gctx) const {
+   using namespace Acts::UnitLiterals;
++
++  const auto* fgctx =
++      gctx.hasValue() ? gctx.get<const FaserActsGeometryContext*>() : nullptr;
++  const Acts::Transform3 trafo =
++      fgctx ? fgctx->transformation() : Acts::Transform3::Identity();
++  const Acts::Transform3 invTrafo = trafo.inverse();
++
++  const double qOverP_GeV = actsParameter.get<Acts::eBoundQOverP>();
++  const Acts::Vector3 posActive = actsParameter.position(gctx);
++  const Acts::Vector3 dirActive = actsParameter.direction();
++  if (!std::isfinite(qOverP_GeV) || qOverP_GeV == 0.0 ||
++      !posActive.allFinite() || !dirActive.allFinite() ||
++      !(dirActive.squaredNorm() > 0.0)) {
++    ATH_MSG_WARNING("Skipping non-finite or zero-q/p ACTS track parameters");
++    return nullptr;
++  }
++
++  const Acts::Vector3 posFaser = invTrafo * posActive;
++  const Acts::Vector3 dirFaser = (invTrafo.linear() * dirActive).normalized();
++  const double tqOverP = qOverP_GeV * 1_MeV;  // GeV^-1 -> MeV^-1
++  const double pMeV = std::abs(1.0 / tqOverP);
++  if (!std::isfinite(pMeV) || !posFaser.allFinite() || !dirFaser.allFinite()) {
++    ATH_MSG_WARNING("Skipping non-finite converted GeoModel track parameters");
++    return nullptr;
++  }
++
++  const Amg::Vector3D pos(posFaser.x(), posFaser.y(), posFaser.z());
++  const Amg::Vector3D tmom(
++      pMeV * dirFaser.x(), pMeV * dirFaser.y(), pMeV * dirFaser.z());
++  const double charge = (tqOverP > 0.0) ? 1.0 : -1.0;
++
+   std::optional<AmgSymMatrix(5)> cov = std::nullopt;
+-  if (actsParameter.covariance()){
+-    AmgSymMatrix(5) newcov(actsParameter.covariance()->topLeftCorner(5, 5));
+-    // Convert the covariance matrix to GeV
+-    for(int i=0; i < newcov.rows(); i++){
+-      newcov(i, 4) = newcov(i, 4)*1_MeV;
+-    }
+-    for(int i=0; i < newcov.cols(); i++){
+-      newcov(4, i) = newcov(4, i)*1_MeV;
++  if (actsParameter.covariance().has_value()) {
++    const Eigen::Matrix<double, 5, 5> curvCov =
++        FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            *actsParameter.covariance(), gctx, actsParameter.referenceSurface(),
++            posActive, dirActive, trafo);
++    if (curvCov.allFinite()) {
++      cov = AmgSymMatrix(5)(curvCov);
++    } else {
++      ATH_MSG_WARNING("Non-finite covariance in ConvertActsTrackParameterToATLAS; dropping covariance");
+     }
+-    cov =  std::optional<AmgSymMatrix(5)>(newcov);
+   }
+-  const Amg::Vector3D& pos=actsParameter.position(gctx);
+-  double tphi=actsParameter.get<Acts::eBoundPhi>();
+-  double ttheta=actsParameter.get<Acts::eBoundTheta>();
+-  double tqOverP=actsParameter.get<Acts::eBoundQOverP>()*1_MeV;
+-  double p = std::abs(1. / tqOverP);
+-  Amg::Vector3D tmom(p * std::cos(tphi) * std::sin(ttheta), p * std::sin(tphi) * std::sin(ttheta), p * std::cos(ttheta));
+-  double charge = tqOverP > 0. ? 1. : -1.;
+-  return std::make_unique<Trk::CurvilinearParameters>(pos,tmom,charge, cov);
++  return std::make_unique<Trk::CurvilinearParameters>(pos, tmom, charge, cov);
+ }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
+index 3882b7e8..af97f1ec 100755
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
+@@ -95,6 +95,10 @@ StatusCode FaserActsKalmanFilterAlg::initialize() {
+   }
+  
+   const auto& fgctx = m_trackingGeometryTool->getNominalGeometryContext();
++  if (fgctx.geometryRotation) {
++    ATH_MSG_FATAL("Legacy FaserActsKalmanFilterAlg does not support TrackingGeometry.ActsGeometryRotation=True; use CKF2 instead.");
++    return StatusCode::FAILURE;
++  }
+   auto magneticField = std::make_shared<FASERMagneticFieldWrapper>(fgctx);
+   //auto magneticField = std::make_shared<FASERMagneticFieldWrapper>();
+   double reverseFilteringMomThreshold = 0.1; //@todo: needs to be validated
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+index 92e82e9d..999681a0 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+@@ -1,6 +1,7 @@
+ #include "KalmanFitterTool.h"
+ 
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "ActsInterop/IndexSourceLink.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
+ 
+@@ -9,10 +10,24 @@
+ #include "Acts/Propagator/Propagator.hpp"
+ #include "Acts/TrackFitting/GainMatrixSmoother.hpp"
+ #include "Acts/TrackFitting/GainMatrixUpdater.hpp"
++#include "Acts/Utilities/Helpers.hpp"
+ #include "TrackerIdentifier/FaserSCT_ID.h"
+ 
+ #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
+ 
++namespace {
++Acts::Transform3 geomodelToActsTransform(
++    const Acts::GeometryContext& gctx,
++    const IFaserActsTrackingGeometryTool& trackingGeometryTool) {
++  if (gctx.hasValue()) {
++    if (const auto* fgctx = gctx.get<const FaserActsGeometryContext*>()) {
++      return fgctx->transformation();
++    }
++  }
++  return trackingGeometryTool.getNominalGeometryContext().transformation();
++}
++}  // namespace
++
+ 
+ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& name, const IInterface* parent) :
+     AthAlgTool(type, name, parent) {}
+@@ -66,8 +81,8 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+                       const std::vector<Measurement>& measurements,
+                       const Acts::BoundTrackParameters& trackParameters,
+                       double origin, double cluster_z, bool removeIFTClusters) const {
+-  auto pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+   Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+   Acts::CalibrationContext calibContext = Acts::CalibrationContext();
+@@ -132,9 +147,9 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+ 	  // const auto& surface = state.referenceSurface();
+ 	  Acts::BoundVector meas = state.projector().transpose() * state.effectiveCalibrated();
+ 	  Acts::Vector2 local(meas[Acts::eBoundLoc0], meas[Acts::eBoundLoc1]);
+-	  // const Acts::Vector3 dir = Acts::makeDirectionUnitFromPhiTheta(meas[Acts::eBoundPhi], meas[Acts::eBoundTheta]);
+-	  resi.push_back({local.x(),local.y(),parameter.position(gctx).x(), parameter.position(gctx).y(), parameter.position(gctx).z(), cluster,residual(Acts::eBoundLoc0),parameter});
+-	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0)<<" "<<parameter.position(gctx).x()<<" "<<parameter.position(gctx).y()<<" "<<parameter.position(gctx).z());
++	  const Acts::Vector3 fitPosFaser = trafo.inverse() * parameter.position(gctx);
++	  resi.push_back({local.x(), local.y(), fitPosFaser.x(), fitPosFaser.y(), fitPosFaser.z(), cluster, residual(Acts::eBoundLoc0), parameter});
++	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0) << " " << fitPosFaser.x() << " " << fitPosFaser.y() << " " << fitPosFaser.z());
+ 	}
+       }
+     } else {
+@@ -157,7 +172,7 @@ KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::Geome
+   }
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, clusz, false);
+ 
+ }
+@@ -189,7 +204,7 @@ KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::Geome
+   }
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, -1000000., true);
+ }
+ 
+@@ -210,38 +225,17 @@ KalmanFitterTool::fit(const EventContext &ctx, const Acts::GeometryContext &gctx
+   }
+   
+ 
+-  const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  bool geometryRotation = fgctx->geometryRotation;
+-
+-  double origin;
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface;
+-
+-  // set the start position 10 mm in front of the first track measurement
+-  if(geometryRotation){
+-    
+-    origin = inputTrack->trackParameters()->front()->position().x() - 10;
+-
+-    Acts::RotationMatrix3 rotation = Acts::RotationMatrix3::Identity();
+-    rotation.col(0) = Acts::Vector3(0, 1, 0);
+-    rotation.col(1) = Acts::Vector3(0, 0, -1);
+-    rotation.col(2) = Acts::Vector3(-1, 0, 0);
+-
+-    Acts::Translation3 trans(origin, 0., 0.);
+-    Acts::Transform3 traf(trans * rotation);
+-
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(traf);
+-
+-  }else{
+-    origin = inputTrack->trackParameters()->front()->position().z() - 10;
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
+-  }
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  // Input Trk::Track is always in GeoModel frame; place target plane 10 mm upstream in z.
++  const double origin = inputTrack->trackParameters()->front()->position().z() - 10.0;
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+   Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+   Acts::CalibrationContext calibContext = Acts::CalibrationContext();
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+ 
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   //Inflate the covariance of the starting track parameters
+   //@todo: make the inflation configurable
+   if(trackParameters.covariance().has_value()){ 
+@@ -437,54 +431,44 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+ 
+ 
+ Acts::BoundTrackParameters
+-KalmanFitterTool::getParametersFromTrack(const Trk::TrackParameters *inputParameters,
+-                                         const Acts::BoundVector& inputVector, double origin) const {
++KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
++                                         const Trk::TrackParameters* inputParameters,
++                                         const Acts::BoundVector& inputVector,
++                                         double origin) const {
+   using namespace Acts::UnitLiterals;
+-  const bool geometryRotation = m_trackingGeometryTool->getGeometryContext().geometryRotation;
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface;
+-  if(geometryRotation){
+-    Acts::RotationMatrix3 rotation = Acts::RotationMatrix3::Identity();
+-    rotation.col(0) = Acts::Vector3(0, 1, 0);
+-    rotation.col(1) = Acts::Vector3(0, 0, -1);
+-    rotation.col(2) = Acts::Vector3(-1, 0, 0);
+-    Acts::Translation3 trans(origin, 0., 0.);
+-    Acts::Transform3 traf(trans*rotation);
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(traf);
+-
+-  }else{
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
+-  }
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+-  auto atlasParam = inputParameters->parameters();
+-  auto center = inputParameters->associatedSurface().center();
++  const Acts::Vector3 posFaser = inputParameters->associatedSurface().center();
++  const Acts::Vector3 dirFaser = inputParameters->momentum().normalized();
++  const Acts::Vector3 dirActive = (trafo.linear() * dirFaser).normalized();
+ 
+   Acts::BoundVector params = Acts::BoundVector::Zero();
+   if (inputVector == Acts::BoundVector::Zero()) {
+-    params(0) = center[Trk::locY];
+-    params(1) = center[Trk::locX];
+-    if(geometryRotation){
+-      params(0) = center.y();
+-      params(1) = -center.z();
+-    }
+-    params(2) = atlasParam[Trk::phi0];
+-    params(3) = atlasParam[Trk::theta];
++    // makeTargetPlaneSurface uses GeoModel local axes (+y_F, +x_F, -z_F).
++    params(0) = posFaser.y();
++    params(1) = posFaser.x();
++    params(2) = Acts::VectorHelpers::phi(dirActive);
++    params(3) = Acts::VectorHelpers::theta(dirActive);
+     params(4) = inputParameters->charge() / (inputParameters->momentum().norm() * 1_MeV);
+-    params(5) = 0.;
++    params(5) = 0.0;
+   } else {
+     params = inputVector;
+   }
+-  //std::cout<<"before params : "<<params(0)<<"    "<<params(1)<<"  "<<params(2)<<"   "<<params(3)<<"   "<<params(4)<<std::endl;
+-  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
+-  cov.topLeftCorner(5, 5) = *inputParameters->covariance();
+ 
+-  for(int i=0; i < cov.rows(); i++){
+-    cov(i, 4) = cov(i, 4)/1_MeV;
+-  }
+-  for(int i=0; i < cov.cols(); i++){
+-    cov(4, i) = cov(4, i)/1_MeV;
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  if (inputParameters->covariance() != nullptr) {
++    const Acts::Vector3 posActive = trafo * posFaser;
++    const Acts::BoundSquareMatrix converted =
++        FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            *inputParameters->covariance(), gctx, *pSurface,
++            posActive, dirFaser, trafo);
++    if (converted.allFinite()) {
++      cov = converted;
++    }
+   }
+   for (int i = 0; i < 6; ++i) {
+-    cov(i,i) = m_seedCovarianceScale * cov(i,i);
++    cov(i, i) = m_seedCovarianceScale * cov(i, i);
+   }
+ 
+   return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
+index b0864889..b5274f0c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
+@@ -76,7 +76,11 @@ private:
+   getMeasurementsFromTrack(Trk::Track *track, Identifier& wafer_id) const;
+   std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
+   getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const;
+-  Acts::BoundTrackParameters getParametersFromTrack(const Trk::TrackParameters *inputParameters, const Acts::BoundVector& inputVector, double origin) const;
++  Acts::BoundTrackParameters getParametersFromTrack(
++      const Acts::GeometryContext &gctx,
++      const Trk::TrackParameters *inputParameters,
++      const Acts::BoundVector& inputVector,
++      double origin) const;
+   std::shared_ptr<TrackFitterFunction> m_fit;
+   std::unique_ptr<const Acts::Logger> m_logger;
+   Gaudi::Property<std::string> m_actsLogging {this, "ActsLogging", "VERBOSE"};
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+index f0544990..413c8cbf 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+@@ -5,6 +5,7 @@
+ #include "GeoPrimitives/GeoPrimitives.h"
+ 
+ #include "RootAlignmentDerivativesWriterTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ #include "TrackerPrepRawData/FaserSCT_Cluster.h"
+ #include "Acts/EventData/MultiTrajectory.hpp"
+ #include "Acts/EventData/MultiTrajectoryHelpers.hpp"
+@@ -33,6 +34,14 @@ StatusCode RootAlignmentDerivativesWriterTool::initialize() {
+     return StatusCode::SUCCESS;
+   }
+ 
++  ATH_CHECK(m_extrapolationTool.retrieve());
++  if (const auto* tgTool = m_extrapolationTool->trackingGeometryTool();
++      tgTool != nullptr && tgTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("RootAlignmentDerivativesWriterTool does not support "
++                  "TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
++
+   std::string treeName = m_treeName;
+   m_outputTree = new TTree(treeName.c_str(), treeName.c_str());
+   if (m_outputTree == nullptr) {
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+index f82443d0..3e7fa43a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+@@ -290,10 +290,12 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+         const auto& sl = measurement.sourceLink().template get<IndexSourceLink>();
+         const auto& cluster = sl.hit(); 
+         std::vector<ParticleHitCount> clusterParticleHitCounts;
+-        identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-        for(const auto& [trackId, counts] : clusterParticleHitCounts){
+-          if(counts>1) {
+-            throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++        if (isMC && simData != nullptr) {
++          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++          for(const auto& [trackId, counts] : clusterParticleHitCounts){
++            if(counts>1) {
++              throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++            }
+           }
+         }
+         const auto& geoId = sl.geometryId();
+@@ -339,12 +341,13 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+   }//writerMeasurements
+ 
+ 
++  const bool hasSeedNumber = tracks.hasColumn("trackGroup");
+   Acts::ConstProxyAccessor<unsigned int> seedNumber("trackGroup");
+   Acts::Vector3 truthUnitDir(1,1,1);
+   // Loop over the trajectories
+   for (const auto& track : tracks) {
+     m_trackNr.push_back(track.index());
+-    m_seedNr.push_back(seedNumber(track));
++    m_seedNr.push_back(hasSeedNumber ? seedNumber(track) : 0u);
+ 
+     // Collect the trajectory summary info
+     m_nStates.push_back(track.nTrackStates());
+@@ -394,10 +397,12 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+           IndexSourceLink sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
+           const auto& cluster = sl.hit();
+           std::vector<ParticleHitCount> clusterParticleHitCounts;
+-          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-          for(const auto& [trackId, counts] : clusterParticleHitCounts){
+-            if(counts>1) {
+-              throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++          if (isMC && simData != nullptr) {
++            identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++            for(const auto& [trackId, counts] : clusterParticleHitCounts){
++              if(counts>1) {
++                throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++              }
+             }
+           }
+           const auto& geoId = sl.geometryId();
+diff --git a/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx b/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx
+index 1debf76e..54c124da 100644
+--- a/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx
++++ b/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx
+@@ -1,6 +1,14 @@
+ #include "PointOfClosestApproachSearchTool.h"
++
++#include "Acts/Definitions/Tolerance.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/detail/TransformationFreeToBound.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "TrkParameters/TrackParameters.h"
+-#include <climits>
++
++#include <cmath>
++#include <cstddef>
+ 
+ namespace FaserTracking {
+ 
+@@ -17,9 +25,42 @@ StatusCode PointOfClosestApproachSearchTool::initialize() {
+ 
+ StatusCode PointOfClosestApproachSearchTool::finalize() { return StatusCode::SUCCESS; }
+ 
++std::optional<GeoModelExtrapolationState>
++PointOfClosestApproachSearchTool::makeStartState(const Trk::Track *track,
++                                                 bool requireCovariance) const {
++  if (track == nullptr || track->trackParameters() == nullptr ||
++      track->trackParameters()->empty()) {
++    return std::nullopt;
++  }
++  const Trk::TrackParameters *tp = track->trackParameters()->front();
++  if (tp == nullptr) {
++    return std::nullopt;
++  }
++  const Acts::Vector3 pos(tp->position().x(), tp->position().y(), tp->position().z());
++  const Acts::Vector3 mom(tp->momentum().x(), tp->momentum().y(), tp->momentum().z());
++  const double charge = tp->charge();
++  if (!pos.allFinite() || !mom.allFinite() || !(mom.norm() > 0.0) ||
++      !std::isfinite(charge) || charge == 0.0) {
++    return std::nullopt;
++  }
++
++  GeoModelExtrapolationState state;
++  state.position = pos;
++  state.momentum = mom;
++  state.charge = charge;
++  if (tp->covariance() != nullptr) {
++    if (!tp->covariance()->allFinite()) {
++      return std::nullopt;
++    }
++    state.covariance = *tp->covariance();
++  } else if (requireCovariance) {
++    return std::nullopt;
++  }
++  return state;
++}
++
+ std::optional<POCA>
+ PointOfClosestApproachSearchTool::getVertex(const std::vector<const Trk::Track *> &tracks) const {
+-
+   if (tracks.size() < 2) {
+     ATH_MSG_DEBUG("Found " << tracks.size() << " tracks, but require at least 2 tracks.");
+     return {};
+@@ -27,60 +68,66 @@ PointOfClosestApproachSearchTool::getVertex(const std::vector<const Trk::Track *
+     ATH_MSG_DEBUG("Found " << tracks.size() << " tracks, but require at most 3 tracks.");
+     return {};
+   }
++  if (!std::isfinite(m_zMin) || !std::isfinite(m_zMax) || !std::isfinite(m_stepSize) ||
++      !(m_stepSize > 0.0) || m_zMax < m_zMin) {
++    ATH_MSG_WARNING("Invalid POCA search range: zMin=" << m_zMin << ", zMax=" << m_zMax
++                    << ", stepSize=" << m_stepSize);
++    return {};
++  }
+ 
+-  clear();
+-
+-  m_ctx = Gaudi::Hive::currentContext();
+-  m_gctx = m_trackingGeometryTool->getNominalGeometryContext().context();
++  const EventContext &ctx = Gaudi::Hive::currentContext();
+ 
+-  // convert to Acts::BoundTrackParameters
+-  std::vector<Acts::BoundTrackParameters> trackParameters{};
++  std::vector<GeoModelExtrapolationState> trackStates;
++  trackStates.reserve(tracks.size());
+   for (const Trk::Track *track : tracks) {
+-    trackParameters.push_back(getParametersFromTrack(track->trackParameters()->front()));
++    auto state = makeStartState(track, true);
++    if (!state.has_value()) {
++      ATH_MSG_DEBUG("Invalid track parameters or missing covariance for POCA search.");
++      return {};
++    }
++    trackStates.push_back(std::move(*state));
+   }
+ 
+-  // extrapolate to nSteps z positions betweeen zMin and zMax and calculate center of tracks and
+-  // chi2 for each position.
+-  size_t nSteps = (m_zMax - m_zMin) / m_stepSize + 1;
+-  m_allVertexCandidates.reserve(nSteps);
+-  for (int z = m_zMin; z <= m_zMax; z += m_stepSize) {
+-    auto vertexCandidate = getVertexCandidate(trackParameters, z);
++  std::vector<VertexCandidate> allVertexCandidates;
++  const auto nStepsEst =
++      static_cast<std::size_t>(std::floor((m_zMax - m_zMin) / m_stepSize)) + 1;
++  allVertexCandidates.reserve(nStepsEst);
++  for (double z = m_zMin; z <= m_zMax + 1e-6; z += m_stepSize) {
++    auto vertexCandidate = getVertexCandidate(ctx, trackStates, z);
+     if (vertexCandidate) {
+-      m_allVertexCandidates.push_back(*vertexCandidate);
++      allVertexCandidates.push_back(*vertexCandidate);
+     }
+   }
+ 
+-  // find vertex candidates with minium (local) chi2 value
+-  for (size_t i = 1; i < nSteps - 1; ++i) {
+-    if ((m_allVertexCandidates[i - 1].chi2 > m_allVertexCandidates[i].chi2) and
+-        (m_allVertexCandidates[i + 1].chi2 > m_allVertexCandidates[i].chi2)) {
+-      m_goodVertexCandidates.push_back(m_allVertexCandidates[i]);
++  std::vector<VertexCandidate> goodVertexCandidates;
++  for (std::size_t i = 1; i + 1 < allVertexCandidates.size(); ++i) {
++    if ((allVertexCandidates[i - 1].chi2 > allVertexCandidates[i].chi2) &&
++        (allVertexCandidates[i + 1].chi2 > allVertexCandidates[i].chi2)) {
++      goodVertexCandidates.push_back(allVertexCandidates[i]);
+     }
+   }
+ 
+-  // Check if there are one or two local minima and calculate mean in the case of two minima.
+-  if (m_goodVertexCandidates.size() == 0) {
++  if (goodVertexCandidates.empty()) {
+     ATH_MSG_DEBUG("Cannot find minimum. Extrapolation failed. This is likely an error.");
+     return {};
+-  } else if (m_goodVertexCandidates.size() == 1) {
+-    const VertexCandidate &vx = m_goodVertexCandidates.front();
++  } else if (goodVertexCandidates.size() == 1) {
++    const VertexCandidate &vx = goodVertexCandidates.front();
+     return POCA(vx.position, vx.chi2, tracks);
+-  } else if (m_goodVertexCandidates.size() == 2) {
+-    const VertexCandidate &vx0 = m_goodVertexCandidates.at(0);
+-    const VertexCandidate &vx1 = m_goodVertexCandidates.at(1);
++  } else if (goodVertexCandidates.size() == 2) {
++    const VertexCandidate &vx0 = goodVertexCandidates.at(0);
++    const VertexCandidate &vx1 = goodVertexCandidates.at(1);
+     return POCA(0.5 * (vx0.position + vx1.position), 0.5 * (vx0.chi2 + vx1.chi2), tracks);
+   } else {
+     ATH_MSG_DEBUG("Cannot find global minimum. Expect a maximum of two local chi2 minima but found "
+-                  << m_goodVertexCandidates.size() << " minima.");
++                  << goodVertexCandidates.size() << " minima.");
+     return {};
+   }
+ }
+ 
+-// Calculate center of tracks
+ Eigen::Vector2d PointOfClosestApproachSearchTool::getCenter(
+     const std::vector<PointOfClosestApproachSearchTool::TrackPosition> &trackPositions) const {
+-  Eigen::Vector2d center{0, 0};
+-  Eigen::Vector2d sumInverse{0, 0};
++  Eigen::Vector2d center{0.0, 0.0};
++  Eigen::Vector2d sumInverse{0.0, 0.0};
+   for (const TrackPosition &value : trackPositions) {
+     center(0) += value.inv(0, 0) * value.pos(0);
+     sumInverse(0) += value.inv(0, 0);
+@@ -92,74 +139,102 @@ Eigen::Vector2d PointOfClosestApproachSearchTool::getCenter(
+   return center;
+ }
+ 
+-// Extrapolate track to given z positon.
+ std::optional<const Acts::BoundTrackParameters>
+ PointOfClosestApproachSearchTool::extrapolateTrack(const Trk::Track *track,
+                                                    double targetPosition) const {
+-  Acts::BoundTrackParameters startParameters =
+-      getParametersFromTrack(track->trackParameters()->front());
++  using namespace Acts::UnitLiterals;
++  const auto startState = makeStartState(track, false);
++  if (!startState.has_value()) {
++    return std::nullopt;
++  }
++  const EventContext &ctx = Gaudi::Hive::currentContext();
++  const auto out = m_extrapolationTool->propagateToGeoModelZ(ctx, *startState, targetPosition);
++  if (!out.has_value()) {
++    return std::nullopt;
++  }
++  const double pMeV = out->momentum.norm();
++  if (!(pMeV > 0.0) || !std::isfinite(pMeV) || !std::isfinite(out->charge) ||
++      out->charge == 0.0) {
++    return std::nullopt;
++  }
++
+   auto targetSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3(0, 0, targetPosition), Acts::Vector3(0, 0, 1));
+-  Acts::Direction navigationDirection =
+-    targetPosition > startParameters.referenceSurface().center(m_gctx).z() ? Acts::Direction::Forward
+-    : Acts::Direction::Backward;
+-  return m_extrapolationTool->propagate(m_ctx, startParameters, *targetSurface,
+-                                        navigationDirection);
++      Acts::Vector3(0.0, 0.0, targetPosition), Acts::Vector3(0.0, 0.0, 1.0));
++  const Acts::GeometryContext geoCtx{};
++  const Acts::Vector3 dirFaser = out->momentum / pMeV;
++  const auto bound = Acts::detail::transformFreeToBoundParameters(
++      out->position, 0.0, dirFaser, out->charge / (pMeV * 1_MeV), *targetSurface, geoCtx,
++      10.0 * Acts::s_onSurfaceTolerance);
++  if (!bound.ok()) {
++    ATH_MSG_WARNING("FreeToBound parameter transformation failed at z=" << targetPosition);
++    return std::nullopt;
++  }
++
++  std::optional<Acts::BoundSquareMatrix> cov = std::nullopt;
++  if (out->covariance.has_value()) {
++    const Acts::BoundSquareMatrix converted =
++        FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            *out->covariance, geoCtx, *targetSurface, out->position, dirFaser,
++            Acts::Transform3::Identity());
++    if (converted.allFinite()) {
++      cov = converted;
++    }
++  }
++  return Acts::BoundTrackParameters(
++      std::move(targetSurface), bound.value(), cov, Acts::ParticleHypothesis::muon());
+ }
+ 
+ std::optional<PointOfClosestApproachSearchTool::TrackPosition>
+-PointOfClosestApproachSearchTool::extrapolateTrackParameters(
+-    const Acts::BoundTrackParameters &startParameters, double z) const {
+-  auto targetSurface =
+-      Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3(0, 0, z), Acts::Vector3(0, 0, 1));
+-  Acts::Direction navigationDirection =
+-    z > startParameters.referenceSurface().center(m_gctx).z() ? Acts::Direction::Forward : Acts::Direction::Backward;
+-  std::optional<const Acts::BoundTrackParameters> targetParameters =
+-      m_extrapolationTool->propagate(m_ctx, startParameters, *targetSurface, navigationDirection);
+-  //if (targetParameters != nullptr && targetParameters->covariance().has_value()) {
+-  if (targetParameters) {
+-    // extrapolate covariance matrix?
+-    // return TrackPosition{targetParameters->position(m_gctx),
+-    // startParameters.covariance().value().topLeftCorner(2, 2)};
+-    return TrackPosition(targetParameters->position(m_gctx),
+-                         targetParameters->covariance().value().topLeftCorner(2, 2));
+-  } else {
++PointOfClosestApproachSearchTool::extrapolateTrackState(
++    const EventContext &ctx,
++    const GeoModelExtrapolationState &startState,
++    double z) const {
++  const auto out = m_extrapolationTool->propagateToGeoModelZ(ctx, startState, z);
++  if (!out.has_value() || !out->transverseXYCov.has_value() || !out->position.allFinite()) {
+     ATH_MSG_DEBUG("Extrapolation failed.");
+     return std::nullopt;
+   }
++  const Eigen::Matrix2d &covXY = *out->transverseXYCov;
++  if (!std::isfinite(covXY(0, 0)) || !(covXY(0, 0) > 0.0) ||
++      !std::isfinite(covXY(1, 1)) || !(covXY(1, 1) > 0.0)) {
++    ATH_MSG_DEBUG("Non-positive or non-finite transverse covariance at z=" << z);
++    return std::nullopt;
++  }
++  return TrackPosition(out->position, covXY);
+ }
+ 
+ std::optional<PointOfClosestApproachSearchTool::VertexCandidate>
+ PointOfClosestApproachSearchTool::getVertexCandidate(
+-    std::vector<Acts::BoundTrackParameters> &trackParameters, double z) const {
+-  // extrapolate tracks to given z position
+-  std::vector<TrackPosition> trackPositions{};
+-  for (const Acts::BoundTrackParameters &startParameters : trackParameters) {
+-    auto tp = extrapolateTrackParameters(startParameters, z);
++    const EventContext &ctx,
++    const std::vector<GeoModelExtrapolationState> &trackStates,
++    double z) const {
++  std::vector<TrackPosition> trackPositions;
++  trackPositions.reserve(trackStates.size());
++  for (const GeoModelExtrapolationState &startState : trackStates) {
++    auto tp = extrapolateTrackState(ctx, startState, z);
+     if (tp) {
+       trackPositions.push_back(*tp);
+     }
+   }
+   if (trackPositions.size() < 2) {
+     ATH_MSG_DEBUG(
+-        "Extrapolation failed for too many tracks. Require atleast 2 extrapolated positions.");
++        "Extrapolation failed for too many tracks. Require at least 2 extrapolated positions.");
+     return std::nullopt;
+   }
+ 
+-  // calculate center weighted by inverse covariance matrix
+-  Eigen::Vector2d trackCenter = getCenter(trackPositions);
+-
+-  // either use weighted x and y position or only y position to calculate chi2 value
+-  double vertexChi2 = chi2Y(trackPositions, trackCenter);
+-
+-  return PointOfClosestApproachSearchTool::VertexCandidate(z, vertexChi2, trackCenter);
++  const Eigen::Vector2d trackCenter = getCenter(trackPositions);
++  const double vertexChi2 = chi2Y(trackPositions, trackCenter);
++  if (!std::isfinite(vertexChi2)) {
++    return std::nullopt;
++  }
++  return VertexCandidate(z, vertexChi2, trackCenter);
+ }
+ 
+ double PointOfClosestApproachSearchTool::chi2(const std::vector<TrackPosition> &trackPositions,
+                                               const Eigen::Vector2d &trackCenter) const {
+-  double chi2 = 0;
++  double chi2 = 0.0;
+   for (const TrackPosition &value : trackPositions) {
+-    Eigen::Vector2d delta = trackCenter - value.pos;
++    const Eigen::Vector2d delta = trackCenter - value.pos;
+     chi2 += delta.dot(value.inv.diagonal().cwiseProduct(delta));
+   }
+   return chi2;
+@@ -167,49 +242,12 @@ double PointOfClosestApproachSearchTool::chi2(const std::vector<TrackPosition> &
+ 
+ double PointOfClosestApproachSearchTool::chi2Y(const std::vector<TrackPosition> &trackPositions,
+                                                const Eigen::Vector2d &trackCenter) const {
+-  double chi2 = 0;
++  double chi2 = 0.0;
+   for (const TrackPosition &value : trackPositions) {
+-    Eigen::Vector2d delta = trackCenter - value.pos;
++    const Eigen::Vector2d delta = trackCenter - value.pos;
+     chi2 += delta.y() * value.inv(1, 1) * delta.y();
+   }
+   return chi2;
+ }
+ 
+-Acts::BoundTrackParameters PointOfClosestApproachSearchTool::getParametersFromTrack(
+-    const Trk::TrackParameters *trackParameters) const {
+-  using namespace Acts::UnitLiterals;
+-
+-  Acts::GeometryContext geometryContext =
+-      m_trackingGeometryTool->getNominalGeometryContext().context();
+-  Acts::AngleAxis3 rotZ(M_PI / 2, Acts::Vector3(0., 0., 1.));
+-  Acts::Translation3 translation{0., 0., trackParameters->associatedSurface().center().z()};
+-  auto transform = Acts::Transform3(translation * rotZ);
+-  auto surface = Acts::Surface::makeShared<Acts::PlaneSurface>(transform);
+-
+-  auto bound = Acts::detail::transformFreeToBoundParameters(
+-      trackParameters->position(), 0, trackParameters->momentum(),
+-      trackParameters->charge() / trackParameters->momentum().mag() / 1_MeV, *surface,
+-      geometryContext);
+-  if (!bound.ok()) {
+-    ATH_MSG_WARNING("FreeToBound parameter transformation failed");
+-  }
+-  // convert covariance matrix to GeV
+-  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
+-  cov.topLeftCorner(5, 5) = *trackParameters->covariance();
+-  for (int i = 0; i < cov.rows(); i++) {
+-    cov(i, 4) = cov(i, 4) / 1_MeV;
+-  }
+-  for (int i = 0; i < cov.cols(); i++) {
+-    cov(4, i) = cov(4, i) / 1_MeV;
+-  }
+-  
+-  //return Acts::BoundTrackParameters{surface, bound.value(), trackParameters->charge(), cov};
+-  return Acts::BoundTrackParameters{surface, bound.value(), cov, Acts::ParticleHypothesis::muon()};
+-}
+-
+-void PointOfClosestApproachSearchTool::clear() const {
+-  m_allVertexCandidates.clear();
+-  m_goodVertexCandidates.clear();
+-}
+-
+ } // namespace FaserTracking
+diff --git a/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.h b/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.h
+index e572cfb9..8216d932 100644
+--- a/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.h
++++ b/Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.h
+@@ -34,10 +34,10 @@ private:
+   };
+ 
+   struct TrackPosition {
+-    TrackPosition(const Acts::Vector3 &position, const Acts::BoundSquareMatrix &covariance) {
++    TrackPosition(const Acts::Vector3 &position, const Eigen::Matrix2d &covXY) {
+       pos << position.x(), position.y();
+-      cov << covariance(1, 1), 0, 0, covariance(0, 0);
+-      inv = cov.inverse();
++      cov << covXY(0, 0), 0.0, 0.0, covXY(1, 1);
++      inv << 1.0 / covXY(0, 0), 0.0, 0.0, 1.0 / covXY(1, 1);
+     }
+     Eigen::Vector2d pos;
+     Eigen::Matrix2d cov;
+@@ -53,16 +53,16 @@ private:
+   DoubleProperty m_zMax{this, "ZMax", 500};
+   StringProperty m_debugLevel{this, "DebugLevel", "INFO"};
+ 
+-  void clear() const;
++  std::optional<GeoModelExtrapolationState>
++  makeStartState(const Trk::Track *track, bool requireCovariance) const;
+ 
+   std::optional<TrackPosition>
+-  extrapolateTrackParameters(const Acts::BoundTrackParameters &startParameters, double z) const;
++  extrapolateTrackState(const EventContext &ctx,
++                        const GeoModelExtrapolationState &startState,
++                        double z) const;
+ 
+   Eigen::Vector2d getCenter(const std::vector<TrackPosition> &trackPositions) const;
+ 
+-  Acts::BoundTrackParameters
+-  getParametersFromTrack(const Trk::TrackParameters *trackParameters) const;
+-
+   double chi2(const std::vector<TrackPosition> &trackPositions,
+               const Eigen::Vector2d &trackCenter) const;
+ 
+@@ -70,13 +70,9 @@ private:
+                const Eigen::Vector2d &trackCenter) const;
+ 
+   std::optional<VertexCandidate>
+-  getVertexCandidate(std::vector<Acts::BoundTrackParameters> &trackParameters, double z) const;
+-
+-  mutable EventContext m_ctx;
+-  mutable Acts::GeometryContext m_gctx;
+-
+-  mutable std::vector<VertexCandidate> m_allVertexCandidates;
+-  mutable std::vector<VertexCandidate> m_goodVertexCandidates;
++  getVertexCandidate(const EventContext &ctx,
++                     const std::vector<GeoModelExtrapolationState> &trackStates,
++                     double z) const;
+ };
+ 
+ } // namespace FaserTracking
+diff --git a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+index 3c11d1e6..81675fb9 100644
+--- a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
++++ b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+@@ -54,8 +54,6 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+       return StatusCode::FAILURE;
+     }
+ 
+-    m_outputTree = new TTree("tree", "tree");
+-
+     m_outputTree->Branch("event_nr", &m_eventNr);
+     m_outputTree->Branch("track_nr", &m_trackNr);
+ 
+@@ -375,7 +373,7 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+     // Get the trackStates on the trajectory
+     m_nParams = {0, 0, 0, 0};
+     double t_rMax=0, rMax_hit = 0;
+-    std::array<double,3> rMax_fit={0, 0, 0};
++    std::array<double, eSize> rMax_fit{};
+  
+     for (const auto& state : track.trackStatesReversed()) {
+       const auto& surface = state.referenceSurface();
+diff --git a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+index a83dda28..51c3df7f 100644
+--- a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
++++ b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+@@ -7,10 +7,6 @@
+ 
+ #include "Acts/EventData/TrackParameters.hpp"
+ 
+-#include "HepMC3/GenParticle.h"
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-
+-
+ 
+ class TruthBasedInitialParameterTool : public AthAlgTool {
+  public:
+diff --git a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+index b7203171..08fe9c32 100644
+--- a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+@@ -7,12 +7,6 @@
+ #include <random>
+ #include <cmath>
+ 
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-#include "Acts/Utilities/Helpers.hpp"
+-
+-#include "HepMC3/GenParticle.h"
+-#include "HepMC3/GenVertex.h"
+-
+ 
+ using namespace Acts::UnitLiterals;
+ 
+@@ -122,4 +116,3 @@ Acts::BoundTrackParameters TruthBasedInitialParameterTool::getInitialParameters(
+  
+   return Acts::BoundTrackParameters(perigee, params, cov, particleHypothesis); 
+ }
+-

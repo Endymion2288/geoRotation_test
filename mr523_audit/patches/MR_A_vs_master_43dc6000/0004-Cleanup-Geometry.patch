@@ -1,0 +1,203 @@
+From f4fb53f49a7cd8490742cd5c5c66300a560ded69 Mon Sep 17 00:00:00 2001
+From: Pawan Johnson <pawan.p.johnson@gmail.com>
+Date: Sat, 26 Dec 2026 10:02:04 +0530
+Subject: [PATCH 04/10] Cleanup Geometry
+
+---
+ .../FaserActsGeometry/FaserActsDetectorElement.h     |  2 +-
+ .../FaserActsGeometry/python/ActsGeometryConfig.py   |  6 ++++++
+ .../src/FaserActsAlignmentCondAlg.cxx                | 12 +++++++-----
+ .../src/FaserActsDetectorElement.cxx                 |  5 ++---
+ .../src/FaserActsTrackingGeometrySvc.cxx             |  9 +++++++--
+ .../src/FaserActsTrackingGeometrySvc.h               |  4 ++++
+ .../src/FaserActsTrackingGeometryTool.cxx            |  1 +
+ .../src/FaserNominalAlignmentCondAlg.cxx             |  1 +
+ .../IFaserActsTrackingGeometrySvc.h                  |  5 +++++
+ 9 files changed, 34 insertions(+), 11 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
+index fe4f1fc8..2d237dd9 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
+@@ -46,7 +46,7 @@ public:
+   identify() const;
+ 
+   void
+-  storeTransform(FaserActsAlignmentStore* gas) const;
++  storeTransform(FaserActsAlignmentStore* gas, const Acts::Transform3& geomodelToActs) const;
+   virtual const Acts::Transform3 &
+   transform(const Acts::GeometryContext &gctx) const final override;
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+index 9b13d866..99ee440d 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
++++ b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+@@ -15,6 +15,12 @@ def ActsTrackingGeometrySvcCfg(configFlags, name = "ActsTrackingGeometrySvc" , *
+   if configFlags.TrackingGeometry.MaterialSource.find(".json") != -1:  
+     actsTrackingGeometrySvc.UseMaterialMap = True
+     actsTrackingGeometrySvc.MaterialMapInputFile = configFlags.TrackingGeometry.MaterialSource
++  # the flag is only defined by jobs that support the rotated geometry
++  if configFlags.hasFlag("TrackingGeometry.ActsGeometryRotation"):
++    actsTrackingGeometrySvc.GeometryRotation = configFlags.TrackingGeometry.ActsGeometryRotation
++  # For now crash if the flag does not exist (testing for weird configs not from faser_reco)
++  else:
++    raise RuntimeError("configFlag:TrackingGeometry.ActsGeometryRotation not set.")
+   result.addService(actsTrackingGeometrySvc)
+   return result
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
+index 3e38e6fd..c0cf96a8 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
+@@ -103,24 +103,26 @@ StatusCode FaserActsAlignmentCondAlg::execute() {
+     auto actsAlignStore =
+         std::make_unique<FaserActsAlignmentStore>(**sctAlignStore);
+ 
++    auto gctx = std::make_unique<FaserActsGeometryContext>();
++    gctx->geometryRotation = m_trackingGeometrySvc->geometryRotation();
++    const Acts::Transform3 geomodelToActs = gctx->transformation();
++
+     // deltas are set, now populate sensitive element transforms
+     ATH_MSG_DEBUG("Populating FaserActsAlignmentStore for IOV");
+     size_t nElems = 0;
+-    trkGeom->visitSurfaces([&actsAlignStore, &nElems](const Acts::Surface *srf) {
++    trkGeom->visitSurfaces([&actsAlignStore, &nElems, &geomodelToActs](const Acts::Surface *srf) {
+       const Acts::DetectorElementBase *detElem =
+       srf->associatedDetectorElement();
+       if(detElem){
+       const auto *gmde = static_cast<const FaserActsDetectorElement *>(detElem);
+-      gmde->storeTransform(actsAlignStore.get());
++      gmde->storeTransform(actsAlignStore.get(), geomodelToActs);
+       nElems++;
+       }
+     });
+     ATH_MSG_DEBUG("FaserActsAlignmentStore populated for " << nElems
+                                                       << " detector elements");
+ 
+-    // get a nominal alignment store from the tracking geometry service
+-    // and plug it into a geometry context
+-    auto gctx = std::make_unique<FaserActsGeometryContext>();
++    // plug the alignment store into the geometry context
+     gctx->ownedAlignmentStore =
+         std::move(actsAlignStore); // GCTX owns the alignment store
+     gctx->alignmentStore = gctx->ownedAlignmentStore.get();
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
+index 5bf2e599..fc0f36cc 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
+@@ -118,7 +118,7 @@ FaserActsDetectorElement::transform(const Acts::GeometryContext& anygctx) const
+ }
+ 
+ void
+-FaserActsDetectorElement::storeTransform(FaserActsAlignmentStore* gas) const
++FaserActsDetectorElement::storeTransform(FaserActsAlignmentStore* gas, const Acts::Transform3& geomodelToActs) const
+ {
+ //  Amg::Transform3D g2l
+ //        = m_detElement->getMaterialGeom()->getDefAbsoluteTransform()
+@@ -129,8 +129,7 @@ FaserActsDetectorElement::storeTransform(FaserActsAlignmentStore* gas) const
+   g2l.translation() *= length_unit;
+ 
+   // convert from the GeoModel to the ACTS frame
+-  FaserActsGeometryContext gctx;
+-  g2l = gctx.transformation() * g2l;
++  g2l = geomodelToActs * g2l;
+ 
+   gas->setTransform(this, g2l);
+   if (gas->getTransform(this) == nullptr) {
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+index 5351b297..f28b5892 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+@@ -123,6 +123,7 @@ FaserActsTrackingGeometrySvc::initialize()
+   // default geometry context, this is nominal
+   FaserActsGeometryContext constructionContext;
+   constructionContext.construction = true;
++  constructionContext.geometryRotation = m_geometryRotation;
+ 
+   m_trackingGeometry = trackingGeometryBuilder
+     ->trackingGeometry(constructionContext.context());
+@@ -197,13 +198,17 @@ FaserActsTrackingGeometrySvc::makeVolumeBuilder(const Acts::GeometryContext& gct
+ void
+ FaserActsTrackingGeometrySvc::populateAlignmentStore(FaserActsAlignmentStore *store) const
+ {
++  FaserActsGeometryContext gctx;
++  gctx.geometryRotation = m_geometryRotation;
++  const Acts::Transform3 geomodelToActs = gctx.transformation();
++
+   // populate the alignment store with all detector elements
+   m_trackingGeometry->visitSurfaces(
+-      [store](const Acts::Surface* srf) {
++      [store, &geomodelToActs](const Acts::Surface* srf) {
+       const Acts::DetectorElementBase* detElem = srf->associatedDetectorElement();
+       if(detElem){
+       const auto* gmde = dynamic_cast<const FaserActsDetectorElement*>(detElem);
+-      gmde->storeTransform(store);
++      gmde->storeTransform(store, geomodelToActs);
+       }
+       });
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
+index 3b191202..244f97a3 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
+@@ -69,6 +69,9 @@ public:
+   std::shared_ptr<IdentifierMap>
+   getIdentifierMap() const override;
+ 
++  bool
++  geometryRotation() const override { return m_geometryRotation; }
++
+ private:
+   std::shared_ptr<const Acts::ITrackingVolumeBuilder>
+   makeVolumeBuilder(const Acts::GeometryContext& gctx, const TrackerDD::SCT_DetectorManager* manager, const GeoVDetectorManager* vetoManager, const GeoVDetectorManager* triggerManager, const GeoVDetectorManager* dipoleManager);
+@@ -82,6 +85,7 @@ private:
+ 
+   std::unique_ptr<const FaserActsAlignmentStore> m_nominalAlignmentStore{nullptr};
+ 
++  Gaudi::Property<bool> m_geometryRotation{this, "GeometryRotation", false, "Rotate the GeoModel z axis to the ACTS x axis"};
+   Gaudi::Property<bool> m_useMaterialMap{this, "UseMaterialMap", false, ""};
+   Gaudi::Property<std::string> m_materialMapInputFile{this, "MaterialMapInputFile", "", ""};
+   Gaudi::Property<std::vector<size_t>> m_MaterialBins{this, "MaterialBins", {30, 30}};
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+index 98a0ff23..98f4760c 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+@@ -58,6 +58,7 @@ FaserActsTrackingGeometryTool::getNominalGeometryContext() const
+ {
+ 
+   FaserActsGeometryContext gctx;
++  gctx.geometryRotation = m_trackingGeometrySvc->geometryRotation();
+   gctx.alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
+ 
+   return gctx;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+index 2068df0e..62578e56 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+@@ -88,6 +88,7 @@ StatusCode FaserNominalAlignmentCondAlg::execute() {
+     // get a nominal alignment store from the tracking geometry service
+     // and plug it into a geometry context
+     auto gctx = std::make_unique<FaserActsGeometryContext>();
++    gctx->geometryRotation = m_trackingGeometrySvc->geometryRotation();
+     gctx->alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
+ 
+     // and write it to the conditions store
+diff --git a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
+index ecae533f..1ee7e7db 100644
+--- a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
++++ b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
+@@ -43,6 +43,11 @@ class IFaserActsTrackingGeometrySvc : virtual public IInterface {
+   virtual
+   std::shared_ptr<IdentifierMap>
+   getIdentifierMap() const = 0;
++
++  /// True if the ACTS geometry is rotated with respect to the GeoModel geometry
++  virtual
++  bool
++  geometryRotation() const = 0;
+ };
+ 
+ #endif
+-- 
+2.52.1
+

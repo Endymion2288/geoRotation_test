@@ -1,0 +1,150 @@
+From af75819f45d70adc5f50a6ce2ebcfebbf8735c2c Mon Sep 17 00:00:00 2001
+From: Pawan Johnson <pawan.p.johnson@gmail.com>
+Date: Thu, 24 Dec 2026 12:22:32 +0530
+Subject: [PATCH 02/10] Add flag clean up MagneticFieldWrapper
+
+---
+ .../Reconstruction/scripts/faser_reco.py      |  3 +
+ .../FASERMagneticFieldWrapper.h               | 90 +++++++++----------
+ 2 files changed, 46 insertions(+), 47 deletions(-)
+
+diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+index 5b013496..83fb9fae 100755
+--- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
++++ b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+@@ -232,6 +232,9 @@ configFlags.Output.ESDFileName = f"{filestem}-ESD.root"
+ configFlags.Output.doWriteESD = False
+ configFlags.addFlag("Output.doWritexAOD", True)
+ 
++# TODO: Make dedicated FlagsConfig for ActsReco
++configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)
++
+ # Try fixing metadata for reading real data
+ if not args.isMC:
+     # Pre-set these to avoid input file peeking
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+index c18dc2c4..aa6df8b9 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+@@ -43,7 +43,8 @@ public:
+ 
+   //FASERMagneticFieldWrapper() = default;
+   FASERMagneticFieldWrapper(const FaserActsGeometryContext& fgctx)
+-    : m_rot(fgctx.rotationMatrix()) {}
++  : m_geomodelToActsTransform(fgctx.transformation()) {}
++  // Why keep only the transformation why not keep a pointer to the context?
+ 
+ 
+   MagneticFieldProvider::Cache 
+@@ -52,67 +53,62 @@ public:
+   }
+ 
+   Acts::Result<Acts::Vector3>
+-  getField(const Acts::Vector3& position, Acts::MagneticFieldProvider::Cache& gcache) const override {
++  getField(const Acts::Vector3& actsPosition, Acts::MagneticFieldProvider::Cache& gcache) const override {
+     Cache& cache = gcache.as<Cache>();
+     
+-    Acts::Vector3 copyPos = m_rot.transpose() * position;
+-
+-    double posXYZ[3];
+-    //posXYZ[0] = position.x();
+-    //posXYZ[1] = position.y();
+-    //posXYZ[2] = position.z();
+-    posXYZ[0] = copyPos.x();
+-    posXYZ[1] = copyPos.y();
+-    posXYZ[2] = copyPos.z();
+-    double BField[3];
+-
+-    cache.fieldCache.getField(posXYZ, BField);
+-
+-    // Magnetic field
+-    Acts::Vector3 bfield{BField[0],BField[1],BField[2]};
+-    
+-    bfield = m_rot * bfield;
+-
+-    bfield *= m_bFieldUnit; // kT -> T;
+-
+-    return Acts::Result<Acts::Vector3>::success(bfield);
++    // These values are in geomodel coordinates.
++    // Maybe we delegate this to a function?
++    Acts::Vector3 geomodelPositionVector =  m_geomodelToActsTransform.inverse() * actsPosition;
++    double geomodelBField[3];
++    double geomodelPosition[3];
++    geomodelPosition[0] = geomodelPositionVector.x();
++    geomodelPosition[1] = geomodelPositionVector.y();
++    geomodelPosition[2] = geomodelPositionVector.z();
++    cache.fieldCache.getField(geomodelPosition, geomodelBField);
++    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
++
++    // Convert back to ACTS field
++    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
++    actsBField *= m_bFieldUnit; // kT -> T;
++
++    return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+ 
+   Acts::Result<Acts::Vector3>
+-  getFieldGradient(const Acts::Vector3& position,
++  getFieldGradient(const Acts::Vector3& actsPosition,
+                    Acts::ActsMatrix<3, 3>& gradient,
+                    Acts::MagneticFieldProvider::Cache& gcache) const override
+   {
+     Cache& cache = gcache.as<Cache>();
+-    Acts::Vector3 copyPos = m_rot.transpose() * position;
+-    double posXYZ[3];
+-    posXYZ[0] = copyPos.x();
+-    posXYZ[1] = copyPos.y();
+-    posXYZ[2] = copyPos.z();
+-    double BField[3];
+-    double grad[9];
+-
+-    cache.fieldCache.getField(posXYZ, BField, grad);
+-
+-    // Magnetic field
+-    Acts::Vector3 bfield{BField[0], BField[1],BField[2]};
+-    Acts::ActsMatrix<3, 3> tempGrad;
+-    tempGrad << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8]; 
+-    gradient = tempGrad;
+-
+-
+-    bfield = m_rot * bfield;
+-    gradient = m_rot * gradient * m_rot.transpose();
+ 
++    // Geomodel Calulations
++    Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
++    double geomodelPosition[3];
++    geomodelPosition[0] = geomodelPositionVector.x();
++    geomodelPosition[1] = geomodelPositionVector.y();
++    geomodelPosition[2] = geomodelPositionVector.z();
++    double geomodelBField[3];
++    double grad[9];
++    cache.fieldCache.getField(geomodelPosition, geomodelBField, grad);
++    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
++    Acts::ActsMatrix<3, 3> geomodelGradient;
++    geomodelGradient << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8]; 
+ 
+-    bfield *= m_bFieldUnit; // kT -> T;
+-    gradient *= m_bFieldUnit;
+ 
+-    return Acts::Result<Acts::Vector3>::success(bfield);
++    // Convert back to ACTS field
++    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
++    Acts::ActsMatrix<3, 3>  actsGradient =  m_geomodelToActsTransform.linear() * gradient * m_geomodelToActsTransform.linear().inverse();
++    actsBField = actsBField *= m_bFieldUnit; // kT -> T;
++    actsGradient *= m_bFieldUnit;
++    
++    // Copy gradient to input argument
++    gradient = actsGradient;
++    return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+ 
+ private:
+-  const Acts::RotationMatrix3 m_rot;
++  const Acts::Transform3 m_geomodelToActsTransform;
++  // TODO: This really should be in the DB from where the magfield is read
+   const double m_bFieldUnit = 1000.*Acts::UnitConstants::T;
+ };
+ 
+-- 
+2.52.1
+

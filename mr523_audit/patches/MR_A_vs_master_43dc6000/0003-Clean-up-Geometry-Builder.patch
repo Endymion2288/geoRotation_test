@@ -1,0 +1,449 @@
+From 39b9a80ef9b47c3d22b5764ca34df8f1defbdbaa Mon Sep 17 00:00:00 2001
+From: Pawan Johnson <pawan.p.johnson@gmail.com>
+Date: Thu, 24 Dec 2026 13:09:00 +0530
+Subject: [PATCH 03/10] Clean up Geometry Builder
+
+---
+ .../FASERMagneticFieldWrapper.h               |  2 +-
+ .../FaserActsDetectorElement.h                |  2 +-
+ .../FaserActsGeometryContext.h                | 15 ++++++
+ .../src/CuboidVolumeBuilder.cxx               | 46 ++++++++-----------
+ .../src/FaserActsDetectorElement.cxx          | 22 ++-------
+ .../src/FaserActsGeometryBoundaryTestAlg.cxx  | 23 +++++-----
+ .../src/FaserActsLayerBuilder.cxx             | 38 ++++++---------
+ 7 files changed, 67 insertions(+), 81 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+index aa6df8b9..a134c96b 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+@@ -97,7 +97,7 @@ public:
+ 
+     // Convert back to ACTS field
+     Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
+-    Acts::ActsMatrix<3, 3>  actsGradient =  m_geomodelToActsTransform.linear() * gradient * m_geomodelToActsTransform.linear().inverse();
++    Acts::ActsMatrix<3, 3>  actsGradient =  m_geomodelToActsTransform.linear() * geomodelGradient * m_geomodelToActsTransform.linear().inverse();
+     actsBField = actsBField *= m_bFieldUnit; // kT -> T;
+     actsGradient *= m_bFieldUnit;
+     
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
+index e59c228e..fe4f1fc8 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsDetectorElement.h
+@@ -73,7 +73,7 @@ private:
+   /// For silicon detectors it is calulated from GM, and stored. Thus the method 
+   /// is not const. The store is mutexed.
+   const Acts::Transform3&
+-  getDefaultTransformMutexed() const;
++  getDefaultTransformMutexed(const Acts::Transform3& geomodelToActs) const;
+ 
+   /// Detector element 
+   const TrackerDD::SiDetectorElement* m_detElement;
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsGeometryContext.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsGeometryContext.h
+index 5da3c256..9cb071ba 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsGeometryContext.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsGeometryContext.h
+@@ -10,7 +10,9 @@
+ #include "AthenaKernel/CLASS_DEF.h"
+ #include "AthenaKernel/CondCont.h"
+ 
++#include "Acts/Definitions/Algebra.hpp"
+ #include "Acts/Geometry/GeometryContext.hpp"
++#include "Acts/Utilities/BinningType.hpp"
+ 
+ #include <memory>
+ 
+@@ -32,6 +34,19 @@ struct FaserActsGeometryContext {
+     return rot;
+   }
+ 
++  /// Transformation from the GeoModel frame to the ACTS frame. This is the
++  /// identity if the geometry is not rotated, so it can always be applied.
++  Acts::Transform3 transformation() const {
++    return Acts::Transform3(rotationMatrix());
++  }
++
++  /// Axis of the ACTS frame that the GeoModel z axis (beam axis) is mapped to.
++  Acts::BinningValue beamAxis() const {
++    if (geometryRotation)
++      return Acts::BinningValue::binX;
++    return Acts::BinningValue::binZ;
++  }
++
+   std::unique_ptr<const FaserActsAlignmentStore> ownedAlignmentStore{nullptr};
+ 
+   const FaserActsAlignmentStore* alignmentStore{nullptr};
+diff --git a/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx b/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
+index 1a82c35d..29d9a29a 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
+@@ -61,7 +61,6 @@ std::shared_ptr<const Acts::Layer> CuboidVolumeBuilder::buildLayer(
+     const Acts::GeometryContext& gctx,
+     CuboidVolumeBuilder::LayerConfig& cfg) const {
+   
+-  //if geometry rotation
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+ 
+   // Build the surface
+@@ -78,7 +77,7 @@ std::shared_ptr<const Acts::Layer> CuboidVolumeBuilder::buildLayer(
+   Acts::LayerCreator layerCreator(lCfg);
+ 
+   std::unique_ptr<Acts::ApproachDescriptor> ap(cfg.approachDescriptor);
+-  auto binningValue = fgctx->geometryRotation ? Acts::BinningValue::binX : Acts::BinningValue::binZ;
++  auto binningValue = fgctx->beamAxis();
+ 
+   if ( !cfg.surfaces.empty() ) {
+     return layerCreator.planeLayer(gctx, cfg.surfaces, cfg.binsX, cfg.binsY,
+@@ -95,14 +94,15 @@ std::pair<double, double> CuboidVolumeBuilder::binningRange(
+     const CuboidVolumeBuilder::VolumeConfig& cfg) const {
+   using namespace Acts::UnitLiterals;
+   
+-  //if geometry rotation
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+   
++  const Acts::BinningValue beamAxis = fgctx->beamAxis();
++
+   // Construct return value
+   std::pair<double, double> minMax = std::make_pair(
+       std::numeric_limits<double>::max(), -std::numeric_limits<double>::max());
+   for (const auto& layercfg : cfg.layerCfg) {
+-	  auto pos = fgctx->geometryRotation ? layercfg.surfaceCfg.position.x() : layercfg.surfaceCfg.position.z();
++	  auto pos = layercfg.surfaceCfg.position[beamAxis];
+     // Test if new extreme is found and set it
+     
+     // For Faser, the thickness of each layer is about 5 mm due to staggering structure of SCTs
+@@ -130,12 +130,11 @@ std::shared_ptr<Acts::TrackingVolume> CuboidVolumeBuilder::buildVolume(
+     const Acts::GeometryContext& gctx,
+     CuboidVolumeBuilder::VolumeConfig& cfg) const {
+   
+-  //if geometry rotation
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  Acts::Transform3 tra(fgctx->rotationMatrix());
++  const Acts::Transform3 geomodelToActs = fgctx->transformation();
+   
+-  // Build transformation
+-  Acts::Transform3 trafo(fgctx->rotationMatrix());
++  // Build transformation, the configured position is already in the ACTS frame
++  Acts::Transform3 trafo = geomodelToActs;
+   trafo.translation() = cfg.position;
+   // Set bounds
+   auto bounds = std::make_shared<const Acts::CuboidVolumeBounds>(
+@@ -145,14 +144,7 @@ std::shared_ptr<Acts::TrackingVolume> CuboidVolumeBuilder::buildVolume(
+     // Build dummy layer if no layer is given (tmp solution)
+     SurfaceConfig sCfg;
+     sCfg.position = cfg.position;
+-    // Rotation of the surfaces: +pi/2 around axis y
+-    //Acts::Vector3 xPos(0., 0., 1.);
+-    //Acts::Vector3 yPos(0., 1., 0.);
+-    //Acts::Vector3 zPos(-1., 0., 0.);
+-    //sCfg.rotation.col(0) = xPos;
+-    //sCfg.rotation.col(1) = yPos;
+-    //sCfg.rotation.col(2) = zPos;
+-      sCfg.rotation = tra.rotation();
++    sCfg.rotation = geomodelToActs.rotation();
+     // Bounds
+     sCfg.rBounds = std::make_shared<const Acts::RectangleBounds>(
+         Acts::RectangleBounds(cfg.length.x() * 0.5, cfg.length.y() * 0.5));
+@@ -169,8 +161,7 @@ std::shared_ptr<Acts::TrackingVolume> CuboidVolumeBuilder::buildVolume(
+     cfg.layers.reserve(cfg.layerCfg.size());
+ 
+     for (auto& layerCfg : cfg.layerCfg) {
+-      //firstly need to add rotation for surface if geometryRotation
+-      layerCfg.surfaceCfg.rotation = tra.rotation();
++      layerCfg.surfaceCfg.rotation = geomodelToActs.rotation();
+       cfg.layers.push_back(buildLayer(gctx, layerCfg));
+       layVec.push_back(cfg.layers.back());
+     }
+@@ -187,7 +178,7 @@ std::shared_ptr<Acts::TrackingVolume> CuboidVolumeBuilder::buildVolume(
+   Acts::LayerArrayCreator layArrCreator(
+       lacCnf, Acts::getDefaultLogger("Acts::LayerArrayCreator", Acts::Logging::INFO));
+ 
+-  auto binningValue = fgctx->geometryRotation ? Acts::BinningValue::binX : Acts::BinningValue::binZ;
++  auto binningValue = fgctx->beamAxis();
+   std::unique_ptr<const Acts::LayerArray> layArr(
+       layArrCreator.layerArray(gctx, layVec, minMax.first, minMax.second,
+                                Acts::BinningType::arbitrary, binningValue));
+@@ -207,7 +198,6 @@ Acts::MutableTrackingVolumePtr CuboidVolumeBuilder::trackingVolume(
+     const Acts::GeometryContext& gctx, Acts::TrackingVolumePtr /*unused*/,
+     Acts::VolumeBoundsPtr /*unused*/) const {
+   
+-  //if geometry rotation
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+   
+   // Build volumes
+@@ -229,7 +219,7 @@ Acts::MutableTrackingVolumePtr CuboidVolumeBuilder::trackingVolume(
+ 
+   //}
+  
+-  // Glue volumes along Z or X depending on geometry rotation
++  // Glue volumes along their local Z axis, which is the beam axis
+   Acts::BoundarySurfaceFace negFace, posFace;
+   
+   negFace = Acts::BoundarySurfaceFace::negativeFaceXY;
+@@ -241,9 +231,9 @@ Acts::MutableTrackingVolumePtr CuboidVolumeBuilder::trackingVolume(
+   }
+ 
+ 
+-  // Translation
+-  Acts::Transform3 trafo(Acts::Transform3::Identity());
+-  trafo.translation() = m_cfg.position;
++  // Transformation of the world volume, its dimensions and position are
++  // configured in the GeoModel frame
++  const Acts::Transform3 trafo = fgctx->transformation() * Acts::Translation3(m_cfg.position);
+ 
+   // Size of the volume
+   auto volume = std::make_shared<const Acts::CuboidVolumeBounds>(
+@@ -256,19 +246,19 @@ Acts::MutableTrackingVolumePtr CuboidVolumeBuilder::trackingVolume(
+     tapVec.push_back(std::make_pair(tVol, tVol->center()));
+   }
+ 
+-  // Set bin boundaries along binning
+-  auto v0Z = fgctx->geometryRotation ? volumes[0]->center().x() : volumes[0]->center().z();
++  // Set bin boundaries along the beam axis
++  const Acts::BinningValue binningValue = fgctx->beamAxis();
++  auto v0Z = volumes[0]->center()[binningValue];
+   std::vector<float> binBoundaries;
+   binBoundaries.push_back(v0Z -
+                           m_cfg.volumeCfg[0].length.z() * 0.5);
+   for (size_t i = 0; i < volumes.size(); i++) {
+-    auto  vZ = fgctx->geometryRotation ? volumes[i]->center().x() : volumes[i]->center().z();
++    auto  vZ = volumes[i]->center()[binningValue];
+     binBoundaries.push_back(vZ +
+                             m_cfg.volumeCfg[i].length.z() * 0.5);
+   }
+ 
+   // Build binning
+-  auto binningValue = fgctx->geometryRotation ? Acts::BinningValue::binX : Acts::BinningValue::binZ;
+   Acts::BinningData binData(Acts::BinningOption::open, binningValue, binBoundaries);
+   auto bu = std::make_unique<const Acts::BinUtility>(binData);
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
+index 039e3e35..5bf2e599 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx
+@@ -92,19 +92,13 @@ FaserActsDetectorElement::transform(const Acts::GeometryContext& anygctx) const
+   
+   // any cast to known context type
+   const FaserActsGeometryContext* gctx = anygctx.get<const FaserActsGeometryContext*>();
+-  Acts::Transform3 trafo(gctx->rotationMatrix());
+ 
+   // This is needed for initial geometry construction. At that point, we don't have a
+   // consistent view of the geometry yet, and thus we can't populate an alignment store
+   // at that time.
+   if (gctx->construction) {
+-    if(gctx->geometryRotation) {
+-      static thread_local Acts::Transform3 rotatedTransform;
+-      rotatedTransform = trafo * (getDefaultTransformMutexed());
+-      return rotatedTransform;
+-    }
+     // this should only happen at initialize (1 thread, but mutex anyway)
+-    return getDefaultTransformMutexed();
++    return getDefaultTransformMutexed(gctx->transformation());
+   }
+ 
+ 
+@@ -134,15 +128,9 @@ FaserActsDetectorElement::storeTransform(FaserActsAlignmentStore* gas) const
+   // need to make sure translation has correct units
+   g2l.translation() *= length_unit;
+ 
+-  //if geometry rotation
+-  
+-  // any cast to known context type
++  // convert from the GeoModel to the ACTS frame
+   FaserActsGeometryContext gctx;
+-
+-  if (gctx.geometryRotation) {
+-    Acts::Transform3 trafo(gctx.rotationMatrix());
+-    g2l = trafo * g2l;
+-  }
++  g2l = gctx.transformation() * g2l;
+ 
+   gas->setTransform(this, g2l);
+   if (gas->getTransform(this) == nullptr) {
+@@ -152,7 +140,7 @@ FaserActsDetectorElement::storeTransform(FaserActsAlignmentStore* gas) const
+ }
+ 
+ const Acts::Transform3&
+-FaserActsDetectorElement::getDefaultTransformMutexed() const
++FaserActsDetectorElement::getDefaultTransformMutexed(const Acts::Transform3& geomodelToActs) const
+ {
+   Amg::Transform3D g2l
+         = m_detElement->getMaterialGeom()->getDefAbsoluteTransform()
+@@ -167,7 +155,7 @@ FaserActsDetectorElement::getDefaultTransformMutexed() const
+   }
+   // transform not yet set
+   m_defTransform
+-    = std::make_shared<const Acts::Transform3>( g2l );
++    = std::make_shared<const Acts::Transform3>( geomodelToActs * g2l );
+ 
+   return *m_defTransform;
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
+index 57c1e3a2..d3958a15 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
+@@ -28,8 +28,9 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+   std::shared_ptr<const Acts::TrackingGeometry> trackingGeometry
+       = m_trackingGeometryTool->trackingGeometry();
+ 
+-  const Acts::GeometryContext gctx =
+-      m_trackingGeometryTool->getGeometryContext(ctx).context();
++  const FaserActsGeometryContext& faserGctx = m_trackingGeometryTool->getGeometryContext(ctx);
++  const Acts::GeometryContext gctx = faserGctx.context();
++  const Acts::BinningValue beamAxis = faserGctx.beamAxis();
+ 
+   // loop over all tracking layer and check if contained detector elements are insie boundaries
+   // return StatusCode::Failure so that test fails, if the edge of any detector element is outside boundaries
+@@ -38,23 +39,23 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+     for (const auto& layer : volume->confinedLayers()->arrayObjects()) {
+       if (layer->layerType() == Acts::LayerType::active) {
+         // get inner and outer boundaries from approach descriptor:
+-        // - innerBoundary is approach suface with minimum z position
+-        // - outerBoundary is approach suface with maximum z position
++        // - innerBoundary is approach suface with minimum position along the beam axis
++        // - outerBoundary is approach suface with maximum position along the beam axis
+         Acts::SurfaceVector approachSurfaces = layer->approachDescriptor()->containedSurfaces();
+         const Acts::Surface *innerApproachSurface = *std::min_element(
+             approachSurfaces.begin(), approachSurfaces.end(),
+-            [&gctx](const auto &lhs, const auto &rhs) {
+-                return lhs->center(gctx).z() < rhs->center(gctx).z();
++            [&gctx, beamAxis](const auto &lhs, const auto &rhs) {
++                return lhs->center(gctx)[beamAxis] < rhs->center(gctx)[beamAxis];
+             }
+         );
+         const Acts::Surface *outerApproachSurface = *std::max_element(
+             approachSurfaces.begin(), approachSurfaces.end(),
+-            [&gctx](const auto &lhs, const auto &rhs) {
+-                return lhs->center(gctx).z() < rhs->center(gctx).z();
++            [&gctx, beamAxis](const auto &lhs, const auto &rhs) {
++                return lhs->center(gctx)[beamAxis] < rhs->center(gctx)[beamAxis];
+             }
+         );
+-        double zInnerBoundary = innerApproachSurface->center(gctx).z();
+-        double zOuterBoundary = outerApproachSurface->center(gctx).z();
++        double zInnerBoundary = innerApproachSurface->center(gctx)[beamAxis];
++        double zOuterBoundary = outerApproachSurface->center(gctx)[beamAxis];
+ 
+         // loop over surface array and check if all edges are between inner and outer boundary
+         for (const Acts::Surface *surface : layer->surfaceArray()->surfaces()) {
+@@ -75,7 +76,7 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+             edges.push_back(planeSurface->localToGlobal(gctx, {max.x(), min.y()}, dummyMomentum));
+             edges.push_back(planeSurface->localToGlobal(gctx, {max.x(), max.y()}, dummyMomentum));
+             for (const Acts::Vector3 &edgePosition : edges) {
+-              if ((edgePosition.z() < zInnerBoundary) || (edgePosition.z() > zOuterBoundary)) {
++              if ((edgePosition[beamAxis] < zInnerBoundary) || (edgePosition[beamAxis] > zOuterBoundary)) {
+                 std::cout << "?? surface outside boundaries\n";
+                 std::cout << "inner Boundary: " << zInnerBoundary << std::endl;
+                 std::cout << "outer Boundary: " << zOuterBoundary << std::endl;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+index a9c6bfeb..3eee9706 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+@@ -41,9 +41,8 @@ using namespace Acts::UnitLiterals;
+ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const Acts::GeometryContext& gctx)
+ {
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  const bool geometryRotation = fgctx->geometryRotation;
+-  Acts::Transform3 trafo(fgctx->rotationMatrix()); 
+- 
++  const Acts::BinningValue beamAxis = fgctx->beamAxis();
++
+   FaserActs::CuboidVolumeBuilder::Config cvbConfig;
+   std::vector<FaserActs::CuboidVolumeBuilder::VolumeConfig> volumeConfigs = {};
+ 
+@@ -82,7 +81,7 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+       layerConfigs.push_back(layercfg);
+ 
+       if (iPlane == 1) {
+-	volumeConfig.position = geometryRotation ? Acts::Vector3(surfacecfg.position.x(), 0, 0) : Acts::Vector3(0, 0, surfacecfg.position.z()); 
++	volumeConfig.position = surfacecfg.position;
+       }
+     }
+     volumeConfig.length   = m_trackerDimensions;
+@@ -154,19 +153,14 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+     }
+   }
+ 
+-  //sort the geometry by the  Z position, neccessary to have the correct boundary
+-  auto sortFunc = [geometryRotation](FaserActs::CuboidVolumeBuilder::VolumeConfig& v1, FaserActs::CuboidVolumeBuilder::VolumeConfig& v2){
+-     if(geometryRotation){ return v1.position.x()<v2.position.x();}
+-     else{ return v1.position.z()<v2.position.z();}
++  //sort the geometry by the position along the beam axis, neccessary to have the correct boundary
++  auto sortFunc = [beamAxis](const FaserActs::CuboidVolumeBuilder::VolumeConfig& v1, const FaserActs::CuboidVolumeBuilder::VolumeConfig& v2){
++    return v1.position[beamAxis] < v2.position[beamAxis];
+   };
+   std::sort(volumeConfigs.begin(),volumeConfigs.end(), sortFunc);
+   //check volume positions
+   if (logger().doPrint(Acts::Logging::VERBOSE)) {
+-    if(geometryRotation){
+-      for(auto iter: volumeConfigs) ACTS_VERBOSE(" build volume centerred at X = " << iter.position.x());
+-    }else{
+-      for(auto iter: volumeConfigs) ACTS_VERBOSE(" build volume centerred at Z = " << iter.position.z());
+-    }
++    for(const auto& iter: volumeConfigs) ACTS_VERBOSE(" build volume " << iter.name << " centered at " << iter.position.transpose());
+   }
+ 
+   cvbConfig.position  = m_worldCenter;
+@@ -183,8 +177,8 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+     FaserActs::CuboidVolumeBuilder::SurfaceConfig& surfacecfg)
+ {
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  const bool geometryRotation = fgctx->geometryRotation;
+-  Acts::Transform3 trafo(fgctx->rotationMatrix()); 
++  const Acts::BinningValue beamAxis = fgctx->beamAxis();
++  const Acts::Transform3 trafo = fgctx->transformation();
+ 
+   auto siDetMng = static_cast<const TrackerDD::SCT_DetectorManager*>(m_cfg.mng);
+ 
+@@ -213,8 +207,8 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+ 
+ 
+   Acts::ProtoLayer pl(gctx, surfaces);
+-  double zMin = geometryRotation ? pl.min(Acts::binX) : pl.min(Acts::binZ);
+-  double zMax = geometryRotation ? pl.max(Acts::binX) : pl.max(Acts::binZ);
++  double zMin = pl.min(beamAxis);
++  double zMax = pl.max(beamAxis);
+   
+   if (logger().doPrint(Acts::Logging::VERBOSE)) {
+     //ACTS_VERBOSE(" Plane's zMin / zMax: " << pl.min(Acts::binZ) << " / " << pl.max(Acts::binZ));
+@@ -293,8 +287,7 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildDipoleVolume(const Acts::GeometryContext& gctx, double zpos, double zhalflength, double rmin, double rmax, std::string name){
+ 
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  const bool geometryRotation = fgctx->geometryRotation;
+-  Acts::Transform3 trafo(fgctx->rotationMatrix());
++  const Acts::Transform3 trafo = fgctx->transformation();
+ 
+   FaserActs::CuboidVolumeBuilder::VolumeConfig volumeConfig;
+ 
+@@ -364,7 +357,7 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildDipoleV
+   layercfg.approachDescriptor = new Acts::GenericApproachDescriptor(aSurfaces);
+ 
+   layerConfigs.push_back(layercfg);
+-  volumeConfig.position = geometryRotation ? trafo * Acts::Vector3(0, 0, zpos) : Acts::Vector3(0, 0, zpos); 
++  volumeConfig.position = trafo * Acts::Vector3(0, 0, zpos);
+   Acts::Vector3 length= { 500.0*1_mm, 500.0*1_mm, zhalflength*2.*1_mm };
+   volumeConfig.length   = length;
+   //volumeConfig.layerCfg = {};
+@@ -378,8 +371,7 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildDipoleV
+ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildScintVolume(const Acts::GeometryContext& gctx, double xpos, double ypos, double zpos, double xhalflength, double yhalflength, double zhalflength, std::string name){
+ 
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  const bool geometryRotation = fgctx->geometryRotation;
+-  Acts::Transform3 trafo(fgctx->rotationMatrix());
++  const Acts::Transform3 trafo = fgctx->transformation();
+ 
+   FaserActs::CuboidVolumeBuilder::VolumeConfig volumeConfig;
+ 
+@@ -454,7 +446,7 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildScintVo
+   layercfg.approachDescriptor = new Acts::GenericApproachDescriptor(aSurfaces);
+ 
+   layerConfigs.push_back(layercfg);
+-  volumeConfig.position = geometryRotation ? trafo * Acts::Vector3(0, 0, zpos) : Acts::Vector3(0, 0, zpos); 
++  volumeConfig.position = trafo * Acts::Vector3(0, 0, zpos);
+   Acts::Vector3 length= { 500.0*1_mm, 500.0*1_mm, zhalflength*2.*1_mm };
+   volumeConfig.length   = length;
+   //volumeConfig.layerCfg = {};
+-- 
+2.52.1
+

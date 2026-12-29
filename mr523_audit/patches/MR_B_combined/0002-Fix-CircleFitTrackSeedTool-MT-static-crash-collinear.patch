@@ -1,0 +1,1900 @@
+From 1fadf5a846e836503dbbabd16cf4fdaaa8f4d2f9 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 09:37:25 +0100
+Subject: [PATCH 2/3] Fix CircleFitTrackSeedTool MT static crash, collinear
+ NaN/loop bugs, CKF2 MinNumberMeasurements, and OverlayRDO null deref
+
+---
+ .../OverlayRDO/src/OverlayRDOAlg.cxx          |   6 +-
+ .../OverlayRDO/src/SelectRDOAlg.cxx           |   6 +-
+ .../Acts/FaserActsKalmanFilter/CMakeLists.txt |   7 +
+ .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  46 +-
+ .../Acts/FaserActsKalmanFilter/src/CKF2.h     |  12 +-
+ .../FaserActsKalmanFilter/src/CircleFit.cxx   | 269 +++++++-----
+ .../src/CircleFitTrackSeedHelpers.h           | 277 ++++++++++++
+ .../src/CircleFitTrackSeedTool.cxx            | 401 +++++++++---------
+ .../src/CircleFitTrackSeedTool.h              |  54 ++-
+ .../FaserActsKalmanFilter/src/LinearFit.h     | 107 ++++-
+ .../test/CircleFitTrackSeedFixes_test.cxx     | 265 ++++++++++++
+ 11 files changed, 1076 insertions(+), 374 deletions(-)
+ create mode 100644 Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
+ create mode 100644 Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
+
+diff --git a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx b/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
+index 8412936f..5bd2bcd2 100644
+--- a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
++++ b/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
+@@ -145,8 +145,10 @@ Trk::Track* OverlayRDOAlg::cloneTrack(const Trk::Track* theTrack) const
+ 
+   for (auto oldState : (*theTrack->trackStateOnSurfaces()))
+   {
+-    const Trk::CurvilinearParameters* oldParam = dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters());
+-    std::unique_ptr<Trk::TrackParameters> newParam { new Trk::CurvilinearParameters { *oldParam } };
++    if (oldState == nullptr) continue;
++    std::unique_ptr<Trk::TrackParameters> newParam {
++      oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr
++    };
+     Trk::TrackStateOnSurface* newState = new Trk::TrackStateOnSurface { nullptr, std::move(newParam) };
+     s->push_back(newState);
+   }
+diff --git a/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx b/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
+index aa84fd6d..cf84365c 100644
+--- a/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
++++ b/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
+@@ -180,8 +180,10 @@ StatusCode SelectRDOAlg::execute(const EventContext &ctx) const
+ 
+   for (auto oldState : (*theTrack->trackStateOnSurfaces()))
+   {
+-    const Trk::CurvilinearParameters* oldParam = dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters());
+-    std::unique_ptr<Trk::TrackParameters> newParam { new Trk::CurvilinearParameters { *oldParam } };
++    if (oldState == nullptr) continue;
++    std::unique_ptr<Trk::TrackParameters> newParam {
++      oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr
++    };
+     Trk::TrackStateOnSurface* newState = new Trk::TrackStateOnSurface { nullptr, std::move(newParam) };
+     s->push_back(newState);
+   }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+index 0d5dbae5..2d238cbf 100755
+--- a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+@@ -99,6 +99,13 @@ atlas_add_test( KalmanFitterCovarianceInflation_test
+     POST_EXEC_SCRIPT nopost.sh
+ )
+ 
++atlas_add_test( CircleFitTrackSeedFixes_test
++    SOURCES test/CircleFitTrackSeedFixes_test.cxx src/CircleFit.cxx
++    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
++    LINK_LIBRARIES ActsCore ${EIGEN_LIBRARIES} TrackerSpacePoint
++    POST_EXEC_SCRIPT nopost.sh
++)
++
+ # atlas_install_headers(FaserActsKalmanFilter)
+ atlas_install_python_modules( python/*.py )
+ atlas_install_scripts( test/*.py )
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+index 9229210a..12fd3815 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+@@ -20,6 +20,7 @@
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ #include "TrackSelection.h"
+ #include <algorithm>
++#include <cmath>
+ 
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
+ 
+@@ -35,8 +36,6 @@
+ #include "Acts/EventData/ProxyAccessor.hpp"
+ #include "CircleFitTrackSeedTool.h"
+ 
+-size_t CKF2::TrackInfo::nClusters {0};
+-
+ 
+ CKF2::CKF2(const std::string& name, ISvcLocator* pSvcLocator) :
+     AthAlgorithm(name, pSvcLocator) {}
+@@ -82,11 +81,7 @@ StatusCode CKF2::initialize() {
+   auto magneticField = std::make_shared<FASERMagneticFieldWrapper>();
+   std::shared_ptr<const Acts::TrackingGeometry> trackingGeometry
+     = m_trackingGeometryTool->trackingGeometry();
+-  double reverseFilteringMomThreshold = 0.1; //@todo: needs to be validated
+-  //@todo: the multiple scattering and energy loss are originallly turned off 
+-  m_fitter = makeTrackFitterFunction(trackingGeometry, magneticField, 
+-                                  true, true, reverseFilteringMomThreshold, Acts::FreeToBoundCorrection(false), *m_logger);
+- 
++
+   m_finder = makeTrackFinderFunction(trackingGeometry, magneticField,
+                                   m_resolvePassive, m_resolveMaterial, m_resolveSensitive, *m_logger);
+ 
+@@ -129,7 +124,7 @@ StatusCode CKF2::execute() {
+   std::shared_ptr<std::vector<const Tracker::FaserSCT_SpacePoint*>> spacePoints = m_trackSeedTool->spacePoints();
+   std::shared_ptr<std::vector<std::array<std::vector<const Tracker::FaserSCT_Cluster*>, 3>>> seedClusters = m_trackSeedTool->seedClusters();
+ 
+-  TrackInfo::nClusters = sourceLinks->size();
++  const size_t nClusters = sourceLinks->size();
+ 
+ 
+   CircleFitTrackSeedTool* Tool = dynamic_cast<CircleFitTrackSeedTool*>(m_trackSeedTool.get());
+@@ -238,28 +233,37 @@ StatusCode CKF2::execute() {
+   }
+   
+   std::list<TrackInfo> allTracks;
+-  for(const auto& track: tracks){
+-    allTracks.push_back(track);
++  for (const auto& track : tracks) {
++    allTracks.emplace_back(track, nClusters);
+   }
+ 
+-  // the list of tracks is sorted by the number of measurements using the chi2 value as a tie-breaker
+-  allTracks.sort([](const TrackInfo &left, const TrackInfo &right) {
++  const std::size_t minMeasurements =
++      m_minNumberMeasurements > 0
++          ? static_cast<std::size_t>(m_minNumberMeasurements.value())
++          : 0UL;
++
++  // Sort by measurement count descending, then finite chi2 ascending (NaN/Inf last).
++  allTracks.sort([](const TrackInfo& left, const TrackInfo& right) {
+     if (left.nMeasurements > right.nMeasurements) return true;
+     if (left.nMeasurements < right.nMeasurements) return false;
+-    if (left.chi2 < right.chi2) return true;
+-    else return false;
++    const bool lf = std::isfinite(left.chi2);
++    const bool rf = std::isfinite(right.chi2);
++    if (lf != rf) return lf;
++    if (!lf) return false;
++    return left.chi2 < right.chi2;
+   });
+ 
+   while (not allTracks.empty()) {
+-    TrackInfo selected = allTracks.front();
+-    allTracks.erase(allTracks.begin());
+-    
++    TrackInfo selected = std::move(allTracks.front());
++    allTracks.pop_front();
++
+     auto destProxy = selectedTracks.getTrack(selectedTracks.addTrack());
+     destProxy.copyFrom(tracks.getTrack(selected.index), true);  // make sure we copy track states!
+-    
+-    if(not allTracks.empty()){ 
+-      allTracks.remove_if([&](const TrackInfo &p) {
+-        return ((p.nMeasurements <= 12) || ((p.clusterSet & selected.clusterSet).count() > 6));
++
++    if (not allTracks.empty()) {
++      allTracks.remove_if([&](const TrackInfo& p) {
++        return (p.nMeasurements <= minMeasurements) ||
++               ((p.clusterSet & selected.clusterSet).count() > 6);
+       });
+     }
+   }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+index bc0674d1..4c9861ab 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+@@ -48,24 +48,23 @@ public:
+   StatusCode finalize() override;
+ 
+   struct TrackInfo {
+-    TrackInfo(const FaserActsTrackContainer::TrackProxy& trk) :
++    TrackInfo(const FaserActsTrackContainer::TrackProxy& trk, size_t nClusters) :
+       clusterSet{nClusters} {
+-      
+       nMeasurements = trk.nMeasurements();
+       chi2 = trk.chi2();
+-      //@todo: Is this unique?
+       index = trk.index();
+       for (const auto& state : trk.trackStatesReversed()) {
+         auto typeFlags = state.typeFlags();
+         if (not typeFlags.test(Acts::TrackStateFlag::MeasurementFlag)) {
+-           continue; 
++          continue;
+         }
+         auto sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
+-        clusterSet.set(sl.index());
++        if (sl.index() < clusterSet.size()) {
++          clusterSet.set(sl.index());
++        }
+       }
+     }
+ 
+-    static size_t nClusters;
+     ClusterSet clusterSet;
+     size_t nMeasurements;
+     double chi2;
+@@ -83,7 +82,6 @@ private:
+ 
+   void computeSharedHits(std::vector<IndexSourceLink>* sourceLinks, FaserActsTrackContainer& tracks) const;
+   std::shared_ptr<TrackFinderFunction> m_finder;
+-  std::shared_ptr<TrackFitterFunction> m_fitter;
+   std::unique_ptr<const Acts::Logger> m_logger;
+   const FaserSCT_ID* m_idHelper {nullptr};
+   const TrackerDD::SCT_DetectorManager* m_detManager {nullptr};
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFit.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFit.cxx
+index 51048496..e09b1287 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFit.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFit.cxx
+@@ -1,33 +1,52 @@
+ #include "CircleFit.h"
+ 
++#include <cmath>
++
+ namespace CircleFit {
+ 
+ CircleData::CircleData(const std::vector<const Tracker::FaserSCT_SpacePoint *> &spacePoints) {
+-  for (auto sp: spacePoints) {
++  m_x.reserve(spacePoints.size());
++  m_y.reserve(spacePoints.size());
++  for (const Tracker::FaserSCT_SpacePoint *sp : spacePoints) {
++    if (sp == nullptr) {
++      continue;
++    }
+     m_x.push_back(sp->globalPosition().z());
+     m_y.push_back(sp->globalPosition().y());
+   }
+-  m_size = spacePoints.size();
++  m_size = static_cast<int>(m_x.size());
+ }
+ 
+ CircleData::CircleData(const std::vector<Amg::Vector3D> &spacePoints) {
+-  for (auto sp: spacePoints) {
++  m_x.reserve(spacePoints.size());
++  m_y.reserve(spacePoints.size());
++  for (const Amg::Vector3D &sp : spacePoints) {
+     m_x.push_back(sp.z());
+     m_y.push_back(sp.y());
+   }
+-  m_size = spacePoints.size();
++  m_size = static_cast<int>(m_x.size());
+ }
+ 
+ double CircleData::meanX() const {
+-  double mean = 0;
+-  for (double i: m_x) mean += i;
+-  return mean / m_size;
++  if (m_size <= 0) {
++    return 0.0;
++  }
++  double mean = 0.0;
++  for (double v : m_x) {
++    mean += v;
++  }
++  return mean / static_cast<double>(m_size);
+ }
+ 
+ double CircleData::meanY() const {
+-  double mean = 0;
+-  for (double i: m_y) mean += i;
+-  return mean / m_size;
++  if (m_size <= 0) {
++    return 0.0;
++  }
++  double mean = 0.0;
++  for (double v : m_y) {
++    mean += v;
++  }
++  return mean / static_cast<double>(m_size);
+ }
+ 
+ double CircleData::x(int i) const {
+@@ -42,81 +61,62 @@ int CircleData::size() const {
+   return m_size;
+ }
+ 
+-
+ double sigma(const CircleData &data, const Circle &circle) {
+-  double sum=0.,dx,dy;
+-  for (int i=0; i<data.size(); i++) {
+-    dx = data.x(i) - circle.cx;
+-    dy = data.y(i) - circle.cy;
+-    sum += (sqrt(dx*dx+dy*dy) - circle.r) * (sqrt(dx*dx+dy*dy) - circle.r);
++  if (data.size() <= 0 || !std::isfinite(circle.cx) ||
++      !std::isfinite(circle.cy) || !std::isfinite(circle.r) ||
++      circle.r < 0.0) {
++    return 0.0;
++  }
++  double sum = 0.0;
++  for (int i = 0; i < data.size(); ++i) {
++    const double xi = data.x(i);
++    const double yi = data.y(i);
++    if (!std::isfinite(xi) || !std::isfinite(yi)) {
++      return 0.0;
++    }
++    const double dx = xi - circle.cx;
++    const double dy = yi - circle.cy;
++    const double diff = std::hypot(dx, dy) - circle.r;
++    sum += diff * diff;
+   }
+-  return sqrt(sum/data.size());
++  const double result = std::sqrt(sum / static_cast<double>(data.size()));
++  return std::isfinite(result) ? result : 0.0;
+ }
+ 
+-
+ Circle circleFit(const CircleData &data)
+ /*
+-      Circle fit to a given set of data points (in 2D)
+-
+-      This is an algebraic fit, due to Taubin, based on the journal article
+-
+-      G. Taubin, "Estimation Of Planar Curves, Surfaces And Nonplanar
+-                  Space Curves Defined By Implicit Equations, With
+-                  Applications To Edge And Range Image Segmentation",
+-                  IEEE Trans. PAMI, Vol. 13, pages 1115-1138, (1991)
+-
+-      Input:  data     - the class of data (contains the given points):
+-
+-	      data.size()   - the number of data points
+-	      data.X[] - the array of X-coordinates
+-	      data.Y[] - the array of Y-coordinates
+-
+-     Output:
+-               circle - parameters of the fitting circle:
+-
+-	       circle.a - the X-coordinate of the center of the fitting circle
+-	       circle.b - the Y-coordinate of the center of the fitting circle
+- 	       circle.r - the radius of the fitting circle
+- 	       circle.s - the root mean square error (the estimate of sigma)
+- 	       circle.j - the total number of iterations
+-
+-     The method is based on the minimization of the function
+-
+-                  sum [(x-a)^2 + (y-b)^2 - R^2]^2
+-              F = -------------------------------
+-                      sum [(x-a)^2 + (y-b)^2]
+-
+-     This method is more balanced than the simple Kasa fit.
+-
+-     It works well whether data points are sampled along an entire circle or
+-     along a small arc.
+-
+-     It still has a small bias and its statistical accuracy is slightly
+-     lower than that of the geometric fit (minimizing geometric distances),
+-     but slightly higher than that of the very similar Pratt fit.
+-     Besides, the Taubin fit is slightly simpler than the Pratt fit
+-
+-     It provides a very good initial guess for a subsequent geometric fit.
+-
+-       Nikolai Chernov  (September 2012)
+-
++      Taubin algebraic circle fit (IEEE Trans. PAMI 13, 1115-1138, 1991).
++      Returns circle.r == 0.0 on degenerate, non-finite, or collinear inputs.
+ */
+ {
+-  int i, iter, IterMAX = 999;
+-
+-  double Xi, Yi, Zi;
+-  double Mz, Mxy, Mxx, Myy, Mxz, Myz, Mzz, Cov_xy, Var_z;
+-  double A0, A1, A2, A22, A3, A33;
+-  double Dy, xnew, x, ynew, y;
+-  double DET, Xcenter, Ycenter;
+-
+   Circle circle;
++  const int n = data.size();
++  if (n < 3) {
++    return circle;
++  }
+ 
+-  Mxx = Myy = Mxy = Mxz = Myz = Mzz = 0.;
+-  for (i = 0; i < data.size(); i++) {
+-    Xi = data.x(i) - data.meanX();
+-    Yi = data.y(i) - data.meanY();
+-    Zi = Xi * Xi + Yi * Yi;
++  const double meanX = data.meanX();
++  const double meanY = data.meanY();
++  if (!std::isfinite(meanX) || !std::isfinite(meanY)) {
++    return circle;
++  }
++
++  double Mxx = 0.0;
++  double Myy = 0.0;
++  double Mxy = 0.0;
++  double Mxz = 0.0;
++  double Myz = 0.0;
++  double Mzz = 0.0;
++
++  for (int i = 0; i < n; ++i) {
++    const double xiRaw = data.x(i);
++    const double yiRaw = data.y(i);
++    if (!std::isfinite(xiRaw) || !std::isfinite(yiRaw)) {
++      return circle;
++    }
++    const double Xi = xiRaw - meanX;
++    const double Yi = yiRaw - meanY;
++    const double Zi = Xi * Xi + Yi * Yi;
+ 
+     Mxy += Xi * Yi;
+     Mxx += Xi * Xi;
+@@ -125,40 +125,99 @@ Circle circleFit(const CircleData &data)
+     Myz += Yi * Zi;
+     Mzz += Zi * Zi;
+   }
+-  Mxx /= data.size();
+-  Myy /= data.size();
+-  Mxy /= data.size();
+-  Mxz /= data.size();
+-  Myz /= data.size();
+-  Mzz /= data.size();
+-
+-  Mz = Mxx + Myy;
+-  Cov_xy = Mxx * Myy - Mxy * Mxy;
+-  Var_z = Mzz - Mz * Mz;
+-  A3 = 4 * Mz;
+-  A2 = -3 * Mz * Mz - Mzz;
+-  A1 = Var_z * Mz + 4 * Cov_xy * Mz - Mxz * Mxz - Myz * Myz;
+-  A0 = Mxz * (Mxz * Myy - Myz * Mxy) + Myz * (Myz * Mxx - Mxz * Mxy) - Var_z * Cov_xy;
+-  A22 = A2 + A2;
+-  A33 = A3 + A3 + A3;
+-
+-  for (x = 0., y = A0, iter = 0; iter < IterMAX; iter++) {
+-    Dy = A1 + x * (A22 + A33 * x);
+-    xnew = x - y / Dy;
+-    if ((xnew == x) || (!std::isfinite(xnew))) break;
+-    ynew = A0 + xnew * (A1 + xnew * (A2 + xnew * A3));
+-    if (abs(ynew) >= abs(y)) break;
++
++  const double invN = 1.0 / static_cast<double>(n);
++  Mxx *= invN;
++  Myy *= invN;
++  Mxy *= invN;
++  Mxz *= invN;
++  Myz *= invN;
++  Mzz *= invN;
++
++  const double Mz = Mxx + Myy;
++  if (!(Mz > 0.0) || !std::isfinite(Mz)) {
++    return circle;
++  }
++
++  // Two-pass residual variance for Cov_xy = Mxx*Myy - Mxy^2 >= 0 to avoid
++  // catastrophic cancellation on tilted or nearly-collinear tracks.
++  double Cov_xy = 0.0;
++  if (Mxx >= Myy && Mxx > 0.0) {
++    const double slope = Mxy / Mxx;
++    double res2 = 0.0;
++    for (int i = 0; i < n; ++i) {
++      const double res = (data.y(i) - meanY) - slope * (data.x(i) - meanX);
++      res2 += res * res;
++    }
++    Cov_xy = Mxx * (res2 * invN);
++  } else if (Myy > 0.0) {
++    const double slope = Mxy / Myy;
++    double res2 = 0.0;
++    for (int i = 0; i < n; ++i) {
++      const double res = (data.x(i) - meanX) - slope * (data.y(i) - meanY);
++      res2 += res * res;
++    }
++    Cov_xy = Myy * (res2 * invN);
++  }
++
++  const double Var_z = Mzz - Mz * Mz;
++  const double A3 = 4.0 * Mz;
++  const double A2 = -3.0 * Mz * Mz - Mzz;
++  const double A1 = Var_z * Mz + 4.0 * Cov_xy * Mz - Mxz * Mxz - Myz * Myz;
++  const double A0 = Mxz * (Mxz * Myy - Myz * Mxy) +
++                    Myz * (Myz * Mxx - Mxz * Mxy) - Var_z * Cov_xy;
++  if (!std::isfinite(Cov_xy) || !std::isfinite(Var_z) ||
++      !std::isfinite(A0) || !std::isfinite(A1) ||
++      !std::isfinite(A2) || !std::isfinite(A3)) {
++    return circle;
++  }
++
++  const double A22 = A2 + A2;
++  const double A33 = A3 + A3 + A3;
++
++  constexpr int IterMAX = 999;
++  double x = 0.0;
++  double y = A0;
++  int iter = 0;
++  for (; iter < IterMAX; ++iter) {
++    const double Dy = A1 + x * (A22 + A33 * x);
++    if (std::abs(Dy) <= 1e-30 || !std::isfinite(Dy)) {
++      break;
++    }
++    const double xnew = x - y / Dy;
++    if ((xnew == x) || !std::isfinite(xnew)) {
++      break;
++    }
++    const double ynew = A0 + xnew * (A1 + xnew * (A2 + xnew * A3));
++    if (!std::isfinite(ynew) || std::abs(ynew) >= std::abs(y)) {
++      break;
++    }
+     x = xnew;
+     y = ynew;
+   }
+ 
+-  DET = x * x - x * Mz + Cov_xy;
+-  Xcenter = (Mxz * (Myy - x) - Myz * Mxy) / DET / 2;
+-  Ycenter = (Myz * (Mxx - x) - Mxz * Mxy) / DET / 2;
++  const double DET = x * x - x * Mz + Cov_xy;
++  if (!(DET > 1e-15 * Mz * Mz) || !std::isfinite(DET)) {
++    return circle;
++  }
++
++  const double Xcenter = (Mxz * (Myy - x) - Myz * Mxy) / DET / 2.0;
++  const double Ycenter = (Myz * (Mxx - x) - Mxz * Mxy) / DET / 2.0;
+ 
+-  circle.cx = Xcenter + data.meanX();
+-  circle.cy = Ycenter + data.meanY();
+-  circle.r = sqrt(Xcenter * Xcenter + Ycenter * Ycenter + Mz);
++  const double cx = Xcenter + meanX;
++  const double cy = Ycenter + meanY;
++  const double r2 = Xcenter * Xcenter + Ycenter * Ycenter + Mz;
++  if (!std::isfinite(r2) || !(r2 > 0.0)) {
++    return circle;
++  }
++  const double r = std::sqrt(r2);
++  if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(r) || !(r > 0.0)) {
++    return circle;
++  }
++
++  circle.cx = cx;
++  circle.cy = cy;
++  circle.r = r;
+   circle.s = sigma(data, circle);
+   circle.i = 0;
+   circle.j = iter;
+@@ -166,4 +225,4 @@ Circle circleFit(const CircleData &data)
+   return circle;
+ }
+ 
+-}
++}  // namespace CircleFit
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
+new file mode 100644
+index 00000000..f1ca7756
+--- /dev/null
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
+@@ -0,0 +1,277 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++#ifndef FASERACTSKALMANFILTER_CIRCLEFITTRACKSEEDHELPERS_H
++#define FASERACTSKALMANFILTER_CIRCLEFITTRACKSEEDHELPERS_H
++
++#include "Acts/Definitions/Algebra.hpp"
++
++#include "CircleFit.h"
++#include "LinearFit.h"
++
++#include <cmath>
++#include <cstddef>
++#include <list>
++#include <utility>
++#include <vector>
++
++namespace FaserActsKalman {
++
++inline constexpr double kOfficialSeedBFieldTesla = 0.55;
++inline constexpr double kStraightLineFallbackMomentumGeV = 20000.0;
++inline constexpr double kMaxValidSeedChi2 = 1e29;
++inline constexpr std::size_t kMinSeedClusterCount = 10;
++inline constexpr std::size_t kMaxSharedSeedClusters = 6;
++
++inline bool isPositiveFinite(double v) {
++  return std::isfinite(v) && v > 0.0;
++}
++
++/// Validate all diagonal seed covariances and cluster resolution are finite and > 0.
++inline bool validateSeedCovariances(double covLoc0,
++                                    double covLoc1,
++                                    double covPhi,
++                                    double covTheta,
++                                    double covQOverP,
++                                    double covTime,
++                                    double stdCluster) {
++  return isPositiveFinite(covLoc0) && isPositiveFinite(covLoc1) &&
++         isPositiveFinite(covPhi) && isPositiveFinite(covTheta) &&
++         isPositiveFinite(covQOverP) && isPositiveFinite(covTime) &&
++         isPositiveFinite(stdCluster);
++}
++
++inline bool hasSafeDirectionZ(const Acts::Vector3& dir,
++                              double minCosZ = LinearFit::kMinDirectionZ) {
++  if (!dir.allFinite()) {
++    return false;
++  }
++  const double norm = dir.norm();
++  return std::isfinite(norm) && norm > 0.0 &&
++         std::abs(dir.z()) > minCosZ * norm;
++}
++
++inline double seedMomentumFromRadius(double radiusMm, double bFieldTesla) {
++  return radiusMm * 0.3 * bFieldTesla * 1e-3;
++}
++
++/// Evaluate circle y(z) for center (cx, cy) and radius r.
++/// When fixGetYNaN is true, clamps negative/non-finite radicands to 0.
++inline double evaluateCircleY(double z, double cx, double cy, double r,
++                              bool fixGetYNaN = true) {
++  const double dz = z - cx;
++  const double rawRad = (r - dz) * (r + dz);
++  const double sqt = (!fixGetYNaN || (rawRad > 0.0 && std::isfinite(rawRad)))
++                         ? std::sqrt(rawRad)
++                         : 0.0;
++  return std::abs(cy - sqt) < std::abs(cy + sqt) ? cy - sqt : cy + sqt;
++}
++
++/// Out-of-circle z penalty added to chi2 when |z - cx| > r.
++inline double circleOutOfRangePenalty(double z, double cx, double r,
++                                      double sigmaY) {
++  const double dzOut = std::abs(z - cx) - r;
++  return (dzOut > 0.0) ? (dzOut * dzOut) / (sigmaY * sigmaY) : 0.0;
++}
++
++/// Strict weak ordering comparator: higher station count first, then lower
++/// finite reduced chi2 (finite scores always precede NaN/Inf).
++inline bool seedRankLess(std::size_t leftStations, double leftScore,
++                         std::size_t rightStations, double rightScore) {
++  if (leftStations > rightStations) return true;
++  if (leftStations < rightStations) return false;
++  const bool lf = std::isfinite(leftScore);
++  const bool rf = std::isfinite(rightScore);
++  if (lf != rf) return lf;
++  if (!lf) return false;
++  return leftScore < rightScore;
++}
++
++enum class DenseIndexOutcome {
++  Inserted,
++  DuplicateReused,
++  SkippedMasked,
++  SkippedUnmapped
++};
++
++/// Assign dense [0, nextIndex) measurement indices only for unmasked, mapped clusters.
++template <typename KeyT, typename IndexT, typename IndexMapT>
++inline DenseIndexOutcome registerDenseMeasurementIndex(
++    const KeyT& key,
++    bool isMasked,
++    bool hasGeoMapping,
++    IndexMapT& indexMap,
++    IndexT& nextIndex,
++    IndexT& outIndex) {
++  if (isMasked) {
++    return DenseIndexOutcome::SkippedMasked;
++  }
++  if (!hasGeoMapping) {
++    return DenseIndexOutcome::SkippedUnmapped;
++  }
++  auto [insIt, inserted] = indexMap.emplace(key, nextIndex);
++  outIndex = insIt->second;
++  if (!inserted) {
++    return DenseIndexOutcome::DuplicateReused;
++  }
++  ++nextIndex;
++  return DenseIndexOutcome::Inserted;
++}
++
++/// Greedy non-overlapping seed selection. Pops allSeeds.front() unconditionally
++/// before filtering so seeds with size >= minClusterSize and <= maxSharedClusters
++/// set bits never cause an infinite loop.
++template <typename SeedT>
++inline std::vector<SeedT> selectNonOverlappingSeeds(
++    std::list<SeedT>& allSeeds,
++    std::size_t minClusterSize = kMinSeedClusterCount,
++    std::size_t maxSharedClusters = kMaxSharedSeedClusters) {
++  std::vector<SeedT> selectedSeeds;
++  selectedSeeds.reserve(allSeeds.size());
++  while (!allSeeds.empty()) {
++    SeedT selected = std::move(allSeeds.front());
++    allSeeds.pop_front();
++    allSeeds.remove_if([&](const SeedT& candidate) {
++      return (candidate.size < minClusterSize) ||
++             ((candidate.clusterSet & selected.clusterSet).count() >
++              maxSharedClusters);
++    });
++    selectedSeeds.push_back(std::move(selected));
++  }
++  return selectedSeeds;
++}
++
++struct SeedKinematics {
++  double c0{0.0};
++  double c1{0.0};
++  double cx{0.0};
++  double cy{0.0};
++  double r{0.0};
++  double chi2{1e30};
++  double momentum{0.0};
++  double charge{1.0};
++  Acts::Vector3 direction{Acts::Vector3::Zero()};
++  std::size_t constraints{0};
++  bool isStraightLine{false};
++  bool isValid{false};
++};
++
++/// Fit seed kinematics in physical FASER coordinates with a unified 20 TeV
++/// 2D straight-line fallback for 1-station and collinear/ultra-high-p seeds.
++inline SeedKinematics fitSeedKinematics(
++    const std::vector<Acts::Vector3>& positions,
++    const std::vector<Acts::Vector3>& fakePositions,
++    const Acts::Vector3& initialDirection,
++    std::size_t nStations,
++    bool fixGetYNaN = true,
++    double bFieldTesla = kOfficialSeedBFieldTesla,
++    double sigmaX = 0.8,
++    double sigmaY = 0.016) {
++  SeedKinematics out;
++  out.direction = initialDirection;
++
++  if (positions.empty() || fakePositions.size() < 2 || nStations == 0 ||
++      !isPositiveFinite(bFieldTesla) || !isPositiveFinite(sigmaX) ||
++      !isPositiveFinite(sigmaY)) {
++    return out;
++  }
++  for (const Acts::Vector3& pos : positions) {
++    if (!pos.allFinite()) return out;
++  }
++  for (const Acts::Vector3& pos : fakePositions) {
++    if (!pos.allFinite()) return out;
++  }
++
++  std::vector<Acts::Vector2> pointsZX;
++  pointsZX.reserve(fakePositions.size());
++  for (const Acts::Vector3& pos : fakePositions) {
++    pointsZX.emplace_back(pos.z(), pos.x());
++  }
++  const LinearFit::LineParameters zxFit = LinearFit::fitLineVsZ(pointsZX);
++  if (!zxFit.valid) {
++    return out;
++  }
++  out.c0 = zxFit.intercept;
++  out.c1 = zxFit.slope;
++
++  const double invSigmaX2 = 1.0 / (sigmaX * sigmaX);
++  const double invSigmaY2 = 1.0 / (sigmaY * sigmaY);
++
++  auto applyStraightLineFallback = [&](double fallbackCharge) -> bool {
++    std::vector<Acts::Vector2> pointsZY;
++    pointsZY.reserve(fakePositions.size());
++    for (const Acts::Vector3& pos : fakePositions) {
++      pointsZY.emplace_back(pos.z(), pos.y());
++    }
++    const LinearFit::LineParameters zyFit = LinearFit::fitLineVsZ(pointsZY);
++    if (!zyFit.valid) {
++      out.chi2 = 1e30;
++      return false;
++    }
++    out.isStraightLine = true;
++    out.momentum = kStraightLineFallbackMomentumGeV;
++    out.charge = fallbackCharge;
++    out.direction = Acts::Vector3(out.c1, zyFit.slope, 1.0);
++    out.constraints = (nStations > 1) ? 4UL : 2UL;
++
++    double chi2Val = 0.0;
++    for (const Acts::Vector3& pos : fakePositions) {
++      const double dy = pos.y() - (zyFit.intercept + zyFit.slope * pos.z());
++      const double dx = pos.x() - (out.c0 + out.c1 * pos.z());
++      chi2Val += dy * dy * invSigmaY2 + dx * dx * invSigmaX2;
++    }
++    out.chi2 = std::isfinite(chi2Val) ? chi2Val : 1e30;
++    return true;
++  };
++
++  if (nStations > 1) {
++    const CircleFit::Circle circle = CircleFit::circleFit(CircleFit::CircleData(fakePositions));
++    out.cx = circle.cx;
++    out.cy = circle.cy;
++    out.r = circle.r;
++
++    const bool hasFiniteCircle =
++        isPositiveFinite(circle.r) && std::isfinite(circle.cx) && std::isfinite(circle.cy);
++    const double fittedMomentum =
++        hasFiniteCircle ? seedMomentumFromRadius(circle.r, bFieldTesla) : 0.0;
++
++    if (!hasFiniteCircle || !isPositiveFinite(fittedMomentum) ||
++        fittedMomentum > kStraightLineFallbackMomentumGeV) {
++      const double fallbackCharge = hasFiniteCircle ? (circle.cy < 0.0 ? 1.0 : -1.0) : 1.0;
++      if (!applyStraightLineFallback(fallbackCharge)) {
++        return out;
++      }
++    } else {
++      out.isStraightLine = false;
++      out.momentum = fittedMomentum;
++      out.charge = (circle.cy < 0.0) ? 1.0 : -1.0;
++      out.constraints = 5UL;
++
++      double chi2Val = 0.0;
++      for (const Acts::Vector3& pos : fakePositions) {
++        const double dy =
++            pos.y() - evaluateCircleY(pos.z(), out.cx, out.cy, out.r, fixGetYNaN);
++        const double dx = pos.x() - (out.c0 + out.c1 * pos.z());
++        chi2Val += dy * dy * invSigmaY2 + dx * dx * invSigmaX2;
++        if (fixGetYNaN) {
++          chi2Val += circleOutOfRangePenalty(pos.z(), out.cx, out.r, sigmaY);
++        }
++      }
++      out.chi2 = (fixGetYNaN && !std::isfinite(chi2Val)) ? 1e30 : chi2Val;
++    }
++  } else {
++    if (!applyStraightLineFallback(1.0)) {
++      return out;
++    }
++  }
++
++  out.isValid =
++      std::isfinite(out.chi2) && out.chi2 >= 0.0 && out.chi2 < kMaxValidSeedChi2 &&
++      isPositiveFinite(out.momentum) &&
++      std::isfinite(out.charge) && out.charge != 0.0 &&
++      hasSafeDirectionZ(out.direction);
++
++  return out;
++}
++
++}  // namespace FaserActsKalman
++
++#endif  // FASERACTSKALMANFILTER_CIRCLEFITTRACKSEEDHELPERS_H
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+index 804fc277..62a93ca7 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+@@ -7,15 +7,12 @@
+ #include "Identifier/Identifier.h"
+ #include "Acts/Geometry/GeometryIdentifier.hpp"
+ #include "Acts/Surfaces/PerigeeSurface.hpp"
+-#include "CircleFit.h"
+-#include "LinearFit.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
+-#include <array>
+ #include <algorithm>
+-
+-
+-std::map<Identifier,Index> CircleFitTrackSeedTool::s_indexMap {};
+-std::map<Identifier, const Tracker::FaserSCT_SpacePoint*> CircleFitTrackSeedTool::s_spacePointMap {};
++#include <array>
++#include <cmath>
++#include <list>
++#include <stdexcept>
+ 
+ CircleFitTrackSeedTool::CircleFitTrackSeedTool(
+     const std::string& type, const std::string& name, const IInterface* parent)
+@@ -23,14 +20,27 @@ CircleFitTrackSeedTool::CircleFitTrackSeedTool(
+ 
+ 
+ StatusCode CircleFitTrackSeedTool::initialize() {
+-      ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+-      ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+-      ATH_CHECK(m_trackingGeometryTool.retrieve());
+-      ATH_CHECK(m_trackCollection.initialize());
+-      ATH_CHECK(m_clusterContainerKey.initialize());
+-      ATH_CHECK(m_spacePointContainerKey.initialize());
+-  // ATH_CHECK(m_simDataCollectionKey.initialize());
+-  // ATH_CHECK(m_mcEventCollectionKey.initialize());
++  ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
++  ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
++  ATH_CHECK(m_trackingGeometryTool.retrieve());
++  ATH_CHECK(m_trackCollection.initialize());
++  ATH_CHECK(m_clusterContainerKey.initialize());
++  ATH_CHECK(m_spacePointContainerKey.initialize());
++
++  if (!FaserActsKalman::validateSeedCovariances(
++          m_covLoc0, m_covLoc1, m_covPhi, m_covTheta,
++          m_covQOverP, m_covTime, m_std_cluster)) {
++    ATH_MSG_ERROR("Invalid non-positive or non-finite seed covariance / std_cluster: "
++                  << "covLoc0=" << m_covLoc0.value()
++                  << ", covLoc1=" << m_covLoc1.value()
++                  << ", covPhi=" << m_covPhi.value()
++                  << ", covTheta=" << m_covTheta.value()
++                  << ", covQOverP=" << m_covQOverP.value()
++                  << ", covTime=" << m_covTime.value()
++                  << ", std_cluster=" << m_std_cluster.value());
++    return StatusCode::FAILURE;
++  }
++
+   return StatusCode::SUCCESS;
+ }
+ 
+@@ -56,112 +66,107 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+   //   particles[particle->barcode()] = particle;
+   // }
+ 
+-  // std::map<Identifier, const Tracker::FaserSCT_SpacePoint*> s_spacePointMap {};
++  SpacePointMap spacePointMap {};
+   std::vector<const Tracker::FaserSCT_SpacePoint*> spacePoints {};
+   for (const FaserSCT_SpacePointCollection* spacePointCollection : *spacePointContainer) {
+-    for (const Tracker::FaserSCT_SpacePoint *spacePoint: *spacePointCollection) {
++    for (const Tracker::FaserSCT_SpacePoint* spacePoint : *spacePointCollection) {
++      if (spacePoint == nullptr) continue;
+       spacePoints.push_back(spacePoint);
+-      Identifier id1 = spacePoint->cluster1()->identify();
+-      CircleFitTrackSeedTool::s_spacePointMap[id1] = spacePoint;
+-      Identifier id2 = spacePoint->cluster2()->identify();
+-      CircleFitTrackSeedTool::s_spacePointMap[id2] = spacePoint;
++      if (spacePoint->cluster1() != nullptr) {
++        spacePointMap[spacePoint->cluster1()->identify()] = spacePoint;
++      }
++      if (spacePoint->cluster2() != nullptr) {
++        spacePointMap[spacePoint->cluster2()->identify()] = spacePoint;
++      }
+     }
+   }
+ 
+-
+   using ThisMeasurement = Acts::Measurement<Acts::BoundIndices, 1>;
+   std::array<Acts::BoundIndices, 1> Indices = {Acts::eBoundLoc0};
+   std::vector<IndexSourceLink> sourceLinks {};
+   std::vector<Measurement> measurements {};
+   std::vector<const Tracker::FaserSCT_Cluster*> clusters {};
+   std::vector<const Tracker::FaserSCT_Cluster*> used_clusters {};
++  IndexMap indexMap {};
++  Index nextIndex = 0;
++
+   for (const Tracker::FaserSCT_ClusterCollection* clusterCollection : *clusterContainer) {
+     for (const Tracker::FaserSCT_Cluster* cluster : *clusterCollection) {
+-     
++      if (cluster == nullptr || cluster->detectorElement() == nullptr) continue;
+       clusters.push_back(cluster);
+       Identifier id = cluster->detectorElement()->identify();
+-      if (std::find(maskedLayers.begin(), maskedLayers.end(), 6 * m_idHelper->station( id ) + 2 * m_idHelper->layer( id ) + m_idHelper->side( id )) != maskedLayers.end()) {
++      const int layerKey =
++          6 * m_idHelper->station(id) + 2 * m_idHelper->layer(id) + m_idHelper->side(id);
++      const bool isMasked =
++          std::find(maskedLayers.begin(), maskedLayers.end(), layerKey) != maskedLayers.end();
++      const auto geoIt = identifierMap->find(id);
++      const bool hasGeoMapping = (geoIt != identifierMap->end());
++
++      Index measIdx = 0;
++      const auto outcome = FaserActsKalman::registerDenseMeasurementIndex(
++          cluster->identify(), isMasked, hasGeoMapping, indexMap, nextIndex, measIdx);
++      if (outcome != FaserActsKalman::DenseIndexOutcome::Inserted) {
+         continue;
+       }
+-      
+       used_clusters.push_back(cluster);
+ 
+-//      if(m_idHelper->station(id)==0) continue;
+-      CircleFitTrackSeedTool::s_indexMap[cluster->identify()] = measurements.size();
+-      if (identifierMap->count(id) != 0) {
+-        Acts::GeometryIdentifier geoId = identifierMap->at(id);
+-        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+-        // create measurement
+-        const auto& par = cluster->localPosition();
+-	auto cova = cluster->localCovariance();
+-        Eigen::Matrix<double, 1, 1> pos {par.x(),};
+-        Eigen::Matrix<double, 1, 1> cov {0.0231 * 0.0231,};
+-        Acts::SourceLink sl{sourceLink}; 
+-        ThisMeasurement meas(std::move(sl), Indices, pos, cov);
+-        sourceLinks.push_back(sourceLink);
+-        measurements.emplace_back(std::move(meas));
+-      }
++      Acts::GeometryIdentifier geoId = geoIt->second;
++      IndexSourceLink sourceLink(geoId, measIdx, cluster);
++      const auto& par = cluster->localPosition();
++      Eigen::Matrix<double, 1, 1> pos {par.x(),};
++      Eigen::Matrix<double, 1, 1> cov {m_std_cluster * m_std_cluster,};
++      Acts::SourceLink sl{sourceLink};
++      ThisMeasurement meas(std::move(sl), Indices, pos, cov);
++      sourceLinks.push_back(sourceLink);
++      measurements.emplace_back(std::move(meas));
+     }
+   }
+ 
+   SG::ReadHandle<TrackCollection> trackCollection {m_trackCollection};
+-      ATH_CHECK(trackCollection.isValid());
++  ATH_CHECK(trackCollection.isValid());
+ 
++  const size_t clusterSetSize = measurements.size();
+   std::array<std::vector<Segment>, 4> segments {};
+   for (const Trk::Track* track : *trackCollection) {
+-    auto s = Segment(track, m_idHelper, maskedLayers);
+-    //remove IFT in seeding
+-    if(m_removeIFT){
+-    if (s.station != -1 &&s.station != 0) segments[s.station].push_back(s);
+-    }
+-    else{
+-    if (s.station != -1) segments[s.station].push_back(s);
++    auto s = Segment(track, m_idHelper, indexMap, clusterSetSize, spacePointMap, maskedLayers);
++    if (m_removeIFT) {
++      if (s.station > 0 && s.station < 4) segments[s.station].push_back(std::move(s));
++    } else {
++      if (s.station >= 0 && s.station < 4) segments[s.station].push_back(std::move(s));
+     }
+   }
+ 
+   std::vector<Segment> combination {};
+   std::vector<Seed> seeds {};
+-  // create seeds from four stations
+-  go(segments, combination, seeds, 0, 4, backward);
++  go(segments, combination, seeds, clusterSetSize, 0, 4, backward);
+   if (seeds.size() < 2) {
+-    // create seeds from three stations
+-    go(segments, combination, seeds, 0, 3, backward);
++    go(segments, combination, seeds, clusterSetSize, 0, 3, backward);
+   }
+-  // create seeds from two stations
+   if (seeds.size() < 2) {
+-    go(segments, combination, seeds, 0, 2, backward);
++    go(segments, combination, seeds, clusterSetSize, 0, 2, backward);
+   }
+   if (seeds.size() < 2) {
+-    go(segments, combination, seeds, 0, 1, backward);
++    go(segments, combination, seeds, clusterSetSize, 0, 1, backward);
+   }
+ 
+   std::list<Seed> allSeeds;
+-  for (const Seed &seed : seeds) allSeeds.push_back(seed);
+-
+-  // allSeeds.sort([](const Seed &left, const Seed &right) {
+-  //   if (left.size > right.size) return true;
+-  //   if (left.size < right.size) return false;
+-  //   if (left.chi2 < right.chi2) return true;
+-  //   else return false;
+-  // });
+-  allSeeds.sort([](const Seed &left, const Seed &right) {
+-    if (left.stations > right.stations) return true;
+-    if (left.stations < right.stations) return false;
+-    if (left.chi2/std::max(left.positions.size() + left.fakePositions.size() - left.constraints, 1UL) < right.chi2/std::max(right.positions.size() + right.fakePositions.size() - right.constraints, 1UL)) return true;
+-    else return false;
++  for (Seed& seed : seeds) {
++    if (seed.isValid) {
++      allSeeds.push_back(std::move(seed));
++    }
++  }
++
++  allSeeds.sort([](const Seed& left, const Seed& right) {
++    auto reducedChi2 = [](const Seed& s) {
++      const std::size_t nObs = s.positions.size() + s.fakePositions.size();
++      const std::size_t ndof = (nObs > s.constraints) ? (nObs - s.constraints) : 1UL;
++      return s.chi2 / static_cast<double>(ndof);
++    };
++    return FaserActsKalman::seedRankLess(
++        left.stations, reducedChi2(left), right.stations, reducedChi2(right));
+   });
+ 
+-  std::vector<Seed> selectedSeeds {};
+-  while (not allSeeds.empty()) {
+-    Seed selected = allSeeds.front();
+-    selectedSeeds.push_back(selected);
+-    // allSeeds.remove_if([&](const Seed &p) {
+-    //   return ((p.clusterSet & selected.clusterSet).count() == p.clusterSet.count());
+-    // });
+-    allSeeds.remove_if([&](const Seed &p) {
+-      return (p.size < 10) || ((p.clusterSet & selected.clusterSet).count() > 6);
+-    });
+-  }
++  std::vector<Seed> selectedSeeds = FaserActsKalman::selectNonOverlappingSeeds(allSeeds);
+ 
+   Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Zero();
+   cov(Acts::eBoundLoc0, Acts::eBoundLoc0) = m_covLoc0;
+@@ -192,18 +197,17 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+     //cov(Acts::eBoundQOverP, Acts::eBoundQOverP) = 10. / (seed.momentum * seed.momentum);
+     initParams.push_back(seed.get_params(origin, cov, backward));
+   }
+-  m_seeds = std::make_shared<std::vector<Seed>>(selectedSeeds);
+-  m_initialTrackParameters = std::make_shared<std::vector<Acts::BoundTrackParameters>>(initParams);
+-  m_sourceLinks = std::make_shared<std::vector<IndexSourceLink>>(sourceLinks);
++  m_seeds = std::make_shared<std::vector<Seed>>(std::move(selectedSeeds));
++  m_initialTrackParameters = std::make_shared<std::vector<Acts::BoundTrackParameters>>(std::move(initParams));
++  m_sourceLinks = std::make_shared<std::vector<IndexSourceLink>>(std::move(sourceLinks));
+   // m_idLinks = std::make_shared<IdentifierLink>(identifierLinkMap);
+-  m_measurements = std::make_shared<std::vector<Measurement>>(measurements);
++  m_measurements = std::make_shared<std::vector<Measurement>>(std::move(measurements));
+   //@todo make sure this is correct 
+   m_initialSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+       Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
+-  m_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(clusters);
+-  m_used_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(used_clusters);
+-  m_spacePoints = std::make_shared<std::vector<const Tracker::FaserSCT_SpacePoint*>>(spacePoints);
+-  s_indexMap.clear();
++  m_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(std::move(clusters));
++  m_used_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(std::move(used_clusters));
++  m_spacePoints = std::make_shared<std::vector<const Tracker::FaserSCT_SpacePoint*>>(std::move(spacePoints));
+ 
+   return StatusCode::SUCCESS;
+ }
+@@ -214,180 +218,171 @@ StatusCode CircleFitTrackSeedTool::finalize() {
+ }
+ 
+ 
+-void CircleFitTrackSeedTool::go(const std::array<std::vector<Segment>, 4> &v,
+-                                std::vector<Segment> &combination,
+-                                std::vector<Seed> &seeds,
+-                                int offset, int k,
+-                                bool backward) {
++void CircleFitTrackSeedTool::go(const std::array<std::vector<Segment>, 4>& v,
++                                std::vector<Segment>& combination,
++                                std::vector<Seed>& seeds,
++                                size_t clusterSetSize,
++                                int offset,
++                                int k,
++                                bool backward) const {
+   if (k == 0) {
+-    seeds.push_back(Seed(combination, backward));
++    seeds.emplace_back(combination, clusterSetSize, backward, m_fixGetYNaN);
+     return;
+   }
+   for (std::size_t i = offset; i < v.size() + 1 - k; ++i) {
+     for (const auto& ve : v[i]) {
+       combination.push_back(ve);
+-      go(v, combination, seeds, i+1, k-1, backward);
++      go(v, combination, seeds, clusterSetSize, i + 1, k - 1, backward);
+       combination.pop_back();
+     }
+   }
+ }
+ 
+-CircleFitTrackSeedTool::Segment::Segment(const Trk::Track* track, const FaserSCT_ID *idHelper, const std::vector<int> &maskedLayers) :
+-    clusterSet(CircleFitTrackSeedTool::s_indexMap.size()) {
++CircleFitTrackSeedTool::Segment::Segment(const Trk::Track* track,
++                                         const FaserSCT_ID* idHelper,
++                                         const IndexMap& indexMap,
++                                         size_t clusterSetSize,
++                                         const SpacePointMap& spacePointMap,
++                                         const std::vector<int>& maskedLayers) :
++    clusterSet(clusterSetSize) {
++  if (track == nullptr || idHelper == nullptr ||
++      track->trackStateOnSurfaces() == nullptr ||
++      track->trackParameters() == nullptr || track->trackParameters()->empty()) {
++    return;
++  }
++
+   for (const Trk::TrackStateOnSurface* trackState : *(track->trackStateOnSurfaces())) {
+-    auto clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*> (trackState->measurementOnTrack());
++    if (trackState == nullptr) continue;
++    auto clusterOnTrack =
++        dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(trackState->measurementOnTrack());
+     if (clusterOnTrack) {
+-      //get measurements of per segment****
+       Measurements.push_back(trackState->measurementOnTrack());
+ 
+       const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
++      if (cluster == nullptr) continue;
+       Identifier id = cluster->identify();
+-      
+-      if (std::find(maskedLayers.begin(), maskedLayers.end(), 6 * idHelper->station( id ) + 2 * idHelper->layer( id )+ idHelper->side( id )) != maskedLayers.end()) {
++
++      const int layerKey =
++          6 * idHelper->station(id) + 2 * idHelper->layer(id) + idHelper->side(id);
++      if (std::find(maskedLayers.begin(), maskedLayers.end(), layerKey) != maskedLayers.end()) {
+         continue;
+       }
+       clusters.push_back(cluster);
+-      if (CircleFitTrackSeedTool::s_spacePointMap.count(id) > 0) {
+-        const Tracker::FaserSCT_SpacePoint *sp = CircleFitTrackSeedTool::s_spacePointMap.at(cluster->identify());
++      if (auto spIt = spacePointMap.find(id); spIt != spacePointMap.end()) {
++        const Tracker::FaserSCT_SpacePoint* sp = spIt->second;
+         if (std::find(spacePoints.begin(), spacePoints.end(), sp) == spacePoints.end()) {
+           spacePoints.push_back(sp);
+         }
+       }
+       station = idHelper->station(id);
+-      //if(station==0)continue;
+-      clusterSet.set(CircleFitTrackSeedTool::s_indexMap.at(id));
++      if (auto idxIt = indexMap.find(id);
++          idxIt != indexMap.end() && idxIt->second < clusterSet.size()) {
++        clusterSet.set(idxIt->second);
++      }
+     }
+-    for(size_t i=1; i<track->trackParameters()->size(); i++){
++    for (size_t i = 1; i < track->trackParameters()->size(); ++i) {
+       clPositions.push_back(track->trackParameters()->at(i)->position());
+       clMomentum.push_back(track->trackParameters()->at(i)->momentum());
+     }
+   }
+-  
++
+   auto fitParameters = track->trackParameters()->front();
++  if (fitParameters == nullptr) {
++    station = -1;
++    return;
++  }
+   position = fitParameters->position();
+   momentum = fitParameters->momentum();
++  if (!position.allFinite() || !momentum.allFinite() || !(momentum.norm() > 0.0)) {
++    station = -1;
++    return;
++  }
+ 
++  const Acts::Vector3 dirUnit = momentum.normalized();
+   fakePositions.push_back(position);
+-  fakePositions.push_back(position - 30 * momentum.normalized());
+-  fakePositions.push_back(position + 30 * momentum.normalized());
+-  
++  fakePositions.push_back(position - 30.0 * dirUnit);
++  fakePositions.push_back(position + 30.0 * dirUnit);
+ }
+ 
+-CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment> &segments, bool backward) :
+-    clusterSet(CircleFitTrackSeedTool::s_indexMap.size()) {
+-  for (const Segment &seg : segments) {
+-    segs.push_back(seg);//get the segments of one Seed*********************************
++CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
++                                   size_t clusterSetSize,
++                                   bool backward,
++                                   bool fixGetYNaN) :
++    clusterSet(clusterSetSize) {
++  for (const Segment& seg : segments) {
++    segs.push_back(seg);
+     clusters.insert(clusters.end(), seg.clusters.begin(), seg.clusters.end());
+-    //get measurements of every Seed**********
+     Measurements.insert(Measurements.end(), seg.Measurements.begin(), seg.Measurements.end());
+     spacePoints.insert(spacePoints.end(), seg.spacePoints.begin(), seg.spacePoints.end());
+     clPositions.insert(clPositions.end(), seg.clPositions.begin(), seg.clPositions.end());
+     clMomentum.insert(clMomentum.end(), seg.clMomentum.begin(), seg.clMomentum.end());
+     positions.push_back(seg.position);
+-    
+-    // TODO use reconstruct space points instead of fake positions
+     fakePositions.insert(fakePositions.end(), seg.fakePositions.begin(), seg.fakePositions.end());
+-    for (size_t i = 0; i < seg.clusterSet.size(); ++i) {
+-      if (seg.clusterSet[i]) clusterSet.set(i);
++    if (seg.clusterSet.size() == clusterSet.size()) {
++      clusterSet |= seg.clusterSet;
++    } else {
++      const size_t nBits = std::min(seg.clusterSet.size(), clusterSet.size());
++      for (size_t i = 0; i < nBits; ++i) {
++        if (seg.clusterSet[i]) clusterSet.set(i);
++      }
+     }
+   }
+ 
++  if (clusters.empty() || positions.empty()) {
++    isValid = false;
++    return;
++  }
++
+   auto minCluster = std::min_element(
+-      clusters.begin(), clusters.end(), [](const Tracker::FaserSCT_Cluster *lhs, const Tracker::FaserSCT_Cluster *rhs) {
++      clusters.begin(), clusters.end(),
++      [](const Tracker::FaserSCT_Cluster* lhs, const Tracker::FaserSCT_Cluster* rhs) {
+         return lhs->globalPosition().z() < rhs->globalPosition().z();
+-      } );
++      });
+   minZ = (*minCluster)->globalPosition().z();
+ 
++  Acts::Vector3 initialDirection = Acts::Vector3::Zero();
+   if ((segments.size() > 1) && (!backward)) {
+-    direction = positions[1] - positions[0];
++    initialDirection = positions[1] - positions[0];
+   } else if ((segments.size() > 1) && (backward)) {
+-    size_t size = segments.size();
+-    direction = positions[size-1] - positions[size-2];
++    const size_t nPos = positions.size();
++    initialDirection = positions[nPos - 1] - positions[nPos - 2];
+   } else {
+-    direction = segments[0].momentum;
+-  }
+-
+-  std::vector<Acts::Vector2> pointsZX {};
+-  for (const Acts::Vector3 &pos : fakePositions) {
+-    pointsZX.push_back({pos.z(), pos.x()});
++    initialDirection = segments[0].momentum;
+   }
+-  linearFit(pointsZX);
+ 
+-  if (segments.size() > 1) {
+-    fakeFit();
+-    constraints = 5;
+-  } else {
+-    momentum = 9999999.;
+-    charge = 1;
+-    constraints = 2;
+-  }
+-
+-  getChi2();
++  const FaserActsKalman::SeedKinematics kin = FaserActsKalman::fitSeedKinematics(
++      positions, fakePositions, initialDirection, segments.size(),
++      fixGetYNaN, FaserActsKalman::kOfficialSeedBFieldTesla, m_sigma_x, m_sigma_y);
++  c0 = kin.c0;
++  c1 = kin.c1;
++  cx = kin.cx;
++  cy = kin.cy;
++  r = kin.r;
++  chi2 = kin.chi2;
++  momentum = kin.momentum;
++  charge = kin.charge;
++  direction = kin.direction;
++  constraints = kin.constraints;
++  isStraightLine = kin.isStraightLine;
++  isValid = kin.isValid && std::isfinite(minZ);
+   size = clusters.size();
+   stations = segments.size();
+ }
+ 
+-
+-void CircleFitTrackSeedTool::Seed::fit() {
+-  CircleFit::CircleData circleData(positions);
+-  CircleFit::Circle circle = CircleFit::circleFit(circleData);
+-  momentum = circle.r > 0 ? circle.r * 0.001 * 0.3 * 0.55 : 9999999.;
+-  charge = circle.cy < 0 ? 1 : -1;
+-}
+-
+-void CircleFitTrackSeedTool::Seed::fakeFit(double B) {
+-  CircleFit::CircleData circleData(fakePositions);
+-  CircleFit::Circle circle = CircleFit::circleFit(circleData);
+-  cx = circle.cx;
+-  cy = circle.cy;
+-  r = circle.r;
+-  momentum = r * 0.3 * B * m_MeV2GeV;
+-  charge = circle.cy < 0 ? 1 : -1;
+-}
+-
+-void CircleFitTrackSeedTool::Seed::linearFit(const std::vector<Acts::Vector2> &points) {
+-  auto [origin, dir] = LinearFit::linearFit(points);
+-  c1 = dir[1]/dir[0];
+-  c0 = origin[1] - origin[0] * c1;
+-}
+-
+-
+-double CircleFitTrackSeedTool::Seed::getY(double z) {
+-  double sqt = std::sqrt(-cx*cx + 2*cx*z + r*r - z*z);
+-  return abs(cy - sqt) < abs(cy + sqt) ? cy - sqt : cy + sqt;
+-}
+-
+-
+-double CircleFitTrackSeedTool::Seed::getX(double z) {
+-  return c0 + z * c1;
+-}
+-
+-void CircleFitTrackSeedTool::Seed::getChi2() {
+-  chi2 = 0;
+-  for (const Acts::Vector3 &pos : fakePositions) {
+-    m_dy = pos.y() - getY(pos.z());
+-    chi2 += (m_dy * m_dy) / (m_sigma_y * m_sigma_y);
+-  }
+-
+-  for (const Acts::Vector3 &pos : fakePositions) {
+-    m_dx = pos.x() - getX(pos.z());
+-    chi2 += (m_dx * m_dx) / (m_sigma_x * m_sigma_x);
+-  }
+-}
+-
+ Acts::BoundTrackParameters CircleFitTrackSeedTool::Seed::get_params(double origin, Acts::BoundSquareMatrix cov, bool backward) const {
+-  double theta = Acts::VectorHelpers::theta(direction);
+-  double phi = Acts::VectorHelpers::phi(direction);
+-
+-  Acts::Vector3 pos(0,0,0);
+-  if (!backward) {
+-    pos = positions[0] - (positions[0].z() - origin)/direction.z() * direction;
+-  } else {
+-    size_t size = positions.size();
+-    pos = positions[size-1] + (origin - positions[size-1].z())/direction.z() * direction;
++  if (!isValid || positions.empty() || !FaserActsKalman::hasSafeDirectionZ(direction) ||
++      !FaserActsKalman::isPositiveFinite(momentum) || !std::isfinite(origin) ||
++      !cov.allFinite()) {
++    throw std::runtime_error("Invalid seed state in CircleFitTrackSeedTool::Seed::get_params");
+   }
+-  Acts::Vector3 direct(0,0,-1);
+-  auto refPlane = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3(0,0,pos.z()), direct); 
++  const Acts::Vector3 dirUnit = direction.normalized();
++  const double theta = Acts::VectorHelpers::theta(dirUnit);
++  const double phi = Acts::VectorHelpers::phi(dirUnit);
++
++  const Acts::Vector3& anchor = !backward ? positions.front() : positions.back();
++  const Acts::Vector3 pos = anchor + ((origin - anchor.z()) / dirUnit.z()) * dirUnit;
++  Acts::Vector3 direct(0, 0, -1);
++  auto refPlane = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3(0, 0, pos.z()), direct);
+   Acts::GeometryContext gctx;
+   auto lpResult = refPlane->globalToLocal(gctx, pos);
+   if (not lpResult.ok()) {
+@@ -400,12 +395,8 @@ Acts::BoundTrackParameters CircleFitTrackSeedTool::Seed::get_params(double origi
+   params[Acts::eBoundTime] = 0;
+   params[Acts::eBoundPhi] = phi;
+   params[Acts::eBoundTheta] = theta;
+-  //params[Acts::eBoundQOverP] = particleHypothesis.qOverP(p, charge);
+-
+-  params[Acts::eBoundQOverP] = charge/(momentum);
++  params[Acts::eBoundQOverP] = charge / momentum;
+ 
+-  
+- //@todo make the particle hypothesis configurable
+-  return Acts::BoundTrackParameters(refPlane, params, cov, Acts::ParticleHypothesis::muon()); 
++  return Acts::BoundTrackParameters(refPlane, params, cov, Acts::ParticleHypothesis::muon());
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
+index 1cb601c0..bae746d9 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
+@@ -14,12 +14,14 @@
+ #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
+ #include "TrkRIO_OnTrack/RIO_OnTrack.h"
+ #include "TrkSurfaces/Surface.h"
++#include "CircleFitTrackSeedHelpers.h"
+ 
+ // #include "TrackerSimData/TrackerSimDataCollection.h"
+ // #include "GeneratorObjects/McEventCollection.h"
+ #include <array>
+ #include <memory>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ #include <boost/dynamic_bitset.hpp>
+ 
+@@ -50,24 +52,35 @@ public:
+   const std::shared_ptr<std::vector<const Tracker::FaserSCT_Cluster*>> used_clusters() const;
+ 
+ 
++  using IndexMap = std::unordered_map<Identifier, Index>;
++  using SpacePointMap = std::unordered_map<Identifier, const Tracker::FaserSCT_SpacePoint*>;
++
+   struct Segment {
+   public:
+-    Segment(const Trk::Track* track, const FaserSCT_ID *idHelper, const std::vector<int> &maskedLayers = {});
++    Segment(const Trk::Track* track,
++            const FaserSCT_ID* idHelper,
++            const IndexMap& indexMap,
++            size_t clusterSetSize,
++            const SpacePointMap& spacePointMap,
++            const std::vector<int>& maskedLayers = {});
+     int station = -1;
+     std::vector<const Tracker::FaserSCT_Cluster*> clusters;
+     std::vector<const Tracker::FaserSCT_SpacePoint*> spacePoints;
+     std::vector<const Trk::MeasurementBase*> Measurements;
+     ClusterSet clusterSet;
+-    Acts::Vector3 position;
++    Acts::Vector3 position{Acts::Vector3::Zero()};
+     std::vector<Acts::Vector3> fakePositions;
+-    Acts::Vector3 momentum;
++    Acts::Vector3 momentum{Acts::Vector3::Zero()};
+     std::vector<Acts::Vector3> clPositions;
+     std::vector<Acts::Vector3> clMomentum;
+   };
+ 
+   struct Seed {
+-  public:	  
+-    Seed(const std::vector<Segment> &segments, bool backward=false);
++  public:
++    Seed(const std::vector<Segment>& segments,
++         size_t clusterSetSize,
++         bool backward = false,
++         bool fixGetYNaN = true);
+ 
+     ClusterSet clusterSet;
+     std::vector<const Tracker::FaserSCT_Cluster*> clusters;
+@@ -79,20 +92,14 @@ public:
+     std::vector<Acts::Vector3> clPositions;
+     std::vector<Acts::Vector3> clMomentum;
+ 
+-    double c0, c1, cx, cy, r, chi2, momentum, charge, minZ;
+-    Acts::Vector3 direction;
+-    size_t size, stations, constraints;
++    double c0{0.0}, c1{0.0}, cx{0.0}, cy{0.0}, r{0.0}, chi2{1e30}, momentum{0.0}, charge{1.0}, minZ{0.0};
++    Acts::Vector3 direction{Acts::Vector3::Zero()};
++    size_t size{0}, stations{0}, constraints{0};
++    bool isStraightLine{false};
++    bool isValid{false};
+     Acts::BoundTrackParameters get_params(double origin, Acts::BoundSquareMatrix cov, bool backward=false) const;
+ 
+   private:
+-    void getChi2();
+-    double getX(double z);
+-    double getY(double z);
+-    void fit();
+-    void fakeFit(double B=0.55);
+-    void linearFit(const std::vector<Acts::Vector2> &points);
+-    double m_dx, m_dy;
+-    double m_MeV2GeV = 1e-3;
+     double m_sigma_x = 0.8;
+     double m_sigma_y = 0.016;
+   };
+@@ -103,11 +110,13 @@ public:
+ private:
+  
+ 
+-  void go(const std::array<std::vector<Segment>, 4> &v, std::vector<Segment> &combination,
+-          std::vector<Seed> &seeds, int offset, int k, bool backward=false);
+-
+-  static std::map<Identifier, Index> s_indexMap;
+-  static std::map<Identifier, const Tracker::FaserSCT_SpacePoint*> s_spacePointMap;
++  void go(const std::array<std::vector<Segment>, 4>& v,
++          std::vector<Segment>& combination,
++          std::vector<Seed>& seeds,
++          size_t clusterSetSize,
++          int offset,
++          int k,
++          bool backward = false) const;
+ 
+   std::shared_ptr<std::vector<Acts::BoundTrackParameters>> m_initialTrackParameters;
+   std::shared_ptr<const Acts::Surface> m_initialSurface;
+@@ -132,7 +141,7 @@ private:
+   SG::ReadHandleKey<Tracker::FaserSCT_ClusterContainer> m_clusterContainerKey { this, "ClusterContainer", "SCT_ClusterContainer"};
+   SG::ReadHandleKey<FaserSCT_SpacePointContainer> m_spacePointContainerKey { this, "SpacePoints", "SCT_SpacePointContainer"};
+ 
+-  Gaudi::Property<double> m_std_cluster {this, "std_cluster", 0.04};
++  Gaudi::Property<double> m_std_cluster {this, "std_cluster", 0.0231};
+   // covariance of the initial parameters
+   Gaudi::Property<double> m_covLoc0 {this, "covLoc0", 1};
+   Gaudi::Property<double> m_covLoc1 {this, "covLoc1", 1};
+@@ -141,6 +150,7 @@ private:
+   Gaudi::Property<double> m_covQOverP {this, "covQOverP", 1};
+   Gaudi::Property<double> m_covTime {this, "covTime", 1};
+   Gaudi::Property<bool> m_removeIFT{this, "removeIFT", false};
++  Gaudi::Property<bool> m_fixGetYNaN{this, "FixGetYNaN", true};
+ };
+ 
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/LinearFit.h b/Tracking/Acts/FaserActsKalmanFilter/src/LinearFit.h
+index f367110a..e9cd1ae7 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/LinearFit.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/LinearFit.h
+@@ -3,22 +3,109 @@
+ 
+ #include "Acts/Definitions/Algebra.hpp"
+ 
++#include <Eigen/Eigenvalues>
++
++#include <cmath>
++#include <cstddef>
++#include <utility>
++#include <vector>
++
+ namespace LinearFit {
+ 
+ using Vector2 = Acts::Vector2;
+ 
+-std::pair <Vector2, Vector2 > linearFit(const std::vector<Vector2> &points) {
+-  size_t nPoints = points.size();
+-  Eigen::Matrix< Vector2::Scalar, Eigen::Dynamic, Eigen::Dynamic > centers(nPoints, 2);
+-  for (size_t i = 0; i < nPoints; ++i) centers.row(i) = points[i];
++inline constexpr double kMinDirectionZ = 1e-6;
++
++struct LineParameters {
++  double intercept{0.0};
++  double slope{0.0};
++  bool valid{false};
++};
++
++/// Principal-axis 2D linear fit returning (centroid, unit_axis).
++/// Returns zero vectors on degenerate inputs (< 2 points, non-finite values,
++/// zero variance, or eigensolver failure).
++inline std::pair<Vector2, Vector2> linearFit(const std::vector<Vector2> &points) {
++  const std::size_t nPoints = points.size();
++  if (nPoints < 2) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++
++  Vector2 origin = Vector2::Zero();
++  for (const Vector2 &p : points) {
++    if (!p.allFinite()) {
++      return std::make_pair(Vector2::Zero(), Vector2::Zero());
++    }
++    origin += p;
++  }
++  origin /= static_cast<double>(nPoints);
++  if (!origin.allFinite()) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++
++  Eigen::Matrix2d cov = Eigen::Matrix2d::Zero();
++  for (const Vector2 &p : points) {
++    const Vector2 d = p - origin;
++    cov.noalias() += d * d.transpose();
++  }
++  if (!cov.allFinite() || !(cov.trace() > 0.0)) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++
++  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig(cov);
++  if (eig.info() != Eigen::Success) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++  const Eigen::Vector2d evals = eig.eigenvalues();
++  if (!evals.allFinite() || !(evals[1] > 0.0)) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++
++  const Vector2 rawAxis = eig.eigenvectors().col(1);
++  const double axisNorm = rawAxis.norm();
++  if (!rawAxis.allFinite() || !std::isfinite(axisNorm) || !(axisNorm > 0.0)) {
++    return std::make_pair(Vector2::Zero(), Vector2::Zero());
++  }
++  return std::make_pair(origin, rawAxis / axisNorm);
++}
++
++/// Fit u(z) = intercept + slope * z from (z, u) points.
++/// Rejects < 2 points, non-finite inputs, zero z-span, and near-vertical lines.
++inline LineParameters fitLineVsZ(const std::vector<Vector2> &points,
++                                 double minDirZ = kMinDirectionZ) {
++  LineParameters result;
++  if (points.size() < 2) {
++    return result;
++  }
++
++  double minZ = points.front()[0];
++  double maxZ = points.front()[0];
++  for (const Vector2 &p : points) {
++    if (!p.allFinite()) {
++      return result;
++    }
++    if (p[0] < minZ) minZ = p[0];
++    if (p[0] > maxZ) maxZ = p[0];
++  }
++  if (!std::isfinite(maxZ - minZ) || !(maxZ - minZ > 0.0)) {
++    return result;
++  }
++
++  const auto [origin, dir] = linearFit(points);
++  if (!(std::abs(dir[0]) > minDirZ)) {
++    return result;
++  }
+ 
+-  Vector2 origin = centers.colwise().mean();
+-  Eigen::MatrixXd centered = centers.rowwise() - origin.transpose();
+-  Eigen::MatrixXd cov = centered.adjoint() * centered;
+-  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(cov);
+-  Vector2 axis = eig.eigenvectors().col(1).normalized();
++  const double slope = dir[1] / dir[0];
++  const double intercept = origin[1] - origin[0] * slope;
++  if (!std::isfinite(slope) || !std::isfinite(intercept)) {
++    return result;
++  }
+ 
+-  return std::make_pair(origin, axis);
++  result.intercept = intercept;
++  result.slope = slope;
++  result.valid = true;
++  return result;
+ }
+ 
+ }  // namespace LinearFit
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
+new file mode 100644
+index 00000000..9f72248d
+--- /dev/null
++++ b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
+@@ -0,0 +1,265 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Focused unit tests for CircleFit, LinearFit, and CircleFitTrackSeedHelpers.
++
++#include "../src/CircleFit.h"
++#include "../src/CircleFitTrackSeedHelpers.h"
++#include "../src/LinearFit.h"
++
++#include <boost/dynamic_bitset.hpp>
++
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <iostream>
++#include <limits>
++#include <list>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++void require(bool condition, const std::string& message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++void requireNear(double actual, double expected, double tol,
++                 const std::string& message) {
++  require(std::isfinite(actual) && std::isfinite(expected) &&
++              std::abs(actual - expected) <= tol,
++          message);
++}
++
++void testFixGetYNaNAndSeedComparator() {
++  using namespace FaserActsKalman;
++
++  // Negative radicand (|z - cx| > r): legacy NaN vs clamped cy + penalty.
++  const double cx = 1000.0;
++  const double cy = -500.0;
++  const double r = 400.0;
++  const double zOut = 1600.0;
++  require(std::isnan(evaluateCircleY(zOut, cx, cy, r, /*fixGetYNaN=*/false)),
++          "Legacy evaluateCircleY should return NaN for negative radicand");
++  requireNear(evaluateCircleY(zOut, cx, cy, r, /*fixGetYNaN=*/true), cy, 1e-12,
++              "FixGetYNaN should clamp negative radicand to 0 and return cy");
++  requireNear(circleOutOfRangePenalty(zOut, cx, r, 0.016),
++              (200.0 * 200.0) / (0.016 * 0.016), 1.0,
++              "Out-of-circle penalty mismatch");
++  require(circleOutOfRangePenalty(1100.0, cx, r, 0.016) == 0.0,
++          "In-range z must have zero penalty");
++
++  // Strict weak ordering axioms on seedRankLess with NaN and +/-Inf.
++  const double qnan = std::numeric_limits<double>::quiet_NaN();
++  const double pinf = std::numeric_limits<double>::infinity();
++  const double ninf = -std::numeric_limits<double>::infinity();
++  const std::array<double, 8> scores = {qnan, -qnan, pinf, ninf, -1.0, 0.0, 1.5, 1e30};
++  const std::array<std::size_t, 2> st = {2, 3};
++
++  for (std::size_t sa : st) {
++    for (double a : scores) {
++      require(!seedRankLess(sa, a, sa, a), "Comparator must be irreflexive");
++      for (std::size_t sb : st) {
++        for (double b : scores) {
++          if (seedRankLess(sa, a, sb, b)) {
++            require(!seedRankLess(sb, b, sa, a), "Comparator must be asymmetric");
++          }
++          for (std::size_t sc : st) {
++            for (double c : scores) {
++              if (seedRankLess(sa, a, sb, b) && seedRankLess(sb, b, sc, c)) {
++                require(seedRankLess(sa, a, sc, c), "Comparator must be transitive");
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  require(seedRankLess(3, 1e30, 3, qnan), "Finite score must rank before NaN");
++  require(!seedRankLess(3, qnan, 3, 1.0), "NaN must not rank before finite score");
++}
++
++void testCircleFitAndStraightLineFallback() {
++  using namespace FaserActsKalman;
++
++  // Curved 500 GeV track in 0.55 T dipole field: R = p / (0.3 * B * 1e-3).
++  const double trueP = 500.0;
++  const double trueR = trueP / (0.3 * kOfficialSeedBFieldTesla * 1e-3);
++  const double cxTrue = 1200.0;
++  const double cyTrue = -trueR;
++  std::vector<Acts::Vector3> curvedPos;
++  std::vector<Acts::Vector3> curvedFake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    const double dz = z - cxTrue;
++    const double y = cyTrue + std::sqrt(trueR * trueR - dz * dz);
++    const double x = 10.0 + 0.002 * z;
++    curvedPos.emplace_back(x, y, z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      const double dzo = zo - cxTrue;
++      const double yo = cyTrue + std::sqrt(trueR * trueR - dzo * dzo);
++      curvedFake.emplace_back(10.0 + 0.002 * zo, yo, zo);
++    }
++  }
++  const SeedKinematics curved = fitSeedKinematics(
++      curvedPos, curvedFake, curvedPos[1] - curvedPos[0], 3, /*fixGetYNaN=*/true);
++  require(curved.isValid && !curved.isStraightLine, "Curved seed must stay curved and valid");
++  requireNear(curved.momentum, trueP, 1.0, "Curved seed momentum should match 500 GeV");
++  require(curved.charge == 1.0, "Negative cy circle should yield positive charge");
++
++  // Negative-charge curved 500 GeV track (cy > 0 -> charge == -1.0).
++  std::vector<Acts::Vector3> negPos;
++  std::vector<Acts::Vector3> negFake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    const double dz = z - cxTrue;
++    const double y = trueR - std::sqrt(trueR * trueR - dz * dz);
++    negPos.emplace_back(10.0 + 0.002 * z, y, z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      const double dzo = zo - cxTrue;
++      negFake.emplace_back(10.0 + 0.002 * zo, trueR - std::sqrt(trueR * trueR - dzo * dzo), zo);
++    }
++  }
++  const SeedKinematics negCurved =
++      fitSeedKinematics(negPos, negFake, negPos[1] - negPos[0], 3, /*fixGetYNaN=*/true);
++  require(negCurved.isValid && !negCurved.isStraightLine && negCurved.charge == -1.0,
++          "Positive cy circle should yield valid negative-charge curved seed");
++
++  // Ultra-high-p (> 20 TeV) curved track triggers straight-line fallback while preserving charge sign.
++  const double ultraR = 30000.0 / (0.3 * kOfficialSeedBFieldTesla * 1e-3);
++  auto ultraY = [ultraR](double dz) {
++    return (dz * dz) / (ultraR + std::sqrt(ultraR * ultraR - dz * dz));
++  };
++  std::vector<Acts::Vector3> ultraPos;
++  std::vector<Acts::Vector3> ultraFake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    ultraPos.emplace_back(0.0, ultraY(z - cxTrue), z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      ultraFake.emplace_back(0.0, ultraY(zo - cxTrue), zo);
++    }
++  }
++  const SeedKinematics ultraSeed =
++      fitSeedKinematics(ultraPos, ultraFake, ultraPos[1] - ultraPos[0], 3, /*fixGetYNaN=*/true);
++  require(ultraSeed.isValid && ultraSeed.isStraightLine && ultraSeed.charge == -1.0,
++          "> 20 TeV track must fall back to straight line while preserving fitted charge sign");
++
++  // Collinear straight track -> must trigger 20 TeV fallback with finite chi2 and exact slopes.
++  std::vector<Acts::Vector3> linePos;
++  std::vector<Acts::Vector3> lineFake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    linePos.emplace_back(5.0 + 0.003 * z, -2.0 + 0.004 * z, z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      lineFake.emplace_back(5.0 + 0.003 * zo, -2.0 + 0.004 * zo, zo);
++    }
++  }
++  const CircleFit::Circle colCircle = CircleFit::circleFit(CircleFit::CircleData(lineFake));
++  require(std::isfinite(colCircle.r) && colCircle.r == 0.0,
++          "Collinear points should return r == 0 without NaN");
++  const SeedKinematics straight = fitSeedKinematics(
++      linePos, lineFake, linePos[1] - linePos[0], 3, /*fixGetYNaN=*/true);
++  require(straight.isValid && straight.isStraightLine,
++          "Collinear seed must take straight-line fallback");
++  requireNear(straight.momentum, kStraightLineFallbackMomentumGeV, 1e-6,
++              "Straight-line fallback momentum must be 20 TeV");
++  require(std::isfinite(straight.chi2) && straight.chi2 < 1e-6,
++          "Exact collinear track must have ~0 chi2");
++  requireNear(straight.direction.x(), 0.003, 1e-9, "Fallback dx/dz slope mismatch");
++  requireNear(straight.direction.y(), 0.004, 1e-9, "Fallback dy/dz slope mismatch");
++  requireNear(straight.direction.z(), 1.0, 1e-12, "Fallback dz component must be +1");
++
++  // 1-station fallback and degenerate rejections.
++  std::vector<Acts::Vector3> onePos = {Acts::Vector3(1.0, 2.0, 100.0)};
++  std::vector<Acts::Vector3> oneFake = {
++      Acts::Vector3(1.0, 2.0, 70.0),
++      Acts::Vector3(1.0, 2.0, 100.0),
++      Acts::Vector3(1.0, 2.0, 130.0)};
++  const SeedKinematics oneSt =
++      fitSeedKinematics(onePos, oneFake, Acts::Vector3(0.0, 0.0, 1.0), 1);
++  require(oneSt.isValid && oneSt.isStraightLine && oneSt.constraints == 2,
++          "1-station seed should succeed via straight-line fallback");
++
++  std::vector<Acts::Vector2> zeroZSpan = {Acts::Vector2(50.0, 1.0), Acts::Vector2(50.0, 5.0)};
++  require(!LinearFit::fitLineVsZ(zeroZSpan).valid, "Zero z-span line must be rejected");
++  std::vector<Acts::Vector2> nanPts = {
++      Acts::Vector2(0.0, 0.0),
++      Acts::Vector2(10.0, std::numeric_limits<double>::quiet_NaN())};
++  require(!LinearFit::fitLineVsZ(nanPts).valid, "NaN points must be rejected");
++}
++
++void testDenseIndexAndGreedyTermination() {
++  using namespace FaserActsKalman;
++
++  std::unordered_map<int, std::size_t> indexMap;
++  std::size_t nextIndex = 0;
++  std::size_t outIdx = 999;
++
++  require(registerDenseMeasurementIndex(10, /*isMasked=*/true, true, indexMap, nextIndex, outIdx) ==
++              DenseIndexOutcome::SkippedMasked,
++          "Masked cluster must be skipped");
++  require(registerDenseMeasurementIndex(20, false, /*hasGeoMapping=*/false, indexMap, nextIndex, outIdx) ==
++              DenseIndexOutcome::SkippedUnmapped,
++          "Unmapped cluster must be skipped");
++  require(registerDenseMeasurementIndex(30, false, true, indexMap, nextIndex, outIdx) ==
++                  DenseIndexOutcome::Inserted &&
++              outIdx == 0 && nextIndex == 1,
++          "First valid cluster must get dense index 0");
++  require(registerDenseMeasurementIndex(30, false, true, indexMap, nextIndex, outIdx) ==
++                  DenseIndexOutcome::DuplicateReused &&
++              outIdx == 0 && nextIndex == 1,
++          "Duplicate cluster must reuse existing index without advancing nextIndex");
++  require(registerDenseMeasurementIndex(40, false, true, indexMap, nextIndex, outIdx) ==
++                  DenseIndexOutcome::Inserted &&
++              outIdx == 1 && nextIndex == 2,
++          "Second valid cluster must get dense index 1");
++
++  // Regression test for infinite loop: seed with size >= 10 but only 5 set bits (<= 6).
++  struct MockSeed {
++    std::size_t size;
++    boost::dynamic_bitset<> clusterSet;
++  };
++  boost::dynamic_bitset<> bitsA(20);
++  for (std::size_t i = 0; i < 5; ++i) bitsA.set(i);
++  boost::dynamic_bitset<> bitsB(20);
++  for (std::size_t i = 10; i < 15; ++i) bitsB.set(i);
++
++  std::list<MockSeed> seeds = {MockSeed{12, bitsA}, MockSeed{12, bitsB}};
++  const std::vector<MockSeed> selected = selectNonOverlappingSeeds(seeds);
++  require(selected.size() == 2 && seeds.empty(),
++          "selectNonOverlappingSeeds must terminate and retain non-overlapping seeds");
++}
++
++void testCovarianceValidation() {
++  using namespace FaserActsKalman;
++  const double qnan = std::numeric_limits<double>::quiet_NaN();
++  const double pinf = std::numeric_limits<double>::infinity();
++
++  require(validateSeedCovariances(0.0361, 81.0, 0.1089, 8.41e-6, 1e-5, 1.0, 0.0231),
++          "Valid positive covariances must pass");
++  require(!validateSeedCovariances(-1.0, 81.0, 0.1089, 8.41e-6, 1e-5, 1.0, 0.0231),
++          "Negative covLoc0 must fail");
++  require(!validateSeedCovariances(0.0361, 81.0, -1.0, 8.41e-6, 1e-5, 1.0, 0.0231),
++          "Negative covPhi must fail");
++  require(!validateSeedCovariances(0.0361, 81.0, 0.1089, 0.0, 1e-5, 1.0, 0.0231),
++          "Zero covTheta must fail");
++  require(!validateSeedCovariances(0.0361, 81.0, 0.1089, 8.41e-6, qnan, 1.0, 0.0231),
++          "NaN covQOverP must fail");
++  require(!validateSeedCovariances(0.0361, 81.0, 0.1089, 8.41e-6, 1e-5, pinf, 0.0231),
++          "Inf covTime must fail");
++  require(!validateSeedCovariances(0.0361, 81.0, 0.1089, 8.41e-6, 1e-5, 1.0, 0.0),
++          "Zero std_cluster must fail");
++}
++
++}  // namespace
++
++int main() {
++  testFixGetYNaNAndSeedComparator();
++  testCircleFitAndStraightLineFallback();
++  testDenseIndexAndGreedyTermination();
++  testCovarianceValidation();
++  std::cout << "CircleFitTrackSeedFixes_test: all tests passed.\n";
++  return 0;
++}
+-- 
+2.52.1
+

@@ -1,0 +1,322 @@
+From 46293209ce46a995fe064cdd67904cdb9b9753e2 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 10:24:41 +0100
+Subject: [PATCH 1/2] Add optional CircleFit local-tangent angle, effective
+ dipole field, and anisotropic rotated covPhi
+
+---
+ .../python/CKF2Config.py                      | 19 +++-
+ .../src/CircleFitTrackSeedHelpers.h           | 39 +++++++-
+ .../src/CircleFitTrackSeedTool.cxx            | 17 ++--
+ .../src/CircleFitTrackSeedTool.h              | 10 ++-
+ .../test/CircleFitTrackSeedFixes_test.cxx     | 88 +++++++++++++++++++
+ 5 files changed, 164 insertions(+), 9 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index 1bd889ce..a000fb4f 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -43,15 +43,29 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     # track_seed_tool = CompFactory.MyTrackSeedTool()
+     # track_seed_tool = CompFactory.ThreeStationTrackSeedTool()
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
++    use_local_tangent = kwargs.pop("useLocalTangent", False)
++    seed_b_field_tesla = kwargs.pop("seedBFieldTesla", None)
++    anisotropic_rotated_cov_phi = kwargs.pop("anisotropicRotatedCovPhi", False)
++
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+     sigma_theta = 2.9e-4
+     # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
+-    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
++    # Opt-in tighter rotated sigma_phi (1.0e-4 rad) requires useLocalTangent=True to keep low-p chord bias within prior.
++    if flags.TrackingGeometry.ActsGeometryRotation:
++        if anisotropic_rotated_cov_phi and not use_local_tangent:
++            raise ValueError(
++                "anisotropicRotatedCovPhi=True requires useLocalTangent=True when ActsGeometryRotation is enabled"
++            )
++        sigma_phi = 1.0e-4 if anisotropic_rotated_cov_phi else sigma_theta
++    else:
++        sigma_phi = 3.3e-2
+     #sigma_theta = 3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
++    # initialVarianceInflation[4]=1000 gives 10x wider q/p variance than spatial/angular terms (100)
++    # to absorb circle-fit momentum bias prior to the first Kalman update.
+     initial_variance_inflation = kwargs.pop(
+         "initialVarianceInflation",
+         [100, 100, 100, 100, 1000]
+@@ -63,6 +77,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
+     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
+     track_seed_tool.std_cluster = 0.0231
++    track_seed_tool.UseLocalTangent = use_local_tangent
++    if seed_b_field_tesla is not None:
++        track_seed_tool.SeedBFieldTesla = seed_b_field_tesla
+     track_seed_tool.TrackCollection = "Segments"
+     
+     
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
+index f1ca7756..5019b62b 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
+@@ -16,6 +16,9 @@
+ namespace FaserActsKalman {
+ 
+ inline constexpr double kOfficialSeedBFieldTesla = 0.55;
++// Effective 3-station sagitta-equivalent dipole field (Tesla) for p = r * 0.3 * B * 1e-3
++// (0.568 T Halbach core x 83.33% magnet fill + fringe integral + c/0.3 absorption).
++inline constexpr double kEffectiveSeedBFieldTesla = 0.473662;
+ inline constexpr double kStraightLineFallbackMomentumGeV = 20000.0;
+ inline constexpr double kMaxValidSeedChi2 = 1e29;
+ inline constexpr std::size_t kMinSeedClusterCount = 10;
+@@ -85,6 +88,33 @@ inline bool seedRankLess(std::size_t leftStations, double leftScore,
+   return leftScore < rightScore;
+ }
+ 
++/// Analytical circle tangent (dx/dz, dy/dz, +1) in GeoModel coordinates evaluated
++/// at zEval on the branch closest to refY, avoiding 2-station chord bias.
++/// Falls back cleanly to fallbackDir if |zEval - cx| >= r or |yEval - cy| <= 1e-9.
++inline Acts::Vector3 circleLocalTangentAtZ(double zEval, double refY,
++                                           double cx, double cy, double r,
++                                           double c1,
++                                           const Acts::Vector3& fallbackDir) {
++  if (std::isfinite(zEval) && std::isfinite(refY) && std::isfinite(cx) &&
++      std::isfinite(cy) && isPositiveFinite(r) && std::isfinite(c1)) {
++    const double dz = zEval - cx;
++    const double rad = (r - dz) * (r + dz);
++    if (rad > 0.0 && std::isfinite(rad)) {
++      const double sqt = std::sqrt(rad);
++      const double y1 = cy - sqt;
++      const double y2 = cy + sqt;
++      const double dyCenter = (std::abs(y1 - refY) < std::abs(y2 - refY)) ? -sqt : sqt;
++      if (std::abs(dyCenter) > 1e-9) {
++        const double dydz = -dz / dyCenter;
++        if (std::isfinite(dydz)) {
++          return Acts::Vector3(c1, dydz, 1.0);
++        }
++      }
++    }
++  }
++  return fallbackDir;
++}
++
+ enum class DenseIndexOutcome {
+   Inserted,
+   DuplicateReused,
+@@ -164,7 +194,9 @@ inline SeedKinematics fitSeedKinematics(
+     bool fixGetYNaN = true,
+     double bFieldTesla = kOfficialSeedBFieldTesla,
+     double sigmaX = 0.8,
+-    double sigmaY = 0.016) {
++    double sigmaY = 0.016,
++    bool backward = false,
++    bool useLocalTangent = false) {
+   SeedKinematics out;
+   out.direction = initialDirection;
+ 
+@@ -244,6 +276,11 @@ inline SeedKinematics fitSeedKinematics(
+       out.momentum = fittedMomentum;
+       out.charge = (circle.cy < 0.0) ? 1.0 : -1.0;
+       out.constraints = 5UL;
++      if (useLocalTangent) {
++        const Acts::Vector3& refPos = !backward ? positions.front() : positions.back();
++        out.direction = circleLocalTangentAtZ(
++            refPos.z(), refPos.y(), out.cx, out.cy, out.r, out.c1, out.direction);
++      }
+ 
+       double chi2Val = 0.0;
+       for (const Acts::Vector3& pos : fakePositions) {
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+index 2f999489..a065d10b 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+@@ -30,15 +30,17 @@ StatusCode CircleFitTrackSeedTool::initialize() {
+ 
+   if (!FaserActsKalman::validateSeedCovariances(
+           m_covLoc0, m_covLoc1, m_covPhi, m_covTheta,
+-          m_covQOverP, m_covTime, m_std_cluster)) {
+-    ATH_MSG_ERROR("Invalid non-positive or non-finite seed covariance / std_cluster: "
++          m_covQOverP, m_covTime, m_std_cluster) ||
++      !FaserActsKalman::isPositiveFinite(m_seedBFieldTesla)) {
++    ATH_MSG_ERROR("Invalid non-positive or non-finite seed configuration: "
+                   << "covLoc0=" << m_covLoc0.value()
+                   << ", covLoc1=" << m_covLoc1.value()
+                   << ", covPhi=" << m_covPhi.value()
+                   << ", covTheta=" << m_covTheta.value()
+                   << ", covQOverP=" << m_covQOverP.value()
+                   << ", covTime=" << m_covTime.value()
+-                  << ", std_cluster=" << m_std_cluster.value());
++                  << ", std_cluster=" << m_std_cluster.value()
++                  << ", SeedBFieldTesla=" << m_seedBFieldTesla.value());
+     return StatusCode::FAILURE;
+   }
+ 
+@@ -230,7 +232,8 @@ void CircleFitTrackSeedTool::go(const std::array<std::vector<Segment>, 4>& v,
+                                 int k,
+                                 bool backward) const {
+   if (k == 0) {
+-    seeds.emplace_back(combination, clusterSetSize, backward, m_fixGetYNaN);
++    seeds.emplace_back(combination, clusterSetSize, backward, m_fixGetYNaN,
++                       m_seedBFieldTesla, m_useLocalTangent);
+     return;
+   }
+   for (std::size_t i = offset; i < v.size() + 1 - k; ++i) {
+@@ -311,7 +314,9 @@ CircleFitTrackSeedTool::Segment::Segment(const Trk::Track* track,
+ CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
+                                    size_t clusterSetSize,
+                                    bool backward,
+-                                   bool fixGetYNaN) :
++                                   bool fixGetYNaN,
++                                   double bFieldTesla,
++                                   bool useLocalTangent) :
+     clusterSet(clusterSetSize) {
+   for (const Segment& seg : segments) {
+     segs.push_back(seg);
+@@ -356,7 +361,7 @@ CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
+ 
+   const FaserActsKalman::SeedKinematics kin = FaserActsKalman::fitSeedKinematics(
+       positions, fakePositions, initialDirection, segments.size(),
+-      fixGetYNaN, FaserActsKalman::kOfficialSeedBFieldTesla, m_sigma_x, m_sigma_y);
++      fixGetYNaN, bFieldTesla, m_sigma_x, m_sigma_y, backward, useLocalTangent);
+   c0 = kin.c0;
+   c1 = kin.c1;
+   cx = kin.cx;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
+index 3a008204..33edceeb 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
+@@ -81,7 +81,9 @@ public:
+     Seed(const std::vector<Segment>& segments,
+          size_t clusterSetSize,
+          bool backward = false,
+-         bool fixGetYNaN = true);
++         bool fixGetYNaN = true,
++         double bFieldTesla = FaserActsKalman::kOfficialSeedBFieldTesla,
++         bool useLocalTangent = false);
+ 
+     ClusterSet clusterSet;
+     std::vector<const Tracker::FaserSCT_Cluster*> clusters;
+@@ -152,6 +154,12 @@ private:
+   Gaudi::Property<double> m_covTime {this, "covTime", 1};
+   Gaudi::Property<bool> m_removeIFT{this, "removeIFT", false};
+   Gaudi::Property<bool> m_fixGetYNaN{this, "FixGetYNaN", true};
++  Gaudi::Property<bool> m_useLocalTangent{
++      this, "UseLocalTangent", false,
++      "Use analytical circle tangent at start station instead of 2-station chord direction"};
++  Gaudi::Property<double> m_seedBFieldTesla{
++      this, "SeedBFieldTesla", FaserActsKalman::kOfficialSeedBFieldTesla,
++      "Effective dipole field in Tesla used for circle-fit seed momentum"};
+ };
+ 
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
+index 9f72248d..c8410a2b 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
+@@ -253,6 +253,93 @@ void testCovarianceValidation() {
+           "Zero std_cluster must fail");
+ }
+ 
++void testLocalTangentAndEffectiveBField() {
++  using namespace FaserActsKalman;
++
++  // 30 GeV positive track in effective dipole field (strong curvature to separate tangent vs chord).
++  const double trueP = 30.0;
++  const double trueR = trueP / (0.3 * kEffectiveSeedBFieldTesla * 1e-3);
++  const double cxTrue = 1200.0;
++  const double cyTrue = -trueR;
++  std::vector<Acts::Vector3> pos;
++  std::vector<Acts::Vector3> fake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    const double dz = z - cxTrue;
++    const double y = cyTrue + std::sqrt(trueR * trueR - dz * dz);
++    pos.emplace_back(5.0 + 0.002 * z, y, z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      const double dzo = zo - cxTrue;
++      fake.emplace_back(5.0 + 0.002 * zo, cyTrue + std::sqrt(trueR * trueR - dzo * dzo), zo);
++    }
++  }
++
++  const Acts::Vector3 fwdChord = pos[1] - pos[0];
++  const Acts::Vector3 bwdChord = pos[2] - pos[1];
++
++  const SeedKinematics chordFwd = fitSeedKinematics(
++      pos, fake, fwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, false, false);
++  const SeedKinematics tangFwd = fitSeedKinematics(
++      pos, fake, fwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, false, true);
++  const SeedKinematics tangBwd = fitSeedKinematics(
++      pos, fake, bwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, true, true);
++
++  require(chordFwd.isValid && tangFwd.isValid && tangBwd.isValid,
++          "Local-tangent and chord curved seeds must be valid");
++  requireNear(tangFwd.momentum, trueP, 0.2, "Effective B-field momentum mismatch");
++  requireNear(chordFwd.direction.y() / chordFwd.direction.z(),
++              fwdChord.y() / fwdChord.z(), 1e-12,
++              "useLocalTangent=false must preserve chord slope");
++
++  // Exact analytical tangent dy/dz = -(z - cx) / (y - cy) at z = 0 (fwd) and z = 2400 (bwd).
++  const double exactFwdSlope = -(pos.front().z() - cxTrue) / (pos.front().y() - cyTrue);
++  const double exactBwdSlope = -(pos.back().z() - cxTrue) / (pos.back().y() - cyTrue);
++  requireNear(tangFwd.direction.y() / tangFwd.direction.z(), exactFwdSlope, 1e-4,
++              "Forward local tangent dy/dz mismatch");
++  requireNear(tangBwd.direction.y() / tangBwd.direction.z(), exactBwdSlope, 1e-4,
++              "Backward local tangent dy/dz mismatch");
++  requireNear(tangFwd.direction.x() / tangFwd.direction.z(), 0.002, 1e-6,
++              "Forward local tangent dx/dz mismatch");
++
++  // Out-of-range / degenerate fallback to initial chord direction.
++  const Acts::Vector3 fallback(0.1, 0.2, 1.0);
++  const Acts::Vector3 outOfCircle = circleLocalTangentAtZ(cxTrue + trueR + 10.0, 0.0,
++                                                          cxTrue, cyTrue, trueR, 0.002, fallback);
++  require(outOfCircle.isApprox(fallback, 1e-12),
++          "circleLocalTangentAtZ must return fallback when |z - cx| >= r");
++  const Acts::Vector3 nanFallback = circleLocalTangentAtZ(
++      std::numeric_limits<double>::quiet_NaN(), 0.0, cxTrue, cyTrue, trueR, 0.002, fallback);
++  require(nanFallback.isApprox(fallback, 1e-12),
++          "circleLocalTangentAtZ must return fallback on NaN");
++
++  // Negative-charge (cy > 0) track exercises the y1 = cy - sqt branch with flipped dy/dz sign.
++  std::vector<Acts::Vector3> negPos;
++  std::vector<Acts::Vector3> negFake;
++  for (double z : {0.0, 1200.0, 2400.0}) {
++    const double dz = z - cxTrue;
++    const double y = trueR - std::sqrt(trueR * trueR - dz * dz);
++    negPos.emplace_back(5.0 + 0.002 * z, y, z);
++    for (double off : {-30.0, 0.0, 30.0}) {
++      const double zo = z + off;
++      const double dzo = zo - cxTrue;
++      negFake.emplace_back(5.0 + 0.002 * zo, trueR - std::sqrt(trueR * trueR - dzo * dzo), zo);
++    }
++  }
++  const SeedKinematics negTang = fitSeedKinematics(
++      negPos, negFake, negPos[1] - negPos[0], 3, true,
++      kEffectiveSeedBFieldTesla, 0.8, 0.016, false, true);
++  const double exactNegFwdSlope = -(negPos.front().z() - cxTrue) / (negPos.front().y() - trueR);
++  require(negTang.isValid && negTang.charge == -1.0,
++          "Negative-charge local-tangent seed must be valid with charge -1");
++  requireNear(negTang.direction.y() / negTang.direction.z(), exactNegFwdSlope, 1e-4,
++              "Negative-charge forward local tangent dy/dz mismatch");
++
++  // Non-positive dipole field must be rejected by fitSeedKinematics.
++  const SeedKinematics badField = fitSeedKinematics(
++      pos, fake, fwdChord, 3, true, 0.0, 0.8, 0.016, false, true);
++  require(!badField.isValid, "Zero bFieldTesla must be rejected");
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -260,6 +347,7 @@ int main() {
+   testCircleFitAndStraightLineFallback();
+   testDenseIndexAndGreedyTermination();
+   testCovarianceValidation();
++  testLocalTangentAndEffectiveBField();
+   std::cout << "CircleFitTrackSeedFixes_test: all tests passed.\n";
+   return 0;
+ }
+-- 
+2.52.1
+

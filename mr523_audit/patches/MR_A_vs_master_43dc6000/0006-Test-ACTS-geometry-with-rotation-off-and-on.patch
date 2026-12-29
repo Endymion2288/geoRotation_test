@@ -1,0 +1,54 @@
+From da076044d19beab5d42c056c2e353efb0aeaf0a4 Mon Sep 17 00:00:00 2001
+From: AndreaCoccaro <andrea.coccaro@cern.ch>
+Date: Sun, 27 Dec 2026 19:03:10 +0100
+Subject: [PATCH 06/10] Test ACTS geometry with rotation off and on
+
+---
+ Tracking/Acts/FaserActsGeometry/CMakeLists.txt            | 6 ++++++
+ .../test/FaserActsGeometryBoundary_test.py                | 8 +++++++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+index 20567a27..ee339226 100755
+--- a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+@@ -91,3 +91,9 @@ atlas_add_test( FaserActsGeometryBoundary_test
+                 PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                 PROPERTIES TIMEOUT 300
+ 		POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( FaserActsGeometryBoundaryRotated_test
++                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --rotateACTS
++                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++                PROPERTIES TIMEOUT 300
++                POST_EXEC_SCRIPT nopost.sh)
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+index 63ff7f8a..3e7e4e12 100644
+--- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+@@ -22,8 +22,13 @@ def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestA
+ 
+ 
+ if __name__ == "__main__":
+-    
++    import argparse
+     import sys
++
++    parser = argparse.ArgumentParser(description="Check the ACTS tracking layer boundaries")
++    parser.add_argument("--rotateACTS", action="store_true", help="Rotate the ACTS geometry frame")
++    args = parser.parse_args()
++
+     from AthenaCommon.Configurable import Configurable
+     from CalypsoConfiguration.AllConfigFlags import initConfigFlags
+     from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
+@@ -37,6 +42,7 @@ if __name__ == "__main__":
+     configFlags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
+     configFlags.GeoModel.FaserVersion = "FASERNU-03"
+     configFlags.Detector.GeometryFaserSCT = True
++    configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", args.rotateACTS)
+     configFlags.lock()
+ 
+     acc = MainServicesCfg(configFlags)
+-- 
+2.52.1
+

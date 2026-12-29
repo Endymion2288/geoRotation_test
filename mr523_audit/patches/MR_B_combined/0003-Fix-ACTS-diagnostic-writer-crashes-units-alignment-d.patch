@@ -1,0 +1,2590 @@
+From 2835ca6f3b957d4fcb28cc7ba7fe67ac9e7dc4a2 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 09:41:53 +0100
+Subject: [PATCH 3/3] Fix ACTS diagnostic writer crashes/units, alignment
+ derivatives guard, and 4-station ntuple merge CLI
+
+---
+ .../scripts/faser_ntuple_maker.py             |  25 +-
+ .../RootAlignmentDerivativesWriterTool.cxx    | 162 +++++--
+ .../src/RootAlignmentDerivativesWriterTool.h  |   7 +-
+ .../src/RootSeedWriteTool.cxx                 | 204 ++++----
+ .../src/RootSeedWriteTool.h                   |   4 +-
+ .../src/RootTrajectorySummaryWriterTool.cxx   | 151 +++---
+ .../src/RootTrajectorySummaryWriterTool.h     |   4 +-
+ .../src/TruthExtrapolationHelpers.h           | 127 +++++
+ Tracking/Acts/RootWriterTools/CMakeLists.txt  |  14 +-
+ .../RootTrajectoryStatesWriterTool.h          |   4 +-
+ .../RootWriterTools/TrajectoryStateHelpers.h  |  51 ++
+ .../src/RootTrajectoryStatesWriterTool.cxx    | 459 ++++++++++--------
+ .../test/RootTrajectoryStatesWriter_test.cxx  | 273 +++++++++++
+ .../Acts/TrackingTruthUtils/CMakeLists.txt    |  11 +-
+ .../TrackingTruthUtils/TruthPDGHelpers.h      | 200 ++++++++
+ .../test/TruthPDGHelpers_test.cxx             | 146 ++++++
+ 16 files changed, 1381 insertions(+), 461 deletions(-)
+ create mode 100644 Tracking/Acts/FaserActsKalmanFilter/src/TruthExtrapolationHelpers.h
+ create mode 100644 Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h
+ create mode 100644 Tracking/Acts/RootWriterTools/test/RootTrajectoryStatesWriter_test.cxx
+ create mode 100644 Tracking/Acts/TrackingTruthUtils/TrackingTruthUtils/TruthPDGHelpers.h
+ create mode 100644 Tracking/Acts/TrackingTruthUtils/test/TruthPDGHelpers_test.cxx
+
+diff --git a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+index dc7af91e..1e7899ee 100755
+--- a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
++++ b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+@@ -222,7 +222,7 @@ else:
+ 
+ # Print out what we found
+ if len(filelist) == 0:
+-    print("Found no files for {args.path}!")
++    print(f"Found no files for {args.path}!")
+     sys.exit(1)
+ elif len(filelist) == 1:
+     print("Processing file:")
+@@ -364,23 +364,24 @@ if args.CKFTrackType == "backward":
+         grl_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionBackwardWithoutIFT"
+         grl_kwargs['TrackCollection'] = "CKFTrackCollectionBackward"
+ elif args.CKFTrackType == "merge":
+-    #A small hack to make merge track work with 4 stations with changing the source code
+     merge_kwargs = {}
++    merged_collection = "CKFTrackCollectionMergeWithoutIFT"
+     if args.useIFT:
+-        merge_kwargs["CKFTrackCollectionWithoutIFT"] = "CKFTrackCollection"
+-        merge_kwargs["CKFTrackCollectionBackwardWithoutIFT"] = "CKFTrackCollectionBackward"
+-        # merge_kwargs["CKFTrackCollectionMergeWithoutIFT"] = "CKFTrackCollectionMerge"
++        merge_kwargs["TrackCollectionForward"] = "CKFTrackCollection"
++        merge_kwargs["TrackCollectionBackward"] = "CKFTrackCollectionBackward"
++        merge_kwargs["MergeTrackCollection"] = "CKFTrackCollectionMerge"
++        merged_collection = "CKFTrackCollectionMerge"
+ 
+     # If we merge tracks we must first run the merge track algorithm to produce the collection
+     from TrkAlgorithms.MergeTracksConfig import MergeTrackCfg
+-    acc.merge(MergeTrackCfg(configFlags))
++    acc.merge(MergeTrackCfg(configFlags, **merge_kwargs))
+ 
+     if args.isMC:
+-        mc_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionMergeWithoutIFT"
+-        mc_kwargs['TrackCollection'] = 'CKFTrackCollectionMergeWithoutIFT'
++        mc_kwargs['TrackCollectionWithoutIFT'] = merged_collection
++        mc_kwargs['TrackCollection'] = merged_collection
+     else:
+-        grl_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionMergeWithoutIFT"
+-        grl_kwargs['TrackCollection'] = "CKFTrackCollectionMergeWithoutIFT"
++        grl_kwargs['TrackCollectionWithoutIFT'] = merged_collection
++        grl_kwargs['TrackCollection'] = merged_collection
+ elif args.CKFTrackType != "forward":
+     #The value is neither forward, backward, or merge, therefore it is an invalid value
+     print(f"Unknown CKF Tracks Type {args.CKFTrackType}, possible values are forward, backward, and merge")
+@@ -399,10 +400,12 @@ else:
+     
+ # algorithm
+ from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++if args.overflowFilt:
++    log.warning("--overflowFilt is deprecated: DoOverflowFilter was removed upstream in NtupleDumperAlg")
+ if args.isMC:
+     acc.merge(NtupleDumperAlgCfg(configFlags, outfile, VetoVetoNuTimeDifference=27.21, PreshowerVetoNuTimeDifference=51.41, **mc_kwargs))
+ else:
+-    acc.merge(NtupleDumperAlgCfg(configFlags, outfile, DoBlinding=(not args.unblind), OnlyBlinded=args.onlyblind, DoScintFilter = args.scintFilt, DoTrackFilter = (not args.NoTrackFilt), DoOverflowFilter = args.overflowFilt, DoTrigFilter = args.trigFilt, UseLateTriggers = args.useLateTriggers, StableOnly = (not args.no_stable), CosmicsOnly = args.cosmics, DoRandomFilter = args.randomTrigFilt, DoRandomOnlyFilter=args.randomOnlyTrigFilt , VetoVetoNuTimeDifference=33.165, PreshowerVetoNuTimeDifference=53.625, **grl_kwargs))
++    acc.merge(NtupleDumperAlgCfg(configFlags, outfile, DoBlinding=(not args.unblind), OnlyBlinded=args.onlyblind, DoScintFilter = args.scintFilt, DoTrackFilter = (not args.NoTrackFilt), DoTrigFilter = args.trigFilt, UseLateTriggers = args.useLateTriggers, StableOnly = (not args.no_stable), CosmicsOnly = args.cosmics, DoRandomFilter = args.randomTrigFilt, DoRandomOnlyFilter=args.randomOnlyTrigFilt , VetoVetoNuTimeDifference=33.165, PreshowerVetoNuTimeDifference=53.625, **grl_kwargs))
+ 
+ from AthenaConfiguration.ComponentFactory import CompFactory
+ AthenaEventLoopMgr = CompFactory.AthenaEventLoopMgr()
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+index f0544990..716b236c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+@@ -19,6 +19,8 @@
+ #include "TrackingTruthUtils/TrackClassification.h"
+ #include <TFile.h>
+ #include <TTree.h>
++#include <array>
++#include <cmath>
+ 
+ 
+ RootAlignmentDerivativesWriterTool::RootAlignmentDerivativesWriterTool(
+@@ -33,6 +35,9 @@ StatusCode RootAlignmentDerivativesWriterTool::initialize() {
+     return StatusCode::SUCCESS;
+   }
+ 
++  ATH_CHECK(m_extrapolationTool.retrieve());
++  ATH_CHECK(m_thistSvc.retrieve());
++
+   std::string treeName = m_treeName;
+   m_outputTree = new TTree(treeName.c_str(), treeName.c_str());
+   if (m_outputTree == nullptr) {
+@@ -106,12 +111,17 @@ StatusCode RootAlignmentDerivativesWriterTool::finalize() {
+ 
+ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext& gctx, const FaserActsTrackContainer& tracks, const  std::map<std::size_t, bool>& refitStatus) const {
+ 
++  if (!m_writeAlignment || m_outputTree == nullptr) {
++    return StatusCode::SUCCESS;
++  }
++
+   // Get the event number
+   const EventContext& ctx = Gaudi::Hive::currentContext();
+   m_eventNr = ctx.eventID().event_number();
+ 
+-  bool save=false;
+-  int trackid=0;
++  bool hasValidState = false;
++  bool allStatesValid = true;
++  int trackid = 0;
+   for (const auto& track : tracks) {
+    //std::unique_ptr<Trk::Track> track = m_createTrkTrackTool->createTrack(gctx, traj);
+    // if (track==nullptr) continue;
+@@ -143,6 +153,13 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+  
+     const auto& paramVec = track.parameters(); 
+     const auto& cov = track.covariance(); 
++    const double qOverP = paramVec[Acts::eBoundQOverP];
++    const double pz = track.momentum().z();
++    if (!std::isfinite(qOverP) || qOverP == 0.0 ||
++        !std::isfinite(pz) || pz < 100.0 || pz > 5000.0) {
++      continue;
++    }
++
+     Acts::ParticleHypothesis particleHypo = track.particleHypothesis();
+     Acts::BoundTrackParameters params(
+           pSurface.getSharedPtr(),
+@@ -151,16 +168,13 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+      
+     Acts::FreeVector freeParams = Acts::detail::transformBoundToFreeParameters(pSurface, gctx, paramVec); 
+ 
+-    m_fitParam_x=freeParams[Acts::ePos0];
+-    m_fitParam_y=freeParams[Acts::ePos1];
+-    m_fitParam_z=freeParams[Acts::ePos2];
+-    m_fitParam_charge=paramVec[Acts::eBoundQOverP]/std::abs(paramVec[Acts::eBoundQOverP]);
+-    m_fitParam_px=track.momentum().x();
+-    m_fitParam_py=track.momentum().y();
+-    m_fitParam_pz=track.momentum().z();
+-    auto pz = track.momentum().z();
+-
+-    if( pz<100 || pz>5000 ) continue;
++    m_fitParam_x = freeParams[Acts::ePos0];
++    m_fitParam_y = freeParams[Acts::ePos1];
++    m_fitParam_z = freeParams[Acts::ePos2];
++    m_fitParam_charge = (qOverP > 0.0) ? 1.0 : -1.0;
++    m_fitParam_px = track.momentum().x();
++    m_fitParam_py = track.momentum().y();
++    m_fitParam_pz = pz;
+  
+     for (const auto& state : track.trackStatesReversed()) {
+       //const auto& surface = state.referenceSurface();
+@@ -171,12 +185,14 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+         continue;
+       }
+ 
+-      if (not state.hasSmoothed()) {
++      if (not state.hasSmoothed() || not state.hasUncalibratedSourceLink() ||
++          not state.hasCalibrated() || not state.hasProjector()) {
+         continue;
+       }
+ 
+-      //as long as the track has one smoothed state with uncalibrated measurement, save thet track
+-      save = true; 
++      // Mark that this track has at least one smoothed state without resetting
++      // allStatesValid from any earlier invalid state.
++      hasValidState = true;
+ 
+       Acts::BoundTrackParameters parameter(
+             state.referenceSurface().getSharedPtr(),
+@@ -185,14 +201,6 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+       auto covariance = state.smoothedCovariance();
+       auto position = parameter.position(gctx);
+       
+-      // expand the local measurements into the full bound space
+-      //Acts::BoundVector meas = state.effectiveProjector().transpose() *
+-      //                         state.effectiveCalibrated();
+-      // extract local and global position
+-      //Acts::Vector2 local(meas[Acts::eBoundLoc0], meas[Acts::eBoundLoc1]);
+-      //Acts::Vector3 dir(1, 1, 1); 
+-      //Acts::Vector3 global = surface.localToGlobal(gctx, local, dir);
+-
+       /// Local hit residual info
+       auto H = state.effectiveProjector();
+       auto residual = state.effectiveCalibrated() - H * state.smoothed();
+@@ -200,6 +208,10 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+       // get the truth hits corresponding to this trackState
+       IndexSourceLink sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
+       const Tracker::FaserSCT_Cluster* cluster = sl.hit(); 
++      if (cluster == nullptr || cluster->detectorElement() == nullptr) {
++        allStatesValid = false;
++        continue;
++      }
+       Identifier id = cluster->identify();
+       auto trans2 = cluster->detectorElement()->surface().transform();
+       auto trans1 = trans2;
+@@ -211,8 +223,12 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+       const auto iModulePhi = m_idHelper->phi_module(id);
+       int iModule = iModulePhi;
+       if (iModuleEta < 0) iModule +=4;
+-      if(stereoid==1){
+-        trans1=cluster->detectorElement()->otherSide()->surface().transform();
++      if (stereoid == 1) {
++        if (cluster->detectorElement()->otherSide() == nullptr) {
++          allStatesValid = false;
++          continue;
++        }
++        trans1 = cluster->detectorElement()->otherSide()->surface().transform();
+         m_align_id.push_back(istation*1000+ilayer*100+iModule*10+1);
+       }
+       else {
+@@ -250,9 +266,17 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+       double deri_x_phi=getDerivationOnParam(ctx, params, 3,  trans2);
+       double deri_x_qop=getDerivationOnParam(ctx, params, 4,  trans2);
+ 
+-      // as long as one state on the track does not satisfy requirement, skip the track 
+-      if(fabs(deri_x_x-1)>2||fabs(deri_x_y)>5||fabs(deri_x_theta)>6000||fabs(deri_x_phi)>6000||fabs(deri_x_qop)>5) {
+-        save=false;
++      // Skip the track if any state produces non-finite or out-of-range
++      // parameter derivatives.
++      const bool paramDerivsValid =
++          std::isfinite(deri_x_x) && std::isfinite(deri_x_y) &&
++          std::isfinite(deri_x_theta) && std::isfinite(deri_x_phi) &&
++          std::isfinite(deri_x_qop) &&
++          std::abs(deri_x_x - 1.0) <= 2.0 && std::abs(deri_x_y) <= 5.0 &&
++          std::abs(deri_x_theta) <= 6000.0 && std::abs(deri_x_phi) <= 6000.0 &&
++          std::abs(deri_x_qop) <= 5.0;
++      if (!paramDerivsValid) {
++        allStatesValid = false;
+       }
+ 
+       m_align_derivation_x_par_x.push_back(deri_x_x);
+@@ -261,26 +285,52 @@ StatusCode RootAlignmentDerivativesWriterTool::write(const Acts::GeometryContext
+       m_align_derivation_x_par_phi.push_back(deri_x_phi);
+       m_align_derivation_x_par_qop.push_back(deri_x_qop);
+ 
+-      //derivations on the alignment parameter
+-      m_align_derivation_x_x.push_back(getDerivation(ctx, parameter, trans1, local_mea, 0, stereoid, trans2, 0));
+-      m_align_derivation_x_y.push_back(getDerivation(ctx, parameter, trans1, local_mea, 1, stereoid, trans2, 0));
+-      m_align_derivation_x_z.push_back(getDerivation(ctx, parameter, trans1, local_mea, 2, stereoid, trans2, 0));
+-      m_align_derivation_x_rx.push_back(getDerivation(ctx, parameter, trans1, local_mea, 3, stereoid, trans2, 0));
+-      m_align_derivation_x_ry.push_back(getDerivation(ctx, parameter, trans1, local_mea, 4, stereoid, trans2, 0));
+-      m_align_derivation_x_rz.push_back(getDerivation(ctx, parameter, trans1, local_mea, 5, stereoid, trans2, 0));
+-      m_align_derivation_global_y_x.push_back(getDerivation(ctx, parameter, trans1, local_mea, 0, stereoid, trans2, 1));
+-      m_align_derivation_global_y_y.push_back(getDerivation(ctx, parameter, trans1, local_mea, 1, stereoid, trans2, 1));
+-      m_align_derivation_global_y_z.push_back(getDerivation(ctx, parameter, trans1, local_mea, 2, stereoid, trans2, 1));
+-      m_align_derivation_global_y_rx.push_back(getDerivation(ctx, parameter, trans1, local_mea, 3, stereoid, trans2, 1));
+-      m_align_derivation_global_y_ry.push_back(getDerivation(ctx, parameter, trans1, local_mea, 4, stereoid, trans2, 1));
+-      m_align_derivation_global_y_rz.push_back(getDerivation(ctx, parameter, trans1, local_mea, 5, stereoid, trans2, 1));
++      // Derivations on the alignment parameters (reject propagation failure
++      // sentinels -9999./-99999. and non-finite values).
++      const std::array<double, 6> localAlignDerivs = {
++          getDerivation(ctx, parameter, trans1, local_mea, 0, stereoid, trans2, 0),
++          getDerivation(ctx, parameter, trans1, local_mea, 1, stereoid, trans2, 0),
++          getDerivation(ctx, parameter, trans1, local_mea, 2, stereoid, trans2, 0),
++          getDerivation(ctx, parameter, trans1, local_mea, 3, stereoid, trans2, 0),
++          getDerivation(ctx, parameter, trans1, local_mea, 4, stereoid, trans2, 0),
++          getDerivation(ctx, parameter, trans1, local_mea, 5, stereoid, trans2, 0)};
++      const std::array<double, 6> globalAlignDerivs = {
++          getDerivation(ctx, parameter, trans1, local_mea, 0, stereoid, trans2, 1),
++          getDerivation(ctx, parameter, trans1, local_mea, 1, stereoid, trans2, 1),
++          getDerivation(ctx, parameter, trans1, local_mea, 2, stereoid, trans2, 1),
++          getDerivation(ctx, parameter, trans1, local_mea, 3, stereoid, trans2, 1),
++          getDerivation(ctx, parameter, trans1, local_mea, 4, stereoid, trans2, 1),
++          getDerivation(ctx, parameter, trans1, local_mea, 5, stereoid, trans2, 1)};
++
++      constexpr double kAlignDerivSentinelThreshold = 9000.0;
++      for (int ia = 0; ia < 6; ++ia) {
++        if (!std::isfinite(localAlignDerivs[ia]) ||
++            std::abs(localAlignDerivs[ia]) >= kAlignDerivSentinelThreshold ||
++            !std::isfinite(globalAlignDerivs[ia]) ||
++            std::abs(globalAlignDerivs[ia]) >= kAlignDerivSentinelThreshold) {
++          allStatesValid = false;
++        }
++      }
++
++      m_align_derivation_x_x.push_back(localAlignDerivs[0]);
++      m_align_derivation_x_y.push_back(localAlignDerivs[1]);
++      m_align_derivation_x_z.push_back(localAlignDerivs[2]);
++      m_align_derivation_x_rx.push_back(localAlignDerivs[3]);
++      m_align_derivation_x_ry.push_back(localAlignDerivs[4]);
++      m_align_derivation_x_rz.push_back(localAlignDerivs[5]);
++      m_align_derivation_global_y_x.push_back(globalAlignDerivs[0]);
++      m_align_derivation_global_y_y.push_back(globalAlignDerivs[1]);
++      m_align_derivation_global_y_z.push_back(globalAlignDerivs[2]);
++      m_align_derivation_global_y_rx.push_back(globalAlignDerivs[3]);
++      m_align_derivation_global_y_ry.push_back(globalAlignDerivs[4]);
++      m_align_derivation_global_y_rz.push_back(globalAlignDerivs[5]);
+  
+ 
+     }// loop over states 
+     
+   }  // all tracks 
+    
+-  if(save){ 
++  if (hasValidState && allStatesValid) {
+     m_outputTree->Fill();
+   }
+    
+@@ -360,7 +410,7 @@ double RootAlignmentDerivativesWriterTool::getDerivation(const EventContext& ctx
+       break;
+     default:
+       ATH_MSG_FATAL("Unknown alignment parameter" );
+-      break;
++      return -99999.;
+   }
+ 
+   auto local3 = Amg::Vector3D(loc_pos.x(),loc_pos.y(),0.);
+@@ -440,7 +490,7 @@ double RootAlignmentDerivativesWriterTool::getLocalDerivation(Amg::Transform3D t
+       break;
+     default:
+       ATH_MSG_FATAL("Unknown alignment parameter" );
+-      break;
++      return -99999.;
+   }
+ 
+   auto local3 = Amg::Vector3D(loc_pos.x(),loc_pos.y(),0.);
+@@ -464,7 +514,6 @@ double RootAlignmentDerivativesWriterTool::getDerivationOnParam(const EventConte
+   auto target_surface = Acts::Surface::makeShared<Acts::PlaneSurface>(trans2, planarBounds);
+   Acts::BoundTrackParameters::ParametersVector param_m = fitParameters.parameters();
+   Acts::BoundTrackParameters::ParametersVector param_p = fitParameters.parameters();
+-  double tmp_momentum = 1./param_m[Acts::eBoundQOverP];
+   switch (ia)
+   {
+     case 0:
+@@ -483,13 +532,28 @@ double RootAlignmentDerivativesWriterTool::getDerivationOnParam(const EventConte
+       param_m[Acts::eBoundPhi] -= delta[ia];
+       param_p[Acts::eBoundPhi] += delta[ia];
+       break;
+-    case 4:
+-      param_m[Acts::eBoundQOverP] = 1./(tmp_momentum-delta[ia]);
+-      param_p[Acts::eBoundQOverP] = 1./(tmp_momentum+delta[ia]);
++    case 4: {
++      // Despite the branch name "..._par_qop", Millepede expects the derivative
++      // w.r.t. signed momentum u = p/q = 1/(q/p) [GeV] (i.e. d(loc0)/d(p/q) in
++      // mm/GeV, which equals -(q/p)^2 * d(loc0)/d(q/p)).
++      const double qOverP = param_m[Acts::eBoundQOverP];
++      if (!std::isfinite(qOverP) || qOverP == 0.0) {
++        return -99999.;
++      }
++      const double tmp_momentum = 1.0 / qOverP;
++      const double momM = tmp_momentum - delta[ia];
++      const double momP = tmp_momentum + delta[ia];
++      if (!std::isfinite(momM) || !std::isfinite(momP) ||
++          momM == 0.0 || momP == 0.0) {
++        return -99999.;
++      }
++      param_m[Acts::eBoundQOverP] = 1.0 / momM;
++      param_p[Acts::eBoundQOverP] = 1.0 / momP;
+       break;
++    }
+     default:
+       ATH_MSG_FATAL("Unknown track parameter" );
+-      break;
++      return -99999.;
+   }
+   Acts::BoundTrackParameters shift_m_ini_parameter( fitParameters.referenceSurface().getSharedPtr(), param_m, fitParameters.covariance(), fitParameters.particleHypothesis());
+   Acts::BoundTrackParameters shift_p_ini_parameter( fitParameters.referenceSurface().getSharedPtr(), param_p, fitParameters.covariance(), fitParameters.particleHypothesis());
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.h
+index 9fc43b63..7f0f5f74 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.h
+@@ -1,9 +1,12 @@
+ #ifndef FASERACTSKALMANFILTER_ROOTALIGNMENTDERIVATIVESWRITERTOOL_H
+ #define FASERACTSKALMANFILTER_ROOTALIGNMENTDERIVATIVESWRITERTOOL_H
+ 
++// Ensure Eigen plugin comes first
++#include "EventPrimitives/EventPrimitives.h"
++#include "GeoPrimitives/GeoPrimitives.h"
++
+ #include "ActsInterop/FaserActsTrack.h"
+ #include "ActsInterop/IdentifierLink.h"
+-#include "GeoPrimitives/GeoPrimitives.h"
+ #include "AthenaBaseComps/AthAlgTool.h"
+ #include "Acts/Geometry/GeometryContext.hpp"
+ #include "TrackerSimEvent/FaserSiHitCollection.h"
+@@ -45,7 +48,7 @@ private:
+   Gaudi::Property<bool> m_backwardPropagation {this, "BackwardPropagation", false};
+   Gaudi::Property<std::string> m_treeName {this, "TreeName", "tree", "Tree name"};
+   Gaudi::Property<std::string> m_streamName {this, "streamName", "CKF2", "Stream name"};
+-  TTree* m_outputTree;
++  TTree* m_outputTree{nullptr};
+   ServiceHandle<ITHistSvc>  m_thistSvc;
+ 
+   double getDerivation(const EventContext& ctx, Acts::BoundTrackParameters& fitParameters, Amg::Transform3D trans1, Amg::Vector2D loc_pos, int ia, int side , Amg::Transform3D trans2, int global)const ;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
+index 232e35e4..23391cfe 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
+@@ -5,6 +5,8 @@
+ #include "Identifier/Identifier.h"
+ #include "TrackerIdentifier/FaserSCT_ID.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
++#include "TruthExtrapolationHelpers.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ #include "GeoPrimitives/GeoPrimitives.h"
+ 
+ #include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+@@ -46,6 +48,7 @@ StatusCode RootSeedWriterTool::initialize() {
+   ATH_CHECK(m_fiducialParticleTool.retrieve());
+ 
+   if (!m_noDiagnostics) {
++    ATH_CHECK(m_extrapolationTool.retrieve());
+     std::string filePath = m_filePath;
+     std::string treeName = m_treeName;
+     m_outputFile = TFile::Open(filePath.c_str(), "RECREATE");
+@@ -230,7 +233,7 @@ StatusCode RootSeedWriterTool::initialize() {
+   return StatusCode::SUCCESS;
+ }
+ StatusCode RootSeedWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -240,6 +243,10 @@ StatusCode RootSeedWriterTool::finalize() {
+ 
+ 
+ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, const double &targetZPosition, const Acts::BoundSquareMatrix& cov, const std::vector<CircleFitTrackSeedTool::Seed> &seeds, const std::vector<const Tracker::FaserSCT_Cluster*>& clusters, bool isMC, bool backward) const {
++  if (m_outputFile == nullptr || m_outputTree == nullptr) {
++    return StatusCode::SUCCESS;
++  }
++
+   EventContext ctx = Gaudi::Hive::currentContext();
+ 
+   std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
+@@ -248,15 +255,15 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+   if (isMC) {
+     
+     //get simulated hits
+-    SG::ReadHandle<FaserSiHitCollection> siHitCollection(m_siHitCollectionKey);
+-    if (!siHitCollection.isValid()) {
++    SG::ReadHandle<FaserSiHitCollection> siHitCollection(m_siHitCollectionKey, ctx);
++    if (siHitCollection.isValid()) {
++      // create map
++      for (const FaserSiHit &hit : *siHitCollection) {
++        hitCountMap[hit.trackNumber()].push_back(hit);
++      }
++    } else {
+       ATH_MSG_WARNING("FaserSiHitCollection not valid.");
+     }
+-  
+-    // create map
+-    for(const FaserSiHit &hit : *siHitCollection){
+-      hitCountMap[hit.trackNumber()].push_back(hit);
+-    }
+     
+     //get truthParticle information
+     SG::ReadHandle<TrackerSimDataCollection> simDataHandle {m_simDataCollectionKey, ctx};
+@@ -293,7 +300,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+ 	      int stationID = hit.getStation();
+           int layerID = hit.getPlane();
+ 	      if (layerID < 0 || layerID >= 3) {
+-              std::cerr << "Invalid layerID: " << layerID << std::endl;
++              ATH_MSG_WARNING("Invalid layerID: " << layerID);
+               continue;
+           }
+           switch (stationID) {
+@@ -311,7 +318,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+ 	        st3[layerID]++;
+                 break;
+             default:
+-                std::cerr << "Unexpected stationID: " << stationID << std::endl;
++                ATH_MSG_WARNING("Unexpected stationID: " << stationID);
+                 break;
+           }         
+ 	}
+@@ -472,72 +479,69 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+   //std::map<uint64_t,unsigned int> clusterIdentify;
+   std::map<uint64_t,std::vector<const Tracker::FaserSCT_Cluster*>> clusterIdentify;
+ 
+-  for(size_t iCluster =0; iCluster<clusters.size(); iCluster++){
+-    
+-    const auto* cluster = clusters.at(iCluster);
+-
+-    //classify the clusters
+-    std::vector<ParticleHitCount> clusterParticleHitCounts;
+-    identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-    for(const auto& [clusterId,counts] : clusterParticleHitCounts){
+-      if(counts>1) {
+-        throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++  if (isMC && simData != nullptr) {
++    for (size_t iCluster = 0; iCluster < clusters.size(); iCluster++) {
++      const auto* cluster = clusters.at(iCluster);
++
++      // classify the clusters
++      std::vector<ParticleHitCount> clusterParticleHitCounts;
++      identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++      for (const auto& [clusterId, counts] : clusterParticleHitCounts) {
++        if (counts > 1) {
++          ATH_MSG_WARNING("More than one hit (" << counts << ") from particle "
++                          << clusterId << " contributing to cluster " << iCluster);
++        }
+       }
+-    }
+ 
+-    if (!clusterParticleHitCounts.empty()) {
+-      
+-      //store all particles matching this cluster.
+-      for(const auto& particle : clusterParticleHitCounts){
+-        uint64_t particleId = particle.particleId;
+-        clusterIdentify[particleId].push_back(cluster);
++      if (!clusterParticleHitCounts.empty()) {
++        // store all particles matching this cluster.
++        for (const auto& particle : clusterParticleHitCounts) {
++          uint64_t particleId = particle.particleId;
++          clusterIdentify[particleId].push_back(cluster);
++        }
+       }
+     }
+-  }
+-  
+-  
+-  //get the clusters counts corresponding to particle.
+-    if(not clusterIdentify.empty()){
+-      for(const auto&[particleId,clusterCounts] : clusterIdentify){
+-              
++
++    // get the clusters counts corresponding to particle.
++    if (not clusterIdentify.empty()) {
++      for (const auto& [particleId, clusterCounts] : clusterIdentify) {
+         m_clusterContributionParticleId.push_back(particleId);
+         m_clusterContributionParticleIsFiducial.push_back(static_cast<int>(m_fiducialParticleTool->isFiducial(particleId)));
+         m_clusterCounts.push_back(clusterCounts.size());
+-        
++
+         // store clusters used by per particle.
+         int nClusters_st0[3] = {0};
+         int nClusters_st1[3] = {0};
+         int nClusters_st2[3] = {0};
+         int nClusters_st3[3] = {0};
+-        for(const auto& cluster : clusterCounts){
+-          
++        for (const auto& cluster : clusterCounts) {
+           Identifier id = cluster->detectorElement()->identify();
+           int stationID = m_idHelper->station(id);
+           int layerID = m_idHelper->layer(id);
+ 
+           if (layerID < 0 || layerID >= 3) {
+-              std::cerr << "Invalid layerID: " << layerID << std::endl;
+-              continue;
++            ATH_MSG_WARNING("Invalid layerID: " << layerID);
++            continue;
+           }
+           switch (stationID) {
+             case 0:
+-                nClusters_st0[layerID]++;
+-                break;
++              nClusters_st0[layerID]++;
++              break;
+             case 1:
+-                nClusters_st1[layerID]++;
+-                break;
++              nClusters_st1[layerID]++;
++              break;
+             case 2:
+-                nClusters_st2[layerID]++;
+-                break;
++              nClusters_st2[layerID]++;
++              break;
+             case 3:
+-                nClusters_st3[layerID]++;
+-                break;
++              nClusters_st3[layerID]++;
++              break;
+             default:
+-                std::cerr << "Unexpected stationID: " << stationID << std::endl;
+-                break;
++              ATH_MSG_WARNING("Unexpected stationID: " << stationID);
++              break;
+           }
+         }
+-        
++
+         // get the clusters of per particle on different station/layer, the size of vector is the number of particles.
+         for (int i = 0; i < 3; ++i) {
+           m_nClusters_st0[i].push_back(nClusters_st0[i]);
+@@ -545,11 +549,11 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+           m_nClusters_st2[i].push_back(nClusters_st2[i]);
+           m_nClusters_st3[i].push_back(nClusters_st3[i]);
+         }
+-
+       }
+-    }else{
+-       ATH_MSG_WARNING("All the clusters did not match any particles.");
++    } else {
++      ATH_MSG_WARNING("All the clusters did not match any particles.");
+     }
++  }
+   
+  
+   //mark the seed
+@@ -641,7 +645,29 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+     float t_p = NaNfloat;
+     float t_pT = NaNfloat;
+ 
+-    if (isMC) {
++    // Always fill reconstructed seed parameters (both MC and data, and
++    // independently of whether truth extrapolation succeeds).
++    Acts::BoundTrackParameters boundParams = seed.get_params(targetZPosition, cov, backward);
++    auto params = boundParams.parameters();
++    track_loc0 = params[Acts::eBoundLoc0];
++    track_loc1 = params[Acts::eBoundLoc1];
++    track_phi = params[Acts::eBoundPhi];
++    track_theta = params[Acts::eBoundTheta];
++    track_QoverP = params[Acts::eBoundQOverP];
++    track_time = params[Acts::eBoundTime];
++    track_charge = boundParams.charge();
++
++    track_p = boundParams.momentum().norm();
++    track_vx = boundParams.position(geoContext).x();
++    track_vy = boundParams.position(geoContext).y();
++    track_vz = boundParams.position(geoContext).z();
++    track_px = boundParams.momentum().x();
++    track_py = boundParams.momentum().y();
++    track_pz = boundParams.momentum().z();
++    track_eta = eta(boundParams.momentum().normalized());
++    track_pT = track_p * perp(boundParams.momentum().normalized());
++
++    if (isMC && simData != nullptr) {
+       
+      // Get the majority truth particle to this seed
+       ATH_MSG_VERBOSE("get majority truth particle");
+@@ -659,7 +685,9 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+ 
+ 
+         //Get the purity of every seed
+-        t_truthHitRatio = nMajorityHits / seed.Measurements.size();
++        t_truthHitRatio = seed.Measurements.empty()
++            ? NaNfloat
++            : static_cast<float>(nMajorityHits / seed.Measurements.size());
+         
+ 
+         // Find the truth particle via the barcode
+@@ -679,29 +707,6 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+           //   = extrapolateToReferenceSurface(ctx, particle, targetZPosition, majorityParticleId, backward);
+ 
+           if (truthParameters) {
+-	          
+-            Acts::BoundTrackParameters  boundParams = seed.get_params(targetZPosition, cov, backward);
+-            auto params = boundParams.parameters();
+-            track_loc0  = params[Acts::eBoundLoc0];
+-            track_loc1 =  params[Acts::eBoundLoc1];
+-            track_phi =  params[Acts::eBoundPhi];
+-            track_theta = params[Acts::eBoundTheta];
+-            track_QoverP = params[Acts::eBoundQOverP];
+-            track_time = params[Acts::eBoundTime];
+-            track_charge = boundParams.charge();
+-
+-            track_p = boundParams.momentum().norm();
+-            track_vx = boundParams.position(geoContext).x();
+-            track_vy = boundParams.position(geoContext).y();
+-            track_vz = boundParams.position(geoContext).z();
+-            track_px = boundParams.momentum().x();
+-            track_py = boundParams.momentum().y();
+-            track_pz = boundParams.momentum().z();
+-            track_eta = eta(boundParams.momentum().normalized());
+-            track_pT = track_p * perp(boundParams.momentum().normalized());
+-
+-
+-
+             auto truthParams = truthParameters->parameters();
+             t_loc0 = truthParams[Acts::eBoundLoc0];
+             t_loc1 = truthParams[Acts::eBoundLoc1];
+@@ -720,7 +725,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+             t_pz = truthParameters->momentum().z();
+             t_eta = eta(truthParameters->momentum().normalized());
+             t_pT = t_p * perp(truthParameters->momentum().normalized());
+-	  }
++          }
+         
+         }
+ 	else {
+@@ -903,6 +908,8 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+   m_t_px.clear();
+   m_t_py.clear();
+   m_t_pz.clear();
++  m_t_p.clear();
++  m_t_pT.clear();
+   m_t_eta.clear();
+ 
+   return StatusCode::SUCCESS;  
+@@ -910,38 +917,13 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+ 
+ std::optional<const Acts::BoundTrackParameters> RootSeedWriterTool::extrapolateToReferenceSurface(
+     const EventContext& ctx, const HepMC::GenParticle* particle, double targetZ) const {
+-  const HepMC::FourVector &vertex = particle->production_vertex()->position();
+-  const HepMC::FourVector &momentum = particle->momentum();
+-
+-  // The coordinate system of the Acts::PlaneSurface is defined as
+-  // T = Z = normal, U = X x T = -Y, V = T x U = x
+-  auto startSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3(0, 0, vertex.z()), Acts::Vector3(0, 0, 1));
+-  auto targetSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3(0, 0, targetZ), Acts::Vector3(0, 0, -1));
+-
+-  Acts::GeometryContext gctx;
+-  Acts::Vector3 p3(vertex.x(),vertex.y(),vertex.z());
+-  auto lpResult = startSurface->globalToLocal(gctx, p3);
+-  if (not lpResult.ok()) {
+-    throw std::runtime_error("globalToLocal transformation failed. This should not happen");
+-  }
+-  auto lPosition = lpResult.value();
+-
+-  Acts::BoundVector params = Acts::BoundVector::Zero();
+-  params[Acts::eBoundLoc0] = lPosition.x();
+-  params[Acts::eBoundLoc1] = lPosition.y();
+-  params[Acts::eBoundPhi] = momentum.phi();
+-  params[Acts::eBoundTheta] = momentum.theta();
+-  // FIXME get charge of HepMC::GenParticle, the following does not work, e.g. for pions
+-  double charge = particle->pdg_id() > 0 ? -1 : 1;
+-  double MeV2GeV = 1e-3;
+-  params[Acts::eBoundQOverP] = charge / (momentum.rho() * MeV2GeV);
+-  params[Acts::eBoundTime] = vertex.t();
+-  Acts::BoundTrackParameters startParameters(std::move(startSurface), params,  std::nullopt, Acts::ParticleHypothesis::muon());
+-  std::optional<const Acts::BoundTrackParameters> targetParameters =
+-      m_extrapolationTool->propagate(ctx, startParameters, *targetSurface);
+-  return targetParameters;
++  const auto* trackingGeometryTool = m_extrapolationTool->trackingGeometryTool();
++  const Acts::GeometryContext gctx =
++      (trackingGeometryTool != nullptr)
++          ? trackingGeometryTool->getGeometryContext(ctx).context()
++          : Acts::GeometryContext{};
++  return FaserActsKalman::extrapolateTruthToReferenceSurface(
++      ctx, gctx, *m_extrapolationTool, particle, targetZ);
+ }
+ 
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
+index 72cef484..443e9f6c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
+@@ -66,8 +66,8 @@ private:
+   Gaudi::Property<bool> m_mc {this, "MC", false};
+ 
+   const FaserSCT_ID* m_idHelper {nullptr}; 
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  TFile* m_outputFile {nullptr};
++  TTree* m_outputTree {nullptr};
+ 
+   mutable std::vector<int> m_truth_pdg;
+   mutable std::vector<uint64_t> m_truth_barcode;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+index 784e4370..59aab306 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+@@ -17,10 +17,13 @@
+ #include "GeoPrimitives/CLHEPtoEigenConverter.h"
+ #include "TrackerReadoutGeometry/SiDetectorElement.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
++#include "TrackingTruthUtils/TruthPDGHelpers.h"
++#include "TruthExtrapolationHelpers.h"
+ #include "HepMC3/GenParticle.h"
+ #include "HepMC3/GenVertex.h"
+ #include <TFile.h>
+ #include <TTree.h>
++#include <cmath>
+ 
+ /// NaN values for TTree variables
+ constexpr float NaNfloat = std::numeric_limits<float>::quiet_NaN();
+@@ -47,6 +50,7 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_detMgr, "SCT"));
+  
+   if (!m_noDiagnostics) {
++    ATH_CHECK(m_extrapolationTool.retrieve());
+     std::string filePath = m_filePath;
+     std::string treeName = m_treeName;
+     m_outputFile = TFile::Open(filePath.c_str(), "RECREATE");
+@@ -61,8 +65,6 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
+       return StatusCode::FAILURE;
+     }
+ 
+-    m_outputTree = new TTree("tree", "tree");
+-
+     m_outputTree->Branch("event_nr", &m_eventNr);
+     m_outputTree->Branch("track_nr", &m_trackNr); 
+ 
+@@ -171,7 +173,7 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
+ 
+ 
+ StatusCode RootTrajectorySummaryWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -183,6 +185,10 @@ StatusCode RootTrajectorySummaryWriterTool::finalize() {
+ StatusCode RootTrajectorySummaryWriterTool::write(
+     const Acts::GeometryContext& geoContext, const FaserActsTrackContainer& tracks, const std::vector<Measurement>& measurements,
+     bool isMC) const {
++  if (m_outputFile == nullptr || m_outputTree == nullptr) {
++    return StatusCode::SUCCESS;
++  }
++
+   EventContext ctx = Gaudi::Hive::currentContext();
+ 
+   std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
+@@ -270,10 +276,13 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+         const auto& sl = measurement.sourceLink().template get<IndexSourceLink>();
+         const auto& cluster = sl.hit(); 
+         std::vector<ParticleHitCount> clusterParticleHitCounts;
+-        identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-        for(const auto& [trackId, counts] : clusterParticleHitCounts){
+-          if(counts>1) {
+-            throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++        if (isMC && simData != nullptr) {
++          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++          for (const auto& [trackId, counts] : clusterParticleHitCounts) {
++            if (counts > 1) {
++              ATH_MSG_WARNING("More than one hit (" << counts << ") from particle "
++                              << trackId << " contributing to cluster " << sl.index());
++            }
+           }
+         }
+         const auto& geoId = sl.geometryId();
+@@ -393,7 +402,7 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+     // Initialize the truth particle info
+     uint64_t majorityParticleId = NaNint;
+     unsigned int nMajorityHits = NaNint;
+-    float t_charge = NaNint;
++    float t_charge = NaNfloat;
+     float t_time = NaNfloat;
+     float t_vx = NaNfloat;
+     float t_vy = NaNfloat;
+@@ -418,7 +427,7 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+       fittedParametersZPosition =  pSurface->center(geoContext).z();
+     }
+ 
+-    if (isMC) {
++    if (isMC && simData != nullptr) {
+       // For each particle within a track, how many hits did it contribute
+       std::vector<ParticleHitCount> particleHitCounts;
+ 
+@@ -447,43 +456,39 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+           // extrapolate parameters from vertex to reference surface at fitted parameters position.
+           std::optional<const Acts::BoundTrackParameters> truthParameters
+               = extrapolateToReferenceSurface(ctx, particle, fittedParametersZPosition);
+-          if (!truthParameters) {
+-            continue;
+-          }
+-          // Get the truth particle info at vertex
+-          // const HepMC::GenVertex* vertex = particle->production_vertex();
+-          Acts::Vector3 v;
+-          t_p = truthParameters->momentum().norm();
+-          t_charge = truthParameters->charge();
+-          t_time = truthParameters->time();
+-          t_vx = truthParameters->position(geoContext).x();
+-          t_vy = truthParameters->position(geoContext).y();
+-          t_vz = truthParameters->position(geoContext).z();
+-          t_px = truthParameters->momentum().x();
+-          t_py = truthParameters->momentum().y();
+-          t_pz = truthParameters->momentum().z();
+-          t_theta = theta(truthParameters->momentum().normalized());
+-          t_phi = phi(truthParameters->momentum().normalized());
+-          t_eta = eta(truthParameters->momentum().normalized());
+-          t_pT = t_p * perp(truthParameters->momentum().normalized());
+-
+-          auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
+-          auto position = Acts::Vector3 (t_vx, t_vy, t_vz);
+-   
+-          if (pSurface != nullptr) {
+-            auto position = truthParameters->position(geoContext);
+-
+-            // get the truth parameter at the target surface (same as the fitted track parameters)
+-            auto lpResult = pSurface->globalToLocal(geoContext, position,
+-                                                    unitDirection);
+-            if (lpResult.ok()) {
+-              t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
+-              t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
+-            } else {
+-              ATH_MSG_ERROR("Global to local transformation did not succeed.");
++          if (truthParameters) {
++            t_p = truthParameters->momentum().norm();
++            t_charge = truthParameters->charge();
++            t_time = truthParameters->time();
++            t_vx = truthParameters->position(geoContext).x();
++            t_vy = truthParameters->position(geoContext).y();
++            t_vz = truthParameters->position(geoContext).z();
++            t_px = truthParameters->momentum().x();
++            t_py = truthParameters->momentum().y();
++            t_pz = truthParameters->momentum().z();
++            t_theta = theta(truthParameters->momentum().normalized());
++            t_phi = phi(truthParameters->momentum().normalized());
++            t_eta = eta(truthParameters->momentum().normalized());
++            t_pT = t_p * perp(truthParameters->momentum().normalized());
++
++            auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
++            if (pSurface != nullptr) {
++              auto position = truthParameters->position(geoContext);
++
++              // get the truth parameter at the target surface (same as the fitted track parameters)
++              auto lpResult = pSurface->globalToLocal(geoContext, position,
++                                                      unitDirection);
++              if (lpResult.ok()) {
++                t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
++                t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
++              } else {
++                ATH_MSG_ERROR("Global to local transformation did not succeed.");
++              }
+             }
++          } else {
++            ATH_MSG_WARNING("Truth extrapolation failed for particle barcode = "
++                            << majorityParticleId << " on track " << track.index());
+           }
+-
+         } else {
+           ATH_MSG_WARNING("Truth particle with barcode = " << majorityParticleId << " not found in the input collection!");
+         }
+@@ -523,22 +528,30 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+     float surfaceZ = NaNfloat; 
+     bool hasFittedParams = track.hasReferenceSurface();
+     if (hasFittedParams) {
+-      const auto& parameter = track.parameters(); 
++      const auto& parameter = track.parameters();
++      const auto& covariance = track.covariance();
+       for (unsigned int i = 0; i < Acts::eBoundSize; ++i) {
+         param[i] = parameter[i];
++        error[i] = FaserActsKalman::safeError(covariance(i, i));
+       }
+ 
+-      res = {param[Acts::eBoundLoc0] - t_loc0,
+-             param[Acts::eBoundLoc1] - t_loc1,
+-             param[Acts::eBoundPhi] - t_phi,
+-             param[Acts::eBoundTheta] - t_theta,
+-             param[Acts::eBoundQOverP] - t_charge / t_p,
+-             param[Acts::eBoundTime] - t_time};
+-
+-      const auto& covariance = track.covariance(); 
+-      for (unsigned int i = 0; i < Acts::eBoundSize; ++i) {
+-        error[i] = std::sqrt(covariance(i, i));
+-        pull[i] = res[i] / error[i];
++      if (isMC) {
++        const double truthQop =
++            (std::isfinite(t_p) && t_p > 0.0 && std::isfinite(t_charge))
++                ? (static_cast<double>(t_charge) / static_cast<double>(t_p))
++                : std::numeric_limits<double>::quiet_NaN();
++        const std::array<double, Acts::eBoundSize> resDouble = {
++            parameter[Acts::eBoundLoc0] - static_cast<double>(t_loc0),
++            parameter[Acts::eBoundLoc1] - static_cast<double>(t_loc1),
++            FaserActsKalman::periodicPhiDiff<double>(
++                parameter[Acts::eBoundPhi], static_cast<double>(t_phi)),
++            parameter[Acts::eBoundTheta] - static_cast<double>(t_theta),
++            parameter[Acts::eBoundQOverP] - truthQop,
++            parameter[Acts::eBoundTime] - static_cast<double>(t_time)};
++        for (unsigned int i = 0; i < Acts::eBoundSize; ++i) {
++          res[i] = FaserActsKalman::safeFloat(resDouble[i]);
++          pull[i] = FaserActsKalman::safePull(resDouble[i], covariance(i, i));
++        }
+       }
+       auto surface = &(track.referenceSurface()); 
+       auto center = surface->center(geoContext);
+@@ -692,27 +705,7 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+ 
+ std::optional<const Acts::BoundTrackParameters> RootTrajectorySummaryWriterTool::extrapolateToReferenceSurface(
+     const EventContext& ctx, const HepMC::GenParticle* particle, double targetZ) const {
+-  const HepMC::FourVector &vertex = particle->production_vertex()->position();
+-  const HepMC::FourVector &momentum = particle->momentum();
+-
+-  // The coordinate system of the Acts::PlaneSurface is defined as
+-  // T = Z = normal, U = X x T = -Y, V = T x U = x
+-  auto startSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3(0, 0, vertex.z()), Acts::Vector3(0, 0, 1));
+-  auto targetSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3(0, 0, targetZ), Acts::Vector3(0, 0, -1));
+-  Acts::BoundVector params = Acts::BoundVector::Zero();
+-  params[Acts::eBoundLoc0] = -vertex.y();
+-  params[Acts::eBoundLoc1] = vertex.x();
+-  params[Acts::eBoundPhi] = momentum.phi();
+-  params[Acts::eBoundTheta] = momentum.theta();
+-  // FIXME get charge of HepMC::GenParticle, the following does not work, e.g. for pions
+-  double charge = particle->pdg_id() > 0 ? -1 : 1;
+-  double MeV2GeV = 1e-3;
+-  params[Acts::eBoundQOverP] = charge / (momentum.rho() * MeV2GeV);
+-  params[Acts::eBoundTime] = vertex.t();
+-  Acts::BoundTrackParameters startParameters(std::move(startSurface), params,  std::nullopt, Acts::ParticleHypothesis::pion());
+-  std::optional<const Acts::BoundTrackParameters> targetParameters =
+-      m_extrapolationTool->propagate(ctx, startParameters, *targetSurface);
+-  return targetParameters;
++  return FaserActsKalman::extrapolateTruthToReferenceSurface(
++      ctx, m_trackingGeometryTool->getGeometryContext(ctx).context(),
++      *m_extrapolationTool, particle, targetZ);
+ }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
+index 35788ca4..52942824 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
+@@ -57,8 +57,8 @@ private:
+ 
+   const double m_MeV2GeV = 0.001;
+ 
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  TFile* m_outputFile {nullptr};
++  TTree* m_outputTree {nullptr};
+   mutable uint32_t m_eventNr{0};         ///< The event number
+ 
+   // The size of the vectors are the number of SiHit
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/TruthExtrapolationHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/TruthExtrapolationHelpers.h
+new file mode 100644
+index 00000000..1a6a39e1
+--- /dev/null
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/TruthExtrapolationHelpers.h
+@@ -0,0 +1,127 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++#ifndef FASERACTSKALMANFILTER_TRUTHEXTRAPOLATIONHELPERS_H
++#define FASERACTSKALMANFILTER_TRUTHEXTRAPOLATIONHELPERS_H
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/TrackParameters.hpp"
++#include "Acts/Geometry/GeometryContext.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Surfaces/Surface.hpp"
++#include "Acts/Utilities/Helpers.hpp"
++
++#include "AtlasHepMC/GenParticle.h"
++#include "AtlasHepMC/GenVertex.h"
++#include "AtlasHepMC/SimpleVector.h"
++#include "FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h"
++#include "GaudiKernel/EventContext.h"
++#include "TrackingTruthUtils/TruthPDGHelpers.h"
++
++#include <cmath>
++#include <optional>
++#include <utility>
++
++namespace FaserActsKalman {
++
++/// Navigation direction from startPos with momentum startMom toward a plane
++/// through planeCenter with unit normal planeNormal.
++inline Acts::Direction signedPlaneNavigationDirection(
++    const Acts::Vector3& startPos,
++    const Acts::Vector3& startMom,
++    const Acts::Vector3& planeCenter,
++    const Acts::Vector3& planeNormal) noexcept {
++  const double delta = (planeCenter - startPos).dot(planeNormal);
++  const double proj = startMom.dot(planeNormal);
++  return (delta * proj < 0.0) ? Acts::Direction::Backward
++                              : Acts::Direction::Forward;
++}
++
++/// Extrapolate a charged HepMC truth particle from its production vertex to a
++/// transverse reference plane at z = targetZ.
++///
++/// Returns std::nullopt if the particle is null, lacks a production vertex, is
++/// neutral/zero-momentum/non-finite, fails local projection, fails
++/// extrapolation, or produces non-finite bound parameters/covariance.
++inline std::optional<const Acts::BoundTrackParameters>
++extrapolateTruthToReferenceSurface(
++    const EventContext& ctx,
++    const Acts::GeometryContext& gctx,
++    const IFaserActsExtrapolationTool& extrapolationTool,
++    const HepMC::GenParticle* particle,
++    double targetZ) {
++  if (particle == nullptr || particle->production_vertex() == nullptr ||
++      !std::isfinite(targetZ)) {
++    return std::nullopt;
++  }
++
++  const double charge = pdgToCharge(particle->pdg_id());
++  const HepMC::FourVector& momentum = particle->momentum();
++  const Acts::Vector3 mom(momentum.x(), momentum.y(), momentum.z());
++  const double pMagMeV = mom.norm();
++  if (charge == 0.0 || !mom.allFinite() || !std::isfinite(pMagMeV) ||
++      !(pMagMeV > 0.0)) {
++    return std::nullopt;
++  }
++
++  const HepMC::FourVector& vertex = particle->production_vertex()->position();
++  const Acts::Vector3 pos(vertex.x(), vertex.y(), vertex.z());
++  if (!pos.allFinite() || !std::isfinite(vertex.t())) {
++    return std::nullopt;
++  }
++
++  auto startSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
++      Acts::Vector3(0.0, 0.0, pos.z()), Acts::Vector3::UnitZ());
++  auto targetSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
++      Acts::Vector3(0.0, 0.0, targetZ), -Acts::Vector3::UnitZ());
++
++  const Acts::Vector3 dir = mom / pMagMeV;
++  auto lpResult = startSurface->globalToLocal(gctx, pos, dir);
++  if (!lpResult.ok() || !lpResult.value().allFinite()) {
++    return std::nullopt;
++  }
++  const Acts::Vector2& localPos = lpResult.value();
++
++  // Bound parameters in ACTS native units (mm, rad, GeV^-1, c*t [mm]).
++  // HepMC momentum is in MeV (Acts::UnitConstants::MeV == 1e-3) and
++  // vertex.t() is in c*t [mm].
++  Acts::BoundVector params = Acts::BoundVector::Zero();
++  params[Acts::eBoundLoc0] = localPos.x();
++  params[Acts::eBoundLoc1] = localPos.y();
++  params[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dir);
++  params[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dir);
++  params[Acts::eBoundQOverP] = charge / (pMagMeV * Acts::UnitConstants::MeV);
++  params[Acts::eBoundTime] = vertex.t();
++  if (!params.allFinite()) {
++    return std::nullopt;
++  }
++
++  Acts::BoundTrackParameters startParameters(
++      std::move(startSurface), params, std::nullopt,
++      actsParticleHypothesis(particle->pdg_id()));
++
++  const Acts::Vector3 targetCenter(0.0, 0.0, targetZ);
++  const Acts::Direction navDir = signedPlaneNavigationDirection(
++      pos, mom, targetCenter, Acts::Vector3::UnitZ());
++
++  auto extrapolated =
++      extrapolationTool.propagate(ctx, startParameters, *targetSurface, navDir);
++  if (!extrapolated.has_value() || !extrapolated->parameters().allFinite()) {
++    return std::nullopt;
++  }
++  const double qop = extrapolated->parameters()[Acts::eBoundQOverP];
++  if (!(std::abs(qop) > 0.0) || !std::isfinite(1.0 / qop) ||
++      !extrapolated->momentum().allFinite()) {
++    return std::nullopt;
++  }
++  if (extrapolated->covariance().has_value() &&
++      !extrapolated->covariance()->allFinite()) {
++    return std::nullopt;
++  }
++  return extrapolated;
++}
++
++}  // namespace FaserActsKalman
++
++#endif  // FASERACTSKALMANFILTER_TRUTHEXTRAPOLATIONHELPERS_H
+diff --git a/Tracking/Acts/RootWriterTools/CMakeLists.txt b/Tracking/Acts/RootWriterTools/CMakeLists.txt
+index 8bc9a1cb..774870a4 100644
+--- a/Tracking/Acts/RootWriterTools/CMakeLists.txt
++++ b/Tracking/Acts/RootWriterTools/CMakeLists.txt
+@@ -1,5 +1,7 @@
+ atlas_subdir(RootWriterTools)
+ 
++find_package( Acts COMPONENTS Core )
++
+ atlas_add_library(PlotUtils
+     plotUtils/*.cxx
+     PUBLIC_HEADERS PlotUtils
+@@ -36,6 +38,16 @@ atlas_add_library(RootWriterToolsLib
+ 
+ atlas_add_component(RootWriterTools
+     src/components/*.cxx
+-    LINK_LIBRARIES 
++    LINK_LIBRARIES
++        RootWriterToolsLib
++)
++
++atlas_add_test( RootTrajectoryStatesWriter_test
++    SOURCES test/RootTrajectoryStatesWriter_test.cxx
++    LINK_LIBRARIES
+         RootWriterToolsLib
++        TrackingTruthUtilsLib
++        ActsInteropLib
++        ActsCore
++    POST_EXEC_SCRIPT nopost.sh
+ )
+\ No newline at end of file
+diff --git a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
+index 1dd52595..66f4690b 100644
+--- a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
++++ b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
+@@ -50,8 +50,8 @@ private:
+   Gaudi::Property<std::string> m_filePath {this, "FilePath", "track_states_ckf.root", "Output root file"};
+   Gaudi::Property<std::string> m_treeName {this, "TreeName", "tree", "Tree name"};
+   Gaudi::Property<bool> m_mc {this, "MC", false};
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  TFile* m_outputFile {nullptr};
++  TTree* m_outputTree {nullptr};
+ 
+   enum ParameterType { ePredicted, eFiltered, eSmoothed, eUnbiased, eSize };
+ 
+diff --git a/Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h b/Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h
+new file mode 100644
+index 00000000..2db28a3e
+--- /dev/null
++++ b/Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h
+@@ -0,0 +1,51 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++#ifndef ROOTWRITERTOOLS_TRAJECTORYSTATEHELPERS_H
++#define ROOTWRITERTOOLS_TRAJECTORYSTATEHELPERS_H
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/EventData/VectorMultiTrajectory.hpp"
++
++#include <array>
++#include <limits>
++#include <optional>
++#include <utility>
++
++namespace FaserActsKalman {
++
++struct TrajectoryStateTruth {
++  double loc0{std::numeric_limits<double>::quiet_NaN()};
++  double loc1{std::numeric_limits<double>::quiet_NaN()};
++  double phi{std::numeric_limits<double>::quiet_NaN()};
++  double theta{std::numeric_limits<double>::quiet_NaN()};
++  double qopMeV{std::numeric_limits<double>::quiet_NaN()};
++  double time{std::numeric_limits<double>::quiet_NaN()};
++};
++
++struct TrajectoryStateDiagnostics {
++  std::array<float, Acts::eBoundSize> err{};
++  std::array<float, Acts::eBoundSize> res{};
++  std::array<float, Acts::eBoundSize> pull{};
++};
++
++/// Truth q/p in legacy MeV^-1 units (for t_eQOP branch compatibility).
++double computeTruthQopMeV(int pdgId, double momentumMeV) noexcept;
++
++/// Extract bound parameters and covariance for state type:
++///   0 = ePredicted, 1 = eFiltered, 2 = eSmoothed, 3 = eUnbiased.
++std::optional<std::pair<Acts::BoundVector, Acts::BoundMatrix>>
++extractTrajectoryStateParameters(
++    const Acts::VectorMultiTrajectory::ConstTrackStateProxy& state,
++    unsigned int paramType);
++
++/// Compute per-state errors, residuals, and pulls in native ACTS units
++/// (mm, mm, rad, rad, GeV^-1, c*t [mm]).
++TrajectoryStateDiagnostics computeTrajectoryStateDiagnostics(
++    const Acts::BoundVector& parameters,
++    const Acts::BoundMatrix& covariance,
++    const TrajectoryStateTruth& truth,
++    bool isMC) noexcept;
++
++}  // namespace FaserActsKalman
++
++#endif  // ROOTWRITERTOOLS_TRAJECTORYSTATEHELPERS_H
+diff --git a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+index f1addacc..3ed1565a 100644
+--- a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
++++ b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+@@ -5,8 +5,10 @@
+ #include "GeoPrimitives/GeoPrimitives.h"
+ 
+ #include "RootWriterTools/RootTrajectoryStatesWriterTool.h"
++#include "RootWriterTools/TrajectoryStateHelpers.h"
+ 
+ #include "TrackerPrepRawData/FaserSCT_Cluster.h"
++#include "Acts/Definitions/Units.hpp"
+ #include "Acts/EventData/MultiTrajectory.hpp"
+ #include "Acts/EventData/MultiTrajectoryHelpers.hpp"
+ #include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+@@ -17,16 +19,137 @@
+ #include "GeoPrimitives/CLHEPtoEigenConverter.h"
+ #include "TrackerReadoutGeometry/SiDetectorElement.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
++#include "TrackingTruthUtils/TruthPDGHelpers.h"
++#include <Eigen/Cholesky>
+ #include <TFile.h>
+ #include <TTree.h>
+-
+-//constexpr float nan = std::numeric_limits<float>::quiet_NaN();
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <optional>
++#include <utility>
+ 
+ using Acts::VectorHelpers::eta;
+ using Acts::VectorHelpers::perp;
+ using Acts::VectorHelpers::phi;
+ using Acts::VectorHelpers::theta;
+ 
++namespace FaserActsKalman {
++
++double computeTruthQopMeV(int pdgId, double momentumMeV) noexcept {
++  if (!std::isfinite(momentumMeV) || !(momentumMeV > 0.0)) {
++    return std::numeric_limits<double>::quiet_NaN();
++  }
++  return pdgToCharge(pdgId) / momentumMeV;
++}
++
++/// Extract bound parameters and covariance for state type:
++///   0 = ePredicted, 1 = eFiltered, 2 = eSmoothed, 3 = eUnbiased.
++/// For eUnbiased, removes this measurement from the smoothed state via
++/// Eq. (12a)-(12c) of NIMA 262, 444 (1987), enforcing SPD on the smoothed
++/// residual covariance R_s = V - H C_smt H^T via Eigen::LDLT.
++std::optional<std::pair<Acts::BoundVector, Acts::BoundMatrix>>
++extractTrajectoryStateParameters(
++    const Acts::VectorMultiTrajectory::ConstTrackStateProxy& state,
++    unsigned int paramType) {
++  if (paramType == 0u && state.hasPredicted()) {
++    return std::make_pair(Acts::BoundVector(state.predicted()),
++                          Acts::BoundMatrix(state.predictedCovariance()));
++  }
++  if (paramType == 1u && state.hasFiltered()) {
++    return std::make_pair(Acts::BoundVector(state.filtered()),
++                          Acts::BoundMatrix(state.filteredCovariance()));
++  }
++  if (paramType == 2u && state.hasSmoothed()) {
++    return std::make_pair(Acts::BoundVector(state.smoothed()),
++                          Acts::BoundMatrix(state.smoothedCovariance()));
++  }
++  if (paramType == 3u && state.hasSmoothed() && state.hasProjector() &&
++      state.hasCalibrated() && state.calibratedSize() > 0) {
++    const Acts::BoundVector smt(state.smoothed());
++    const Acts::BoundMatrix smtCov(state.smoothedCovariance());
++    const Eigen::VectorXd m = state.effectiveCalibrated();
++    const Eigen::MatrixXd H = state.effectiveProjector();
++    const Eigen::MatrixXd V = state.effectiveCalibratedCovariance();
++    if (!smt.allFinite() || !smtCov.allFinite() || !m.allFinite() ||
++        !H.allFinite() || !V.allFinite()) {
++      return std::nullopt;
++    }
++
++    const Eigen::MatrixXd hch = H * smtCov * H.transpose();
++    Eigen::MatrixXd resCov = V - hch;
++    resCov = 0.5 * (resCov + resCov.transpose());
++    const double scale = std::max(hch.norm(), V.norm());
++    if (!hch.allFinite() || !resCov.allFinite() ||
++        !std::isfinite(scale) || !(scale > 0.0)) {
++      return std::nullopt;
++    }
++
++    Eigen::LDLT<Eigen::MatrixXd> ldlt(resCov);
++    if (ldlt.info() != Eigen::Success || !ldlt.isPositive() ||
++        !ldlt.vectorD().allFinite() ||
++        !(ldlt.vectorD().minCoeff() > 1e-12 * scale)) {
++      return std::nullopt;
++    }
++
++    // Solve R_s * K_+^T = H * C_smt (exploiting symmetry of C_smt and R_s).
++    const Eigen::MatrixXd solved = ldlt.solve(H * smtCov);
++    if (!solved.allFinite()) {
++      return std::nullopt;
++    }
++    const Eigen::MatrixXd kPos = solved.transpose();
++    const Acts::BoundVector unbiasedParamsVec = smt - kPos * (m - H * smt);
++    Acts::BoundMatrix unbiasedParamsCov = smtCov + kPos * H * smtCov;
++    unbiasedParamsCov = 0.5 * (unbiasedParamsCov + unbiasedParamsCov.transpose());
++    if (!kPos.allFinite() || !unbiasedParamsVec.allFinite() ||
++        !unbiasedParamsCov.allFinite()) {
++      return std::nullopt;
++    }
++    return std::make_pair(unbiasedParamsVec, unbiasedParamsCov);
++  }
++  return std::nullopt;
++}
++
++TrajectoryStateDiagnostics computeTrajectoryStateDiagnostics(
++    const Acts::BoundVector& parameters,
++    const Acts::BoundMatrix& covariance,
++    const TrajectoryStateTruth& truth,
++    bool isMC) noexcept {
++  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
++  TrajectoryStateDiagnostics out{};
++  out.err.fill(nan);
++  out.res.fill(nan);
++  out.pull.fill(nan);
++
++  for (std::size_t i = 0; i < Acts::eBoundSize; ++i) {
++    out.err[i] = safeError(covariance(i, i));
++  }
++
++  if (!isMC) {
++    return out;
++  }
++
++  const double truthQopGeV = truthQopMeVToGeV(truth.qopMeV);
++  const double truthTimeNative = truth.time * Acts::UnitConstants::ns;
++
++  const std::array<double, Acts::eBoundSize> residuals = {
++      parameters[Acts::eBoundLoc0] - truth.loc0,
++      parameters[Acts::eBoundLoc1] - truth.loc1,
++      periodicPhiDiff<double>(parameters[Acts::eBoundPhi], truth.phi),
++      parameters[Acts::eBoundTheta] - truth.theta,
++      parameters[Acts::eBoundQOverP] - truthQopGeV,
++      parameters[Acts::eBoundTime] - truthTimeNative};
++
++  for (std::size_t i = 0; i < Acts::eBoundSize; ++i) {
++    out.res[i] = safeFloat(residuals[i]);
++    out.pull[i] = safePull(residuals[i], covariance(i, i));
++  }
++  return out;
++}
++
++}  // namespace FaserActsKalman
++
+ RootTrajectoryStatesWriterTool::RootTrajectoryStatesWriterTool(
+     const std::string& type, const std::string& name, const IInterface* parent)
+     : AthAlgTool(type, name, parent) {}
+@@ -53,8 +176,6 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+       return StatusCode::FAILURE;
+     }
+ 
+-    m_outputTree = new TTree("tree", "tree");
+-
+     m_outputTree->Branch("event_nr", &m_eventNr);
+     m_outputTree->Branch("track_nr", &m_trackNr);
+ 
+@@ -252,10 +373,6 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+     m_outputTree->Branch("eta_ubs", &m_eta[eUnbiased]);
+     m_outputTree->Branch("pT_ubs", &m_pT[eUnbiased]);
+     m_outputTree->Branch("rMax_ubs", &m_rMax[eUnbiased]);
+-    
+-
+-
+-    m_outputTree->Branch("chi2", &m_chi2);
+   }
+ 
+   return StatusCode::SUCCESS;
+@@ -263,7 +380,7 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+ 
+ 
+ StatusCode RootTrajectoryStatesWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -274,7 +391,7 @@ StatusCode RootTrajectoryStatesWriterTool::finalize() {
+ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gctx, const FaserActsTrackContainer& tracks, bool isMC) const {
+   float nan = std::numeric_limits<float>::quiet_NaN();
+ 
+-  if (m_outputFile == nullptr)
++  if (m_outputFile == nullptr || m_outputTree == nullptr)
+     return StatusCode::SUCCESS;
+ 
+   // Get the event number
+@@ -283,24 +400,23 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+ 
+   std::map<int, const HepMC::GenParticle*> particles {};
+   std::map<std::pair<int, Identifier>, std::vector<const FaserSiHit*>> siHitMap;
+-  std::map<std::pair<int, Identifier>, int> siHitMapSize;
+ 
+   std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
+ 
+   if (isMC) {
+     SG::ReadHandle<McEventCollection> mcEvents {m_mcEventCollectionKey, ctx};
+-        ATH_CHECK(mcEvents.isValid());
++    ATH_CHECK(mcEvents.isValid());
+     if (mcEvents->size() != 1) {
+       ATH_MSG_ERROR("There should be exactly one event in the McEventCollection.");
+       return StatusCode::FAILURE;
+     }
+     ATH_MSG_VERBOSE("Found " << mcEvents->front()->particles_size() << " particles.");
+     for (const auto& particle : mcEvents->front()->particles()) {
+-       particles[HepMC::barcode(particle)] = &(*particle);
++      particles[HepMC::barcode(particle)] = &(*particle);
+     }
+ 
+     SG::ReadHandle<TrackerSimDataCollection> simDataHandle {m_simDataCollectionKey, ctx};
+-        ATH_CHECK(simDataHandle.isValid());
++    ATH_CHECK(simDataHandle.isValid());
+     simData = std::make_shared<TrackerSimDataCollection>(*simDataHandle);
+ 
+     SG::ReadHandle<FaserSiHitCollection> siHitCollection {m_faserSiHitKey, ctx};
+@@ -309,12 +425,6 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+       int trackNumber = hit.trackNumber();
+       Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
+       siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
+-      siHitMapSize[std::make_pair(trackNumber, id)]++;
+-      //@TODO: how to handle multiple hits on one sensor 
+-      //if(siHitMapSize[std::make_pair(trackNumber, id)]>1){
+-      //  std::cout<<"siHitMapSize[std::make_pair(trackNumber, id)] = " << siHitMapSize[std::make_pair(trackNumber, id)] << std::endl;
+-      //  throw std::runtime_error("There are multiple hits on one sensor?");
+-      //}  
+     }
+   }
+ 
+@@ -331,50 +441,33 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+     m_NDF = track.nDoF();
+ 
+     // Get the majority truth particle to this track
+-    int barcode = std::numeric_limits<int>::quiet_NaN();
+-    // int truthQ = std::numeric_limits<int>::quiet_NaN();
+-    // float truthMomentum = nan;
+-    float truthLOC0 = nan;
+-    float truthLOC1 = nan;
+-    float truthPHI = nan;
+-    float truthTHETA = nan;
+-    float truthQOP = nan;
+-    float truthTIME = nan;
+-
+-
+-    if (isMC) {
+-      // truthQ = 1;
+-      // truthMomentum = 1;
+-      //@todo: this can break and the reasons needs to be understood 
++    int barcode = -9;
++    FaserActsKalman::TrajectoryStateTruth stateTruth{};
++
++    if (isMC && simData != nullptr) {
+       identifyContributingParticles(*simData, track, particleHitCounts);
+       if (not particleHitCounts.empty()) {
+-        // Get the barcode of the majority truth particle
+         barcode = particleHitCounts.front().particleId;
+-        // Find the truth particle via the barcode
+         auto ip = particles.find(barcode);
+         if (ip != particles.end()) {
+-          // const auto& particle = ip->second;
+           ATH_MSG_DEBUG("Find the truth particle with barcode = " << barcode);
+-          // Get the truth particle charge
+-          // FIXME find better way to access charge of simulated particle, this does not work for
+-          // pions which have a positive pdg code (211) and positive charge
+-          // truthQ = particle->pdg_id() > 0 ? -1 : 1;
+-          // truthMomentum = particle->momentum().rho() * m_MeV2GeV;
+         } else {
+           ATH_MSG_WARNING("Truth particle with barcode = " << barcode << " not found!");
+         }
+       }
+       m_majorityParticleId = barcode;
++    } else {
++      m_majorityParticleId = -9;
+     }
+ 
+     // Get the trackStates on the trajectory
+     m_nParams = {0, 0, 0, 0};
+-    double t_rMax=0, rMax_hit = 0;
+-    std::array<double,3> rMax_fit={0, 0, 0};
+- 
++    double t_rMax = 0, rMax_hit = 0;
++    std::array<double, eSize> rMax_fit = {0, 0, 0, 0};
++
+     for (const auto& state : track.trackStatesReversed()) {
+       const auto& surface = state.referenceSurface();
+- 
++
+       // we only fill the track states with non-outlier measurement
+       auto typeFlags = state.typeFlags();
+       if (not typeFlags.test(Acts::TrackStateFlag::MeasurementFlag)) {
+@@ -383,23 +476,21 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+ 
+       // get the truth hits corresponding to this trackState
+       IndexSourceLink sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
+-      const Tracker::FaserSCT_Cluster* cluster = sl.hit(); 
++      const Tracker::FaserSCT_Cluster* cluster = sl.hit();
+       Identifier id = cluster->identify();
+       Identifier waferId = m_idHelper->wafer_id(id);
+-      // if (siHitMap.count(std::make_pair(barcode, waferId)) == 0) {
+-      //   ATH_MSG_WARNING("no FaserSiHit for hit with id " << id << " from particle " << barcode);
+-      //   return true;
+-      // }
+-
+-      Acts::Vector3 truthUnitDir(0,0,0);
+-      Acts::Vector2 truthLocal(0,0); 
+-      Acts::Vector3 truthPos(0,0,0); 
+-      double truthP(0), meanTime(0), charge(0); 
+-      int nHits = siHitMap.count(std::make_pair(barcode, waferId)); 
++
++      Acts::Vector3 truthUnitDir(0, 0, 0);
++      Acts::Vector2 truthLocal(0, 0);
++      Acts::Vector3 truthPos(0, 0, 0);
++      double meanTime(0), truthQopMeVSum(0);
++      auto hitIt = siHitMap.find(std::make_pair(barcode, waferId));
++      const int nHits = (hitIt != siHitMap.end()) ? static_cast<int>(hitIt->second.size()) : 0;
+       m_t_nTruthHits.push_back(nHits);
+-      if (isMC && nHits != 0) {
+-        for(const auto& siHit:  siHitMap.find(std::make_pair(barcode, waferId))->second){ 
+-          //const FaserSiHit* siHit = siHitMap.find(std::make_pair(barcode, waferId))->second;
++      if (isMC && nHits > 0) {
++        int nLinkedHits = 0;
++        int nFiniteQopHits = 0;
++        for (const auto& siHit : hitIt->second) {
+           HepGeom::Point3D localStartPos = siHit->localStartPosition();
+           HepGeom::Point3D localEndPos = siHit->localEndPosition();
+           HepGeom::Point3D<double> localPos = 0.5 * (localEndPos + localStartPos);
+@@ -411,64 +502,77 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+               Amg::EigenTransformToCLHEP(element->transformHit()) * localEndPos;
+           auto globalPosition = 0.5 * (globalStartPosition + globalEndPosition);
+           auto globalDirection = globalEndPosition - globalStartPosition;
+-          truthUnitDir += Acts::Vector3(globalDirection.x(), globalDirection.y(), globalDirection.z()).normalized();
+-          truthPos += Acts::Vector3(globalPosition.x() , globalPosition.y(), globalPosition.z());
+-          if(siHit->particleLink()){ 
+-            truthP += siHit->particleLink()->momentum().rho();
+-            meanTime += siHit->meanTime(); 
+-            double pid = siHit->particleLink()->pid() ;   
+-            if (pid == 13 or pid == 11 or
+-                pid == -211 or pid == -2212) {
+-              charge += -1;
+-            } else if ( pid == -13 or pid == -11 or
+-                        pid == 211 or pid == 2212) {
+-              charge += 1;
+-            } 
++          const Acts::Vector3 dirVec(globalDirection.x(), globalDirection.y(), globalDirection.z());
++          if (dirVec.norm() > 0.0) {
++            truthUnitDir += dirVec.normalized();
++          }
++          truthPos += Acts::Vector3(globalPosition.x(), globalPosition.y(), globalPosition.z());
++          if (siHit->particleLink()) {
++            ++nLinkedHits;
++            meanTime += siHit->meanTime();
++            // HepMC momentum is in MeV; preserve legacy 1/MeV units on t_eQOP.
++            const double hitQopMeV = FaserActsKalman::computeTruthQopMeV(
++                siHit->particleLink()->pid(),
++                siHit->particleLink()->momentum().rho());
++            if (std::isfinite(hitQopMeV)) {
++              ++nFiniteQopHits;
++              truthQopMeVSum += hitQopMeV;
++            }
+           } else {
+-            ATH_MSG_WARNING("Hit with particle barcode " << barcode  <<" and wafer Id " << waferId <<" has particleLink.");
+-          } 
+-
+-          // FIXME get truthQOP for each state
++            ATH_MSG_WARNING("Hit with particle barcode " << barcode
++                            << " and wafer Id " << waferId << " has no particleLink.");
++          }
+         }
+ 
+-        truthLocal = truthLocal/nHits;
+-        truthPos = truthPos/nHits;
+-        truthP = truthP/nHits;
+-        truthUnitDir = truthUnitDir/nHits;
+-        meanTime = meanTime/nHits;
+-        charge = charge/nHits;
++        truthLocal = truthLocal / nHits;
++        truthPos = truthPos / nHits;
++        const bool hasTruthDir = (truthUnitDir.norm() > 0.0);
++        if (hasTruthDir) {
++          truthUnitDir.normalize();
++        }
++        if (nLinkedHits > 0) {
++          meanTime = meanTime / nLinkedHits;
++        } else {
++          meanTime = std::numeric_limits<double>::quiet_NaN();
++        }
+ 
+         // fill the truth hit info
+         m_t_x.push_back(truthPos[Acts::ePos0]);
+         m_t_y.push_back(truthPos[Acts::ePos1]);
+         m_t_z.push_back(truthPos[Acts::ePos2]);
+-        m_t_dx.push_back(truthUnitDir[Acts::eMom0]);
+-        m_t_dy.push_back(truthUnitDir[Acts::eMom1]);
+-        m_t_dz.push_back(truthUnitDir[Acts::eMom2]);
+-        auto t_r = std::hypot(truthPos[Acts::ePos0],truthPos[Acts::ePos1]);
+-        if(t_r> t_rMax){
++        m_t_dx.push_back(hasTruthDir ? static_cast<float>(truthUnitDir[Acts::eMom0]) : nan);
++        m_t_dy.push_back(hasTruthDir ? static_cast<float>(truthUnitDir[Acts::eMom1]) : nan);
++        m_t_dz.push_back(hasTruthDir ? static_cast<float>(truthUnitDir[Acts::eMom2]) : nan);
++        auto t_r = std::hypot(truthPos[Acts::ePos0], truthPos[Acts::ePos1]);
++        if (t_r > t_rMax) {
+           t_rMax = t_r;
+         }
+ 
+-        // get the truth track parameter at this track State
+-        truthLOC0 = truthLocal[Acts::ePos0];
+-        truthLOC1 = truthLocal[Acts::ePos1];
+-        truthTIME = meanTime;
+-        truthPHI = phi(truthUnitDir);
+-        truthTHETA = theta(truthUnitDir);
+-        truthQOP = charge/truthP;
++        stateTruth.loc0 = truthLocal[Acts::ePos0];
++        stateTruth.loc1 = truthLocal[Acts::ePos1];
++        stateTruth.time = meanTime;
++        stateTruth.phi = hasTruthDir ? phi(truthUnitDir)
++                                     : std::numeric_limits<double>::quiet_NaN();
++        stateTruth.theta = hasTruthDir ? theta(truthUnitDir)
++                                       : std::numeric_limits<double>::quiet_NaN();
++        stateTruth.qopMeV =
++            (nFiniteQopHits > 0)
++                ? (truthQopMeVSum / nFiniteQopHits)
++                : std::numeric_limits<double>::quiet_NaN();
+ 
+         // fill the truth track parameter at this track State
+-        m_t_eLOC0.push_back(truthLOC0);
+-        m_t_eLOC1.push_back(truthLOC1);
+-        m_t_ePHI.push_back(truthPHI);
+-        m_t_eTHETA.push_back(truthTHETA);
+-        m_t_eQOP.push_back(truthQOP);
+-        m_t_eT.push_back(truthTIME);
++        m_t_eLOC0.push_back(static_cast<float>(stateTruth.loc0));
++        m_t_eLOC1.push_back(static_cast<float>(stateTruth.loc1));
++        m_t_ePHI.push_back(static_cast<float>(stateTruth.phi));
++        m_t_eTHETA.push_back(static_cast<float>(stateTruth.theta));
++        m_t_eQOP.push_back(static_cast<float>(stateTruth.qopMeV));
++        m_t_eT.push_back(static_cast<float>(stateTruth.time));
+       } else {
+-        if(isMC){
+-          ATH_MSG_WARNING("Hit with particle barcode " << barcode  <<" and wafer Id " << waferId <<" not found.");
++        if (isMC) {
++          ATH_MSG_WARNING("Hit with particle barcode " << barcode
++                          << " and wafer Id " << waferId << " not found.");
+         }
++        stateTruth = FaserActsKalman::TrajectoryStateTruth{};
+         m_t_x.push_back(nan);
+         m_t_y.push_back(nan);
+         m_t_z.push_back(nan);
+@@ -516,64 +620,32 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+       m_x_hit.push_back(global[Acts::ePos0]);
+       m_y_hit.push_back(global[Acts::ePos1]);
+       m_z_hit.push_back(global[Acts::ePos2]);
+-      auto r_hit = std::hypot(global[Acts::ePos0],global[Acts::ePos1]);
+-      if(r_hit>rMax_hit){
++      auto r_hit = std::hypot(global[Acts::ePos0], global[Acts::ePos1]);
++      if (r_hit > rMax_hit) {
+         rMax_hit = r_hit;
+       }
+ 
+-      // lambda to get the fitted track parameters
+-      auto getTrackParams = [&](unsigned int ipar)
+-          -> std::optional<std::pair<Acts::BoundVector, Acts::BoundMatrix>> {
+-        if (ipar == ePredicted && state.hasPredicted()) {
+-          return std::make_pair(state.predicted(), state.predictedCovariance());
+-        }
+-        if (ipar == eFiltered && state.hasFiltered()) {
+-          return std::make_pair(state.filtered(), state.filteredCovariance());
+-        }
+-        if (ipar == eSmoothed && state.hasSmoothed()) {
+-          return std::make_pair(state.smoothed(), state.smoothedCovariance());
+-        }
+-        if (ipar == eUnbiased && state.hasSmoothed() && state.hasProjector()) {
+-          // calculate the unbiased track parameters (i.e. fitted track
+-          // parameters with this measurement removed) using Eq.(12a)-Eq.(12c)
+-          // of NIMA 262, 444 (1987)
+-          auto m = state.effectiveCalibrated();
+-          auto H = state.effectiveProjector();
+-          auto V = state.effectiveCalibratedCovariance();
+-          auto K =
+-              (state.smoothedCovariance() * H.transpose() *
+-               (H * state.smoothedCovariance() * H.transpose() - V).inverse())
+-                  .eval();
+-          auto unbiasedParamsVec =
+-              state.smoothed() + K * (m - H * state.smoothed());
+-          auto unbiasedParamsCov =
+-              state.smoothedCovariance() - K * H * state.smoothedCovariance();
+-          return std::make_pair(unbiasedParamsVec, unbiasedParamsCov);
+-        }
+-        return std::nullopt;
+-      };
+-
++      static_assert(ePredicted == 0 && eFiltered == 1 && eSmoothed == 2 &&
++                        eUnbiased == 3 && eSize == 4,
++                    "ParameterType enum order must match extractTrajectoryStateParameters");
+ 
+-      // fill the fitted track parameters
++      // fill the fitted track parameters across all four state types
+       for (unsigned int ipar = 0; ipar < eSize; ++ipar) {
+-        // get the fitted track parameters
+-        auto trackParamsOpt = getTrackParams(ipar); 
+-        // fill the track parameters status
++        auto trackParamsOpt =
++            FaserActsKalman::extractTrajectoryStateParameters(state, ipar);
+         m_hasParams[ipar].push_back(trackParamsOpt.has_value());
+ 
+         if (!trackParamsOpt) {
+           if (ipar == ePredicted) {
+-            // push default values if no track parameters
+             m_res_x_hit.push_back(nan);
+             m_res_y_hit.push_back(nan);
+             m_err_x_hit.push_back(nan);
+             m_err_y_hit.push_back(nan);
+             m_pull_x_hit.push_back(nan);
+             m_pull_y_hit.push_back(nan);
+-            m_dim_hit.push_back(std::numeric_limits<int>::quiet_NaN());
+-            m_index_hit.push_back(std::numeric_limits<int>::quiet_NaN());
++            m_dim_hit.push_back(-1);
++            m_index_hit.push_back(-1);
+           }
+-        // push default values if no track parameters
+           m_eLOC0[ipar].push_back(nan);
+           m_eLOC1[ipar].push_back(nan);
+           m_ePHI[ipar].push_back(nan);
+@@ -621,51 +693,30 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+         m_eQOP[ipar].push_back(parameters[Acts::eBoundQOverP]);
+         m_eT[ipar].push_back(parameters[Acts::eBoundTime]);
+ 
+-        // track parameters residual
+-        float resPhi;
+-        if (isMC) {
+-          m_res_eLOC0[ipar].push_back(parameters[Acts::eBoundLoc0] - truthLOC0);
+-          m_res_eLOC1[ipar].push_back(parameters[Acts::eBoundLoc1] - truthLOC1);
+-          resPhi = Acts::detail::difference_periodic<float>( parameters[Acts::eBoundPhi], truthPHI,
+-                                                             static_cast<float>(2 * M_PI));
+-          m_res_ePHI[ipar].push_back(resPhi);
+-          m_res_eTHETA[ipar].push_back(parameters[Acts::eBoundTheta] - truthTHETA);
+-          m_res_eQOP[ipar].push_back(parameters[Acts::eBoundQOverP] - truthQOP);
+-          m_res_eT[ipar].push_back(parameters[Acts::eBoundTime] - truthTIME);
+-
+-          // track parameters error
+-          m_err_eLOC0[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundLoc0, Acts::eBoundLoc0)));
+-          m_err_eLOC1[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundLoc1, Acts::eBoundLoc1)));
+-          m_err_ePHI[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundPhi, Acts::eBoundPhi)));
+-          m_err_eTHETA[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundTheta, Acts::eBoundTheta)));
+-          m_err_eQOP[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundQOverP, Acts::eBoundQOverP)));
+-          m_err_eT[ipar].push_back(
+-              sqrt(covariance(Acts::eBoundTime, Acts::eBoundTime)));
+-
+-          // track parameters pull
+-          m_pull_eLOC0[ipar].push_back(
+-              (parameters[Acts::eBoundLoc0] - truthLOC0) /
+-              sqrt(covariance(Acts::eBoundLoc0, Acts::eBoundLoc0)));
+-          m_pull_eLOC1[ipar].push_back(
+-              (parameters[Acts::eBoundLoc1] - truthLOC1) /
+-              sqrt(covariance(Acts::eBoundLoc1, Acts::eBoundLoc1)));
+-          m_pull_ePHI[ipar].push_back(
+-              resPhi / sqrt(covariance(Acts::eBoundPhi, Acts::eBoundPhi)));
+-          m_pull_eTHETA[ipar].push_back(
+-              (parameters[Acts::eBoundTheta] - truthTHETA) /
+-              sqrt(covariance(Acts::eBoundTheta, Acts::eBoundTheta)));
+-          m_pull_eQOP[ipar].push_back(
+-              (parameters[Acts::eBoundQOverP] - truthQOP) /
+-              sqrt(covariance(Acts::eBoundQOverP, Acts::eBoundQOverP)));
+-          m_pull_eT[ipar].push_back(
+-              (parameters[Acts::eBoundTime] - truthTIME) /
+-              sqrt(covariance(Acts::eBoundTime, Acts::eBoundTime)));
+-        } 
++        const FaserActsKalman::TrajectoryStateDiagnostics diag =
++            FaserActsKalman::computeTrajectoryStateDiagnostics(
++                parameters, covariance, stateTruth, isMC);
++
++        m_err_eLOC0[ipar].push_back(diag.err[Acts::eBoundLoc0]);
++        m_err_eLOC1[ipar].push_back(diag.err[Acts::eBoundLoc1]);
++        m_err_ePHI[ipar].push_back(diag.err[Acts::eBoundPhi]);
++        m_err_eTHETA[ipar].push_back(diag.err[Acts::eBoundTheta]);
++        m_err_eQOP[ipar].push_back(diag.err[Acts::eBoundQOverP]);
++        m_err_eT[ipar].push_back(diag.err[Acts::eBoundTime]);
++
++        m_res_eLOC0[ipar].push_back(diag.res[Acts::eBoundLoc0]);
++        m_res_eLOC1[ipar].push_back(diag.res[Acts::eBoundLoc1]);
++        m_res_ePHI[ipar].push_back(diag.res[Acts::eBoundPhi]);
++        m_res_eTHETA[ipar].push_back(diag.res[Acts::eBoundTheta]);
++        m_res_eQOP[ipar].push_back(diag.res[Acts::eBoundQOverP]);
++        m_res_eT[ipar].push_back(diag.res[Acts::eBoundTime]);
++
++        m_pull_eLOC0[ipar].push_back(diag.pull[Acts::eBoundLoc0]);
++        m_pull_eLOC1[ipar].push_back(diag.pull[Acts::eBoundLoc1]);
++        m_pull_ePHI[ipar].push_back(diag.pull[Acts::eBoundPhi]);
++        m_pull_eTHETA[ipar].push_back(diag.pull[Acts::eBoundTheta]);
++        m_pull_eQOP[ipar].push_back(diag.pull[Acts::eBoundQOverP]);
++        m_pull_eT[ipar].push_back(diag.pull[Acts::eBoundTime]);
+ 
+         // further track parameter info
+         Acts::FreeVector freeParams =
+@@ -675,10 +726,17 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+         m_y[ipar].push_back(freeParams[Acts::eFreePos1]);
+         m_z[ipar].push_back(freeParams[Acts::eFreePos2]);
+         auto r = std::hypot(freeParams[Acts::eFreePos0], freeParams[Acts::eFreePos1]);
+-        if(r>rMax_fit[ipar]){
++        if (r > rMax_fit[ipar]) {
+           rMax_fit[ipar] = r;
+         }
+-        auto p = std::abs(1 / freeParams[Acts::eFreeQOverP]);
++        const double qop = freeParams[Acts::eFreeQOverP];
++        const double invQop =
++            (std::isfinite(qop) && std::abs(qop) > 0.0)
++                ? (1.0 / qop)
++                : std::numeric_limits<double>::quiet_NaN();
++        const double p = std::isfinite(invQop)
++                             ? std::abs(invQop)
++                             : std::numeric_limits<double>::quiet_NaN();
+         m_px[ipar].push_back(p * freeParams[Acts::eFreeDir0]);
+         m_py[ipar].push_back(p * freeParams[Acts::eFreeDir1]);
+         m_pz[ipar].push_back(p * freeParams[Acts::eFreeDir2]);
+@@ -686,7 +744,6 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+                                             freeParams[Acts::eFreeDir1]));
+         m_eta[ipar].push_back(Acts::VectorHelpers::eta(
+             freeParams.segment<3>(Acts::eFreeDir0)));
+-      
+ 
+         if (ipar == ePredicted) {
+           // local hit residual info
+@@ -700,18 +757,18 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+ 
+           m_res_x_hit.push_back(res[Acts::eBoundLoc0]);
+           m_err_x_hit.push_back(
+-              std::sqrt(V(Acts::eBoundLoc0, Acts::eBoundLoc0)));
++              FaserActsKalman::safeError(V(Acts::eBoundLoc0, Acts::eBoundLoc0)));
+           m_pull_x_hit.push_back(
+-              res[Acts::eBoundLoc0] /
+-              std::sqrt(resCov(Acts::eBoundLoc0, Acts::eBoundLoc0)));
++              FaserActsKalman::safePull(res[Acts::eBoundLoc0],
++                                        resCov(Acts::eBoundLoc0, Acts::eBoundLoc0)));
+ 
+           if (state.calibratedSize() >= 2) {
+             m_res_y_hit.push_back(res[Acts::eBoundLoc1]);
+             m_err_y_hit.push_back(
+-                std::sqrt(V(Acts::eBoundLoc1, Acts::eBoundLoc1)));
++                FaserActsKalman::safeError(V(Acts::eBoundLoc1, Acts::eBoundLoc1)));
+             m_pull_y_hit.push_back(
+-                res[Acts::eBoundLoc1] /
+-                std::sqrt(resCov(Acts::eBoundLoc1, Acts::eBoundLoc1)));
++                FaserActsKalman::safePull(res[Acts::eBoundLoc1],
++                                          resCov(Acts::eBoundLoc1, Acts::eBoundLoc1)));
+           } else {
+             m_res_y_hit.push_back(nan);
+             m_err_y_hit.push_back(nan);
+@@ -725,7 +782,7 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+ 
+       } // loop over parameters
+ 
+-    }// loop over states 
++    } // loop over states
+    
+     m_rMax_hit = rMax_hit;
+     m_t_rMax = t_rMax;
+diff --git a/Tracking/Acts/RootWriterTools/test/RootTrajectoryStatesWriter_test.cxx b/Tracking/Acts/RootWriterTools/test/RootTrajectoryStatesWriter_test.cxx
+new file mode 100644
+index 00000000..f4676bf9
+--- /dev/null
++++ b/Tracking/Acts/RootWriterTools/test/RootTrajectoryStatesWriter_test.cxx
+@@ -0,0 +1,273 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Unit tests for RootTrajectoryStatesWriterTool state extraction, q/p and time
++// residual/pull unit conversions across all four state types, periodic phi
++// wrapping, data-mode/invalid-covariance handling, and eUnbiased guards.
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/TrackStatePropMask.hpp"
++#include "Acts/EventData/VectorMultiTrajectory.hpp"
++#include "Acts/EventData/VectorTrackContainer.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "ActsInterop/FaserActsTrack.h"
++#include "RootWriterTools/TrajectoryStateHelpers.h"
++#include "TrackingTruthUtils/TruthPDGHelpers.h"
++
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <memory>
++#include <numbers>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++void require(bool condition, const std::string& message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++void requireNear(double actual, double expected, double tol,
++                 const std::string& label) {
++  if (!std::isfinite(actual) || std::abs(actual - expected) > tol) {
++    std::ostringstream oss;
++    oss << label << ": actual=" << actual << " expected=" << expected
++        << " tol=" << tol;
++    throw std::runtime_error(oss.str());
++  }
++}
++
++Acts::BoundMatrix makeValidCovariance() {
++  Acts::BoundMatrix cov = Acts::BoundMatrix::Zero();
++  cov(Acts::eBoundLoc0, Acts::eBoundLoc0) = 4.0e-4;
++  cov(Acts::eBoundLoc1, Acts::eBoundLoc1) = 1.0e-2;
++  cov(Acts::eBoundPhi, Acts::eBoundPhi) = 1.0e-6;
++  cov(Acts::eBoundTheta, Acts::eBoundTheta) = 1.0e-6;
++  cov(Acts::eBoundQOverP, Acts::eBoundQOverP) = 1.0e-8;
++  const double sigmaTimeNative = 0.5 * Acts::UnitConstants::ns;
++  cov(Acts::eBoundTime, Acts::eBoundTime) = sigmaTimeNative * sigmaTimeNative;
++  return cov;
++}
++
++FaserActsTrackContainer makeSingleStateTrack(const Acts::BoundVector& vec,
++                                             const Acts::BoundMatrix& cov,
++                                             bool withCalibrated,
++                                             double measLoc0,
++                                             double measVar) {
++  const auto surface = Acts::Surface::makeShared<Acts::PlaneSurface>(
++      Acts::Transform3::Identity());
++  auto trackBackend = std::make_shared<Acts::VectorTrackContainer>();
++  auto stateBackend = std::make_shared<Acts::VectorMultiTrajectory>();
++  FaserActsTrackContainer tracks(trackBackend, stateBackend);
++
++  auto track = tracks.makeTrack();
++  const auto mask = withCalibrated
++                        ? (Acts::TrackStatePropMask::Predicted |
++                           Acts::TrackStatePropMask::Filtered |
++                           Acts::TrackStatePropMask::Smoothed |
++                           Acts::TrackStatePropMask::Calibrated)
++                        : Acts::TrackStatePropMask::Smoothed;
++  auto state = track.appendTrackState(mask);
++  state.setReferenceSurface(surface);
++  if (withCalibrated) {
++    state.predicted() = vec;
++    state.predictedCovariance() = cov;
++    state.filtered() = vec;
++    state.filteredCovariance() = cov;
++    state.allocateCalibrated(1);
++    state.calibrated<1>() << measLoc0;
++    state.calibratedCovariance<1>() << measVar;
++    Acts::ActsMatrix<1, Acts::eBoundSize> proj =
++        Acts::ActsMatrix<1, Acts::eBoundSize>::Zero();
++    proj(0, Acts::eBoundLoc0) = 1.0;
++    state.setProjector(proj);
++  }
++  state.smoothed() = vec;
++  state.smoothedCovariance() = cov;
++  return tracks;
++}
++
++void testQopAndTimeUnitsAllFourStates() {
++  const Acts::BoundMatrix cov = makeValidCovariance();
++  constexpr double kTruthTimeNs = 12.5;
++  constexpr double kOffsetTimeNs = 1.0;
++  const double truthTimeNative = kTruthTimeNs * Acts::UnitConstants::ns;
++  const double recoTimeNative =
++      (kTruthTimeNs + kOffsetTimeNs) * Acts::UnitConstants::ns;
++
++  for (int pdgId : {-13, 13}) {
++    const double truthQopMeV =
++        FaserActsKalman::computeTruthQopMeV(pdgId, 1.0e5);
++    const double truthQopGeV = FaserActsKalman::truthQopMeVToGeV(truthQopMeV);
++    const double deltaQop = 2.0e-4;  // +2 sigma
++
++    Acts::BoundVector vec = Acts::BoundVector::Zero();
++    vec[Acts::eBoundLoc0] = 0.25;
++    vec[Acts::eBoundPhi] = 0.02;
++    vec[Acts::eBoundTheta] = 0.5 * std::numbers::pi;
++    vec[Acts::eBoundQOverP] = truthQopGeV + deltaQop;
++    vec[Acts::eBoundTime] = recoTimeNative;
++
++    const auto tracks = makeSingleStateTrack(vec, cov, true, 0.25, 1.0e-3);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++
++    FaserActsKalman::TrajectoryStateTruth truth{};
++    truth.loc0 = 0.25;
++    truth.loc1 = 0.0;
++    truth.phi = 0.02;
++    truth.theta = 0.5 * std::numbers::pi;
++    truth.qopMeV = truthQopMeV;
++    truth.time = kTruthTimeNs;
++
++    for (unsigned int ipar = 0; ipar < 4u; ++ipar) {
++      auto extracted =
++          FaserActsKalman::extractTrajectoryStateParameters(state, ipar);
++      require(extracted.has_value(), "state extraction failed");
++      const auto diag = FaserActsKalman::computeTrajectoryStateDiagnostics(
++          extracted->first, extracted->second, truth, true);
++      requireNear(diag.res[Acts::eBoundQOverP], deltaQop, 1e-9, "res_eQOP");
++      requireNear(diag.pull[Acts::eBoundQOverP], 2.0, 1e-4, "pull_eQOP");
++      requireNear(diag.res[Acts::eBoundTime],
++                  kOffsetTimeNs * Acts::UnitConstants::ns, 1e-3, "res_eT");
++      requireNear(diag.pull[Acts::eBoundTime], 2.0, 1e-4, "pull_eT");
++    }
++  }
++
++  requireNear(FaserActsKalman::computeTruthQopMeV(211, 5.0e4), +2.0e-5, 1e-12,
++              "pi+ qopMeV");
++  requireNear(FaserActsKalman::computeTruthQopMeV(-321, 5.0e4), -2.0e-5, 1e-12,
++              "K- qopMeV");
++  requireNear(FaserActsKalman::computeTruthQopMeV(22, 5.0e4), 0.0, 1e-15,
++              "gamma qopMeV");
++}
++
++void testPeriodicPhiAndInvalidCovAndDataMode() {
++  constexpr double kPi = std::numbers::pi;
++  Acts::BoundVector vec = Acts::BoundVector::Zero();
++  vec[Acts::eBoundPhi] = kPi - 0.001;
++  Acts::BoundMatrix cov = makeValidCovariance();
++
++  FaserActsKalman::TrajectoryStateTruth truth{};
++  truth.loc0 = 0.0;
++  truth.loc1 = 0.0;
++  truth.phi = -kPi + 0.001;
++  truth.theta = 0.0;
++  truth.qopMeV = 0.0;
++  truth.time = 0.0;
++
++  const auto diagMc =
++      FaserActsKalman::computeTrajectoryStateDiagnostics(vec, cov, truth, true);
++  requireNear(diagMc.res[Acts::eBoundPhi], -0.002, 1e-6, "periodic phi res");
++  requireNear(diagMc.pull[Acts::eBoundPhi], -2.0, 1e-4, "periodic phi pull");
++
++  const auto diagData = FaserActsKalman::computeTrajectoryStateDiagnostics(
++      vec, cov, truth, false);
++  for (std::size_t i = 0; i < Acts::eBoundSize; ++i) {
++    require(std::isfinite(diagData.err[i]) && diagData.err[i] > 0.0f,
++            "data err finite");
++    require(std::isnan(diagData.res[i]) && std::isnan(diagData.pull[i]),
++            "data res/pull NaN");
++  }
++
++  cov(Acts::eBoundLoc0, Acts::eBoundLoc0) = 0.0;
++  cov(Acts::eBoundLoc1, Acts::eBoundLoc1) = -1.0;
++  cov(Acts::eBoundQOverP, Acts::eBoundQOverP) =
++      std::numeric_limits<double>::quiet_NaN();
++  const auto diagBad =
++      FaserActsKalman::computeTrajectoryStateDiagnostics(vec, cov, truth, true);
++  require(std::isnan(diagBad.err[Acts::eBoundLoc0]) &&
++              std::isnan(diagBad.pull[Acts::eBoundLoc0]),
++          "zero var -> NaN");
++  require(std::isnan(diagBad.err[Acts::eBoundLoc1]) &&
++              std::isnan(diagBad.pull[Acts::eBoundLoc1]),
++          "negative var -> NaN");
++  require(std::isnan(diagBad.err[Acts::eBoundQOverP]) &&
++              std::isnan(diagBad.pull[Acts::eBoundQOverP]),
++          "NaN var -> NaN");
++}
++
++void testUnbiasedAnalyticalAndSingularCases() {
++  // Analytical 1D check: prior x_u = 0.25 (var 1.0) combined with measurement
++  // m = 0.75 (var 1.0) gives smoothed x_s = 0.5 (var 0.5); removing m recovers
++  // x_u = 0.25 (var 1.0).
++  Acts::BoundVector smt = Acts::BoundVector::Zero();
++  smt[Acts::eBoundLoc0] = 0.5;
++  smt[Acts::eBoundQOverP] = +0.01;
++  Acts::BoundMatrix smtCov = makeValidCovariance();
++  smtCov(Acts::eBoundLoc0, Acts::eBoundLoc0) = 0.5;
++
++  {
++    const auto tracks = makeSingleStateTrack(smt, smtCov, true, 0.75, 1.0);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++    const auto ubs = FaserActsKalman::extractTrajectoryStateParameters(state, 3u);
++    require(ubs.has_value(), "analytical eUnbiased must succeed");
++    requireNear(ubs->first[Acts::eBoundLoc0], 0.25, 1e-12, "unbiased loc0");
++    requireNear(ubs->second(Acts::eBoundLoc0, Acts::eBoundLoc0), 1.0, 1e-12,
++                "unbiased loc0 var");
++    requireNear(ubs->first[Acts::eBoundQOverP], +0.01, 1e-12, "unbiased q/p");
++  }
++
++  // Singular: H * C_smt * H^T == V -> std::nullopt
++  {
++    Acts::BoundMatrix singCov = makeValidCovariance();
++    singCov(Acts::eBoundLoc0, Acts::eBoundLoc0) = 1.0;
++    const auto tracks = makeSingleStateTrack(smt, singCov, true, 0.1, 1.0);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++    require(!FaserActsKalman::extractTrajectoryStateParameters(state, 3u)
++                 .has_value(),
++            "singular H*C*H^T == V must return nullopt");
++  }
++
++  // Non-SPD: H * C_smt * H^T > V (R_s = V - H*C*H^T < 0) -> std::nullopt
++  {
++    Acts::BoundMatrix nonSpdCov = makeValidCovariance();
++    nonSpdCov(Acts::eBoundLoc0, Acts::eBoundLoc0) = 2.0;
++    const auto tracks = makeSingleStateTrack(smt, nonSpdCov, true, 0.1, 1.0);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++    require(!FaserActsKalman::extractTrajectoryStateParameters(state, 3u)
++                 .has_value(),
++            "non-SPD V - H*C*H^T < 0 must return nullopt");
++  }
++
++  // Zero-variance: C_smt == 0, V == 0 -> std::nullopt
++  {
++    const auto tracks = makeSingleStateTrack(smt, Acts::BoundMatrix::Zero(),
++                                             true, 0.1, 0.0);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++    require(!FaserActsKalman::extractTrajectoryStateParameters(state, 3u)
++                 .has_value(),
++            "zero-variance must return nullopt");
++  }
++
++  // Missing calibrated/projector data -> eSmoothed ok, eUnbiased nullopt
++  {
++    const auto tracks = makeSingleStateTrack(smt, smtCov, false, 0.0, 1.0);
++    const auto state = *tracks.getTrack(0).trackStatesReversed().begin();
++    require(FaserActsKalman::extractTrajectoryStateParameters(state, 2u)
++                .has_value(),
++            "eSmoothed without calibrated must succeed");
++    require(!FaserActsKalman::extractTrajectoryStateParameters(state, 3u)
++                 .has_value(),
++            "eUnbiased without calibrated/projector must return nullopt");
++  }
++}
++
++}  // namespace
++
++int main() {
++  try {
++    testQopAndTimeUnitsAllFourStates();
++    testPeriodicPhiAndInvalidCovAndDataMode();
++    testUnbiasedAnalyticalAndSingularCases();
++    std::cout << "RootTrajectoryStatesWriter_test: PASSED\n";
++    return 0;
++  } catch (const std::exception& e) {
++    std::cerr << "RootTrajectoryStatesWriter_test FAILED: " << e.what() << "\n";
++    return 1;
++  }
++}
+diff --git a/Tracking/Acts/TrackingTruthUtils/CMakeLists.txt b/Tracking/Acts/TrackingTruthUtils/CMakeLists.txt
+index 2081a876..a06c087d 100644
+--- a/Tracking/Acts/TrackingTruthUtils/CMakeLists.txt
++++ b/Tracking/Acts/TrackingTruthUtils/CMakeLists.txt
+@@ -1,10 +1,13 @@
+ atlas_subdir(TrackingTruthUtils)
+ 
++find_package( Acts COMPONENTS Core )
++
+ atlas_add_library(TrackingTruthUtilsLib
+     src/*.cxx
+     TrackingTruthUtils/*.h
+     PUBLIC_HEADERS TrackingTruthUtils
+-    LINK_LIBRARIES 
++    LINK_LIBRARIES
++        ActsCore
+         ActsInteropLib
+         TrackerSimData
+         TrackerRIO_OnTrack
+@@ -16,4 +19,10 @@ atlas_add_component(
+     src/components/TrackingTruthUtils_entries.cxx
+     LINK_LIBRARIES
+         TrackingTruthUtilsLib
++)
++
++atlas_add_test( TruthPDGHelpers_test
++    SOURCES test/TruthPDGHelpers_test.cxx
++    LINK_LIBRARIES TrackingTruthUtilsLib ActsCore
++    POST_EXEC_SCRIPT nopost.sh
+ )
+\ No newline at end of file
+diff --git a/Tracking/Acts/TrackingTruthUtils/TrackingTruthUtils/TruthPDGHelpers.h b/Tracking/Acts/TrackingTruthUtils/TrackingTruthUtils/TruthPDGHelpers.h
+new file mode 100644
+index 00000000..1a4eaf4e
+--- /dev/null
++++ b/Tracking/Acts/TrackingTruthUtils/TrackingTruthUtils/TruthPDGHelpers.h
+@@ -0,0 +1,200 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++#ifndef TRACKINGTRUTHUTILS_TRUTHPDGHELPERS_H
++#define TRACKINGTRUTHUTILS_TRUTHPDGHELPERS_H
++
++#include "Acts/Definitions/PdgParticle.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/ParticleHypothesis.hpp"
++#include "Acts/Utilities/detail/periodic.hpp"
++
++#include <cmath>
++#include <limits>
++#include <numbers>
++#include <type_traits>
++
++namespace FaserActsKalman {
++
++/// Signed electric charge (in units of the elementary charge e) from a PDG
++/// particle ID following the PDG Monte Carlo numbering scheme.
++///
++/// Sign conventions:
++/// - Leptons (11, 13, 15) have charge -1; anti-leptons (-11, -13, -15) have +1.
++/// - Charged pseudoscalar mesons (+211, +321, +411, +431, +521, +541) have
++///   charge +1; their charge conjugates (-211, -321, ...) have -1.
++/// - Charged baryons: p (+2212) and Sigma+ (+3222) have +1 (anti-particles -1);
++///   Sigma- (+3112), Xi- (+3312), and Omega- (+3334) have -1 (anti-particles +1).
++/// - Neutrinos, photons, Z0, and neutral hadrons (pi0, K_S, K_L, K0, n,
++///   Lambda, Sigma0, Xi0, ...) return 0.0.
++/// - Fallback: any unrecognized PDG ID returns 0.0 so callers never silently
++///   assign an incorrect charge sign.
++inline constexpr double pdgToCharge(int pdgId) noexcept {
++  switch (pdgId) {
++    // Negatively charged leptons (q = -1 e)
++    case 11:     // e-
++    case 13:     // mu-
++    case 15:     // tau-
++    // Negatively charged gauge bosons (q = -1 e)
++    case -24:    // W-
++    // Negatively charged mesons (q = -1 e)
++    case -211:   // pi-
++    case -321:   // K-
++    case -411:   // D-
++    case -431:   // D_s-
++    case -521:   // B-
++    case -541:   // B_c-
++    // Negatively charged baryons and anti-baryons (q = -1 e)
++    case -2212:  // pbar
++    case -3222:  // anti-Sigma+ (Sigma_bar-)
++    case 3112:   // Sigma- (dds)
++    case 3312:   // Xi- (dss)
++    case 3334:   // Omega- (sss)
++      return -1.0;
++
++    // Positively charged anti-leptons (q = +1 e)
++    case -11:    // e+
++    case -13:    // mu+
++    case -15:    // tau+
++    // Positively charged gauge bosons (q = +1 e)
++    case 24:     // W+
++    // Positively charged mesons (q = +1 e)
++    case 211:    // pi+
++    case 321:    // K+
++    case 411:    // D+
++    case 431:    // D_s+
++    case 521:    // B+
++    case 541:    // B_c+
++    // Positively charged baryons and anti-baryons (q = +1 e)
++    case 2212:   // p (uud)
++    case 3222:   // Sigma+ (uus)
++    case -3112:  // anti-Sigma- (Sigma_bar+)
++    case -3312:  // anti-Xi- (Xi_bar+)
++    case -3334:  // anti-Omega- (Omega_bar+)
++      return +1.0;
++
++    // Neutrals (neutrinos, photon, Z0, neutral hadrons) and unrecognized PDG IDs
++    default:
++      return 0.0;
++  }
++}
++
++/// Map a truth particle PDG ID to an ACTS ParticleHypothesis using exact PDG
++/// masses in ACTS native units (GeV, elementary charge e):
++/// - e+/- (11):   Acts::ParticleHypothesis::electron() (0.5110 MeV)
++/// - mu+/- (13):  Acts::ParticleHypothesis::muon() (105.658 MeV)
++/// - tau+/- (15): SinglyChargedParticleHypothesis(eTau, 1776.86 MeV)
++/// - pi+/- (211): Acts::ParticleHypothesis::pion() (139.570 MeV)
++/// - K+/- (321):  SinglyChargedParticleHypothesis(321, 493.677 MeV)
++/// - p/pbar (2212): Acts::ParticleHypothesis::proton() (938.272 MeV)
++/// - gamma (22):  Acts::ParticleHypothesis::photon() (massless neutral)
++/// - pi0 (111):   Acts::ParticleHypothesis::pion0() (134.977 MeV neutral)
++/// - Known neutrals (0, neutrinos, Z0, K_S/K_L/K0, n, Lambda, ...):
++///   Acts::ParticleHypothesis::geantino() (massless neutral)
++/// - Fallback for rarer charged species (e.g. D+/-, B+/-, Sigma+/-, Xi+/-,
++///   Omega+/-) and unrecognized PDG IDs: Acts::ParticleHypothesis::muon()
++///   (singly-charged MIP hypothesis, m = 105.658 MeV, |q| = 1 e).
++inline Acts::ParticleHypothesis actsParticleHypothesis(int pdgId) {
++  // Unsigned absolute value avoids signed-overflow UB on INT_MIN.
++  const unsigned int absPdg =
++      (pdgId < 0) ? (0u - static_cast<unsigned int>(pdgId))
++                  : static_cast<unsigned int>(pdgId);
++  switch (absPdg) {
++    case 11u:    // e+/-
++      return Acts::ParticleHypothesis::electron();
++    case 13u:    // mu+/-
++      return Acts::ParticleHypothesis::muon();
++    case 15u:    // tau+/- (exact PDG mass: 1776.86 MeV)
++      return Acts::SinglyChargedParticleHypothesis(
++          Acts::PdgParticle::eTau,
++          static_cast<float>(1776.86 * Acts::UnitConstants::MeV));
++    case 211u:   // pi+/-
++      return Acts::ParticleHypothesis::pion();
++    case 321u:   // K+/- (exact PDG mass: 493.677 MeV)
++      return Acts::SinglyChargedParticleHypothesis(
++          static_cast<Acts::PdgParticle>(321),
++          static_cast<float>(493.677 * Acts::UnitConstants::MeV));
++    case 2212u:  // p / pbar (exact PDG mass: 938.272088 MeV)
++      return Acts::ParticleHypothesis::proton();
++    case 22u:    // gamma
++      return Acts::ParticleHypothesis::photon();
++    case 111u:   // pi0
++      return Acts::ParticleHypothesis::pion0();
++    case 0u:     // invalid / unspecified neutral
++    case 12u:    // nu_e
++    case 14u:    // nu_mu
++    case 16u:    // nu_tau
++    case 23u:    // Z0
++    case 130u:   // K_L0
++    case 221u:   // eta
++    case 310u:   // K_S0
++    case 311u:   // K0
++    case 331u:   // eta'
++    case 421u:   // D0
++    case 511u:   // B0
++    case 531u:   // B_s0
++    case 2112u:  // n
++    case 3122u:  // Lambda
++    case 3212u:  // Sigma0
++    case 3322u:  // Xi0
++      return Acts::ParticleHypothesis::geantino();
++    default:
++      // Singly-charged MIP fallback (m = 105.658 MeV, |q| = 1 e).
++      return Acts::ParticleHypothesis::muon();
++  }
++}
++
++/// Shortest signed angular difference (a - b) wrapped into [-pi, pi) radians.
++/// Returns quiet NaN if either input is non-finite.
++template <typename T>
++inline T periodicPhiDiff(T a, T b) {
++  static_assert(std::is_floating_point_v<T>,
++                "periodicPhiDiff requires a floating-point type");
++  if (!std::isfinite(a) || !std::isfinite(b)) {
++    return std::numeric_limits<T>::quiet_NaN();
++  }
++  return Acts::detail::difference_periodic<T>(
++      a, b, static_cast<T>(2) * std::numbers::pi_v<T>);
++}
++
++/// Checked double-to-float narrowing returning quiet NaN on non-finite values
++/// or magnitudes exceeding FLT_MAX (avoids float-cast-overflow UB).
++inline float safeFloat(double value) noexcept {
++  constexpr double kMaxFloat =
++      static_cast<double>(std::numeric_limits<float>::max());
++  if (!std::isfinite(value) || std::abs(value) > kMaxFloat) {
++    return std::numeric_limits<float>::quiet_NaN();
++  }
++  return static_cast<float>(value);
++}
++
++/// Checked standard deviation sqrt(variance) as float.
++/// Returns quiet NaN for non-finite, zero, or negative variances, or when
++/// sqrt(variance) overflows or underflows to 0 in float.
++inline float safeError(double variance) noexcept {
++  if (!std::isfinite(variance) || !(variance > 0.0)) {
++    return std::numeric_limits<float>::quiet_NaN();
++  }
++  const float err = safeFloat(std::sqrt(variance));
++  return (std::isfinite(err) && err > 0.0f)
++             ? err
++             : std::numeric_limits<float>::quiet_NaN();
++}
++
++/// Checked normalized pull residual / sqrt(variance) as float.
++/// Uses the same valid variance domain as safeError while computing
++/// residual / sigma in double precision before narrowing.
++inline float safePull(double residual, double variance) noexcept {
++  if (!std::isfinite(residual) || !std::isfinite(safeError(variance))) {
++    return std::numeric_limits<float>::quiet_NaN();
++  }
++  return safeFloat(residual / std::sqrt(variance));
++}
++
++/// Convert a truth q/p value from legacy Athena MeV^-1 units to ACTS native
++/// GeV^-1 units (Acts::UnitConstants::MeV == 1e-3).
++inline constexpr double truthQopMeVToGeV(double qopMeV) noexcept {
++  return qopMeV / Acts::UnitConstants::MeV;
++}
++
++}  // namespace FaserActsKalman
++
++#endif  // TRACKINGTRUTHUTILS_TRUTHPDGHELPERS_H
+diff --git a/Tracking/Acts/TrackingTruthUtils/test/TruthPDGHelpers_test.cxx b/Tracking/Acts/TrackingTruthUtils/test/TruthPDGHelpers_test.cxx
+new file mode 100644
+index 00000000..fc442177
+--- /dev/null
++++ b/Tracking/Acts/TrackingTruthUtils/test/TruthPDGHelpers_test.cxx
+@@ -0,0 +1,146 @@
++// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++// Unit tests for TrackingTruthUtils/TruthPDGHelpers.h.
++
++#include "TrackingTruthUtils/TruthPDGHelpers.h"
++
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <numbers>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++void require(bool condition, const std::string& message) {
++  if (!condition) {
++    throw std::runtime_error(message);
++  }
++}
++
++void requireNear(double actual, double expected, double tol,
++                 const std::string& label) {
++  require(std::isfinite(actual) && std::isfinite(expected),
++          label + ": non-finite value");
++  if (std::abs(actual - expected) > tol) {
++    throw std::runtime_error(label + ": expected " + std::to_string(expected) +
++                             ", got " + std::to_string(actual));
++  }
++}
++
++void testPdgToCharge() {
++  struct Case {
++    int pdg;
++    double q;
++    const char* name;
++  };
++  const std::array<Case, 24> cases = {{
++      {11, -1.0, "e-"},     {13, -1.0, "mu-"},    {15, -1.0, "tau-"},
++      {12, 0.0, "nu_e"},    {14, 0.0, "nu_mu"},   {22, 0.0, "gamma"},
++      {23, 0.0, "Z0"},      {24, +1.0, "W+"},     {211, +1.0, "pi+"},
++      {321, +1.0, "K+"},    {411, +1.0, "D+"},    {431, +1.0, "D_s+"},
++      {521, +1.0, "B+"},    {541, +1.0, "B_c+"},  {2212, +1.0, "p"},
++      {3222, +1.0, "Sig+"}, {3112, -1.0, "Sig-"}, {3312, -1.0, "Xi-"},
++      {3334, -1.0, "Om-"},  {111, 0.0, "pi0"},    {130, 0.0, "K_L0"},
++      {310, 0.0, "K_S0"},   {2112, 0.0, "n"},     {3122, 0.0, "Lambda"},
++  }};
++  for (const auto& c : cases) {
++    require(FaserActsKalman::pdgToCharge(c.pdg) == c.q,
++            std::string("pdgToCharge mismatch: ") + c.name);
++    require(FaserActsKalman::pdgToCharge(-c.pdg) == -c.q,
++            std::string("pdgToCharge C-symmetry failed: ") + c.name);
++  }
++  require(FaserActsKalman::pdgToCharge(0) == 0.0, "pdg=0");
++  require(FaserActsKalman::pdgToCharge(999999) == 0.0, "pdg=unknown");
++  require(FaserActsKalman::pdgToCharge(std::numeric_limits<int>::min()) == 0.0,
++          "pdg=INT_MIN");
++}
++
++void testParticleHypothesis() {
++  struct MassCase {
++    int absPdg;
++    double massGeV;
++    double tolGeV;
++    const char* name;
++  };
++  const std::array<MassCase, 6> charged = {{
++      {11, 0.00051099895, 1e-6, "e"},
++      {13, 0.1056583755, 1e-5, "mu"},
++      {15, 1.77686, 1e-5, "tau"},
++      {211, 0.13957039, 1e-5, "pi"},
++      {321, 0.493677, 1e-5, "K"},
++      {2212, 0.938272088, 1e-5, "p"},
++  }};
++  for (const auto& c : charged) {
++    const auto hPos = FaserActsKalman::actsParticleHypothesis(c.absPdg);
++    const auto hNeg = FaserActsKalman::actsParticleHypothesis(-c.absPdg);
++    require(hPos == hNeg, std::string("charge conjugate mismatch: ") + c.name);
++    require(hPos.absoluteCharge() == 1.0f,
++            std::string("unit |q| expected: ") + c.name);
++    requireNear(hPos.mass(), c.massGeV, c.tolGeV, c.name);
++  }
++  require(FaserActsKalman::actsParticleHypothesis(22) ==
++              Acts::ParticleHypothesis::photon(),
++          "photon");
++  require(FaserActsKalman::actsParticleHypothesis(111) ==
++              Acts::ParticleHypothesis::pion0(),
++          "pi0");
++  require(FaserActsKalman::actsParticleHypothesis(2112) ==
++              Acts::ParticleHypothesis::geantino(),
++          "neutron");
++  require(FaserActsKalman::actsParticleHypothesis(std::numeric_limits<int>::min()) ==
++              Acts::ParticleHypothesis::muon(),
++          "INT_MIN fallback");
++}
++
++void testPeriodicPhiAndSafeStats() {
++  constexpr double kPi = std::numbers::pi;
++  requireNear(FaserActsKalman::periodicPhiDiff(kPi - 0.01, -kPi + 0.01), -0.02,
++              1e-12, "wrap +pi/-pi");
++  requireNear(FaserActsKalman::periodicPhiDiff(-kPi + 0.01, kPi - 0.01), +0.02,
++              1e-12, "wrap -pi/+pi");
++  require(std::isnan(FaserActsKalman::periodicPhiDiff(
++              std::numeric_limits<double>::quiet_NaN(), 0.0)),
++          "periodicPhiDiff NaN");
++
++  requireNear(FaserActsKalman::safeFloat(1.25), 1.25, 1e-7, "safeFloat");
++  require(std::isnan(FaserActsKalman::safeFloat(1e300)), "safeFloat(overflow)");
++  require(std::isnan(FaserActsKalman::safeFloat(
++              std::numeric_limits<double>::quiet_NaN())),
++          "safeFloat(NaN)");
++
++  requireNear(FaserActsKalman::safeError(4.0e-4), 0.02, 1e-7, "safeError");
++  require(std::isnan(FaserActsKalman::safeError(0.0)), "safeError(0)");
++  require(std::isnan(FaserActsKalman::safeError(-1.0)), "safeError(<0)");
++  require(std::isnan(FaserActsKalman::safeError(
++              std::numeric_limits<double>::infinity())),
++          "safeError(inf)");
++
++  requireNear(FaserActsKalman::safePull(0.04, 4.0e-4), 2.0, 1e-6, "safePull");
++  require(std::isnan(FaserActsKalman::safePull(0.1, 0.0)), "safePull(var=0)");
++  require(std::isnan(FaserActsKalman::safePull(0.1, -1e-4)), "safePull(var<0)");
++  require(std::isnan(FaserActsKalman::safePull(
++              std::numeric_limits<double>::quiet_NaN(), 1.0)),
++          "safePull(NaN)");
++
++  requireNear(FaserActsKalman::truthQopMeVToGeV(1.0e-5), 1.0e-2, 1e-12,
++              "truthQopMeVToGeV(+)");
++  requireNear(FaserActsKalman::truthQopMeVToGeV(-1.0e-5), -1.0e-2, 1e-12,
++              "truthQopMeVToGeV(-)");
++}
++
++}  // namespace
++
++int main() {
++  try {
++    testPdgToCharge();
++    testParticleHypothesis();
++    testPeriodicPhiAndSafeStats();
++    std::cout << "TruthPDGHelpers_test: PASSED\n";
++    return 0;
++  } catch (const std::exception& e) {
++    std::cerr << "TruthPDGHelpers_test FAILED: " << e.what() << "\n";
++    return 1;
++  }
++}
+-- 
+2.52.1
+

@@ -1,0 +1,848 @@
+From 0bced929cb838ffd3f9bdd17958ebba56561dde1 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 13:41:55 +0100
+Subject: [PATCH 1/3] Adapt material mapping and JSON/track writers to rotated
+ frame and harden I/O
+
+---
+ .../src/FaserActsMaterialJsonWriterTool.cxx   |  82 ++++++++
+ .../src/FaserActsMaterialJsonWriterTool.h     |   8 +-
+ .../src/FaserActsMaterialMapping.cxx          | 197 +++++++++++-------
+ .../src/FaserActsMaterialMapping.h            |   9 +-
+ .../src/FaserActsMaterialTrackWriterSvc.cxx   | 196 +++++++++++------
+ .../src/FaserActsMaterialTrackWriterSvc.h     |  16 +-
+ .../src/FaserActsSurfaceMappingTool.cxx       |   3 +-
+ .../src/FaserActsSurfaceMappingTool.h         |   2 +
+ .../src/FaserActsVolumeMappingTool.cxx        |   5 +-
+ .../src/FaserActsVolumeMappingTool.h          |   2 +
+ 10 files changed, 369 insertions(+), 151 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
+index b138bc60..665db7d3 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
+@@ -7,10 +7,72 @@
+ #include "ActsInterop/Logger.h"
+ 
+ 
++#include <nlohmann/json.hpp>
++
+ #include <fstream>
++#include <iomanip>
+ #include <ios>
+ #include <iostream>
+ #include <stdexcept>
++#include <utility>
++
++namespace {
++
++void transposeRotationArray(nlohmann::json& jTransform) {
++  if (!jTransform.is_object()) {
++    return;
++  }
++  auto rotIt = jTransform.find("rotation");
++  if (rotIt == jTransform.end() || !rotIt->is_array() || rotIt->size() != 9) {
++    return;
++  }
++  std::swap((*rotIt)[1], (*rotIt)[3]);
++  std::swap((*rotIt)[2], (*rotIt)[6]);
++  std::swap((*rotIt)[5], (*rotIt)[7]);
++}
++
++// ACTS v32.0.2 Transform3JsonConverter::toJson defaults to Options::transpose = true
++// while fromJson reads rotation matrices in row-major order, causing rotated
++// transforms (R != R^T) to roundtrip as R^T. Normalize serialized rotation
++// arrays back to row-major order so output JSON roundtrips identically through
++// MaterialMapJsonConverter::jsonToMaterialMaps and TransformingJsonMaterialDecorator.
++void normalizeMaterialMapRotationsToRowMajor(nlohmann::json& root) {
++  for (const char* section : {"Surfaces", "Volumes"}) {
++    auto secIt = root.find(section);
++    if (secIt == root.end() || !secIt->is_object()) {
++      continue;
++    }
++    auto entriesIt = secIt->find("entries");
++    if (entriesIt == secIt->end() || !entriesIt->is_array()) {
++      continue;
++    }
++    for (auto& entry : *entriesIt) {
++      if (!entry.is_object()) {
++        continue;
++      }
++      auto valIt = entry.find("value");
++      if (valIt == entry.end() || !valIt->is_object()) {
++        continue;
++      }
++      if (auto trfIt = valIt->find("transform"); trfIt != valIt->end()) {
++        transposeRotationArray(*trfIt);
++      }
++      auto matIt = valIt->find("material");
++      if (matIt == valIt->end() || !matIt->is_object()) {
++        continue;
++      }
++      auto buIt = matIt->find("binUtility");
++      if (buIt == matIt->end() || !buIt->is_object()) {
++        continue;
++      }
++      if (auto trfIt = buIt->find("transform"); trfIt != buIt->end()) {
++        transposeRotationArray(*trfIt);
++      }
++    }
++  }
++}
++
++}  // namespace
+ 
+ // FaserActsMaterialJsonWriterTool::FaserActsMaterialJsonWriterTool(const std::string& type, const std::string& name, const IInterface* parent) :
+ //   base_class(type, name, parent)
+@@ -29,6 +91,10 @@ FaserActsMaterialJsonWriterTool::initialize()
+ 
+ //  m_cfg.name = "FaserActsJsonGeometryConverter";
+ //  m_cfg.logger = makeActsAthenaLogger(this, "FaserActsJsonGeometryConverter");
++  ATH_CHECK(m_trackingGeometryTool.retrieve());
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_cfg.context = m_faserGeoContext.context();
++
+   m_cfg.processSensitives = m_processSensitives;
+   m_cfg.processApproaches = m_processApproaches;
+   m_cfg.processRepresenting = m_processRepresenting;
+@@ -47,9 +113,17 @@ FaserActsMaterialJsonWriterTool::write(const Acts::MaterialMapJsonConverter::Det
+   // Evoke the converter
+   Acts::MaterialMapJsonConverter jmConverter(m_cfg, Acts::Logging::INFO);
+   auto jout = jmConverter.materialMapsToJson(detMaterial);
++  normalizeMaterialMapRotationsToRowMajor(jout);
+   // And write the file
+   std::ofstream ofj(m_filePath);
++  if (!ofj.is_open()) {
++    throw std::runtime_error("Unable to open material JSON output file: " + m_filePath.value());
++  }
+   ofj << std::setw(4) << jout << std::endl;
++  ofj.close();
++  if (!ofj.good()) {
++    throw std::runtime_error("Failed writing material JSON output file: " + m_filePath.value());
++  }
+ }
+ 
+ void
+@@ -59,7 +133,15 @@ FaserActsMaterialJsonWriterTool::write(const Acts::TrackingGeometry& tGeometry)
+   // Evoke the converter
+   Acts::MaterialMapJsonConverter jmConverter(m_cfg, Acts::Logging::INFO);
+   auto jout = jmConverter.trackingGeometryToJson(tGeometry);
++  normalizeMaterialMapRotationsToRowMajor(jout);
+   // And write the file
+   std::ofstream ofj(m_filePath);
++  if (!ofj.is_open()) {
++    throw std::runtime_error("Unable to open geometry JSON output file: " + m_filePath.value());
++  }
+   ofj << std::setw(4) << jout << std::endl;
++  ofj.close();
++  if (!ofj.good()) {
++    throw std::runtime_error("Failed writing geometry JSON output file: " + m_filePath.value());
++  }
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
+index 2e3b95fa..2371e39e 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
+@@ -9,10 +9,13 @@
+ #include "AthenaBaseComps/AthAlgTool.h"
+ #include "AthenaBaseComps/AthService.h"
+ #include "GaudiKernel/IInterface.h"
++#include "GaudiKernel/ToolHandle.h"
+ #include "Gaudi/Property.h"  /*no forward decl: typedef*/
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsMaterialJsonWriterTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+ // ACTS
+ #include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
+@@ -43,7 +46,10 @@ public:
+ 
+ private:
+ 
+-Acts::MaterialMapJsonConverter::Config m_cfg;
++  ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool{
++      this, "TrackingGeometryTool", "FaserActsTrackingGeometryTool"};
++  FaserActsGeometryContext m_faserGeoContext;
++  Acts::MaterialMapJsonConverter::Config m_cfg;
+ 
+   Gaudi::Property<std::string> m_filePath{this, "OutputFile", "material-maps.json", "Output json file for the Material Map"};
+   Gaudi::Property<bool> m_processSensitives{this, "processSensitives", true, "Write sensitive surface to the json file"};
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
+index f2605b14..4b942aa4 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
+@@ -21,8 +21,11 @@
+ #include "FaserActsGeometryInterfaces/IFaserActsPropStepRootWriterSvc.h"
+ 
+ // STL
++#include <cmath>
+ #include <fstream>
++#include <functional>
+ #include <string>
++#include <vector>
+ 
+ //TEST
+ #include "Acts/Propagator/ActionList.hpp"
+@@ -36,8 +39,8 @@ FaserActsMaterialMapping::FaserActsMaterialMapping(const std::string &name,
+   : AthReentrantAlgorithm(name, pSvcLocator),
+   m_materialTrackWriterSvc("FaserActsMaterialTrackWriterSvc", name),
+   m_inputMaterialStepCollection("MaterialStepRecords"),
+-  m_mappingState(m_gctx,m_mctx),
+-  m_mappingStateVol(m_gctx,m_mctx)
++  m_mappingState(m_gctx, m_mctx),
++  m_mappingStateVol(m_volumeGctx, m_mctx)
+ {}
+ 
+ StatusCode FaserActsMaterialMapping::initialize() {
+@@ -48,79 +51,133 @@ StatusCode FaserActsMaterialMapping::initialize() {
+     return StatusCode::FAILURE;
+   }
+ 
+-  ATH_CHECK(m_materialTrackWriterSvc.retrieve() );
+-  if(m_mapSurfaces){
+-    ATH_CHECK(m_surfaceMappingTool.retrieve() );
++  ATH_CHECK(m_materialTrackWriterSvc.retrieve());
++  if (m_mapSurfaces) {
++    ATH_CHECK(m_surfaceMappingTool.retrieve());
++    const IFaserActsTrackingGeometryTool* surfTgTool =
++        m_surfaceMappingTool->trackingGeometryTool();
++    if (surfTgTool == nullptr) {
++      ATH_MSG_ERROR("SurfaceMappingTool TrackingGeometryTool is null in " << name());
++      return StatusCode::FAILURE;
++    }
++    m_faserGeoContext = surfTgTool->getNominalGeometryContext();
++    m_gctx = m_faserGeoContext.context();
+     m_mappingState = m_surfaceMappingTool->mappingState();
++    m_mappingState.geoContext = std::cref(m_gctx);
++    m_mappingState.magFieldContext = std::cref(m_mctx);
+   }
+-  if(m_mapVolumes){
+-    ATH_CHECK(m_volumeMappingTool.retrieve() );
++  if (m_mapVolumes) {
++    ATH_CHECK(m_volumeMappingTool.retrieve());
++    const IFaserActsTrackingGeometryTool* volTgTool =
++        m_volumeMappingTool->trackingGeometryTool();
++    if (volTgTool == nullptr) {
++      ATH_MSG_ERROR("VolumeMappingTool TrackingGeometryTool is null in " << name());
++      return StatusCode::FAILURE;
++    }
++    m_volumeFaserGeoContext = volTgTool->getNominalGeometryContext();
++    m_volumeGctx = m_volumeFaserGeoContext.context();
+     m_mappingStateVol = m_volumeMappingTool->mappingState();
++    m_mappingStateVol.geoContext = std::cref(m_volumeGctx);
++    m_mappingStateVol.magFieldContext = std::cref(m_mctx);
+   }
+-  ATH_CHECK(m_materialJsonWriterTool.retrieve() );
+-  ATH_CHECK(m_inputMaterialStepCollection.initialize() );
++  if (m_mapSurfaces && m_mapVolumes &&
++      m_volumeFaserGeoContext.geometryRotation != m_faserGeoContext.geometryRotation) {
++    ATH_MSG_ERROR("GeometryRotation mismatch between SurfaceMappingTool ("
++                  << m_faserGeoContext.geometryRotation << ") and VolumeMappingTool ("
++                  << m_volumeFaserGeoContext.geometryRotation << ") in " << name());
++    return StatusCode::FAILURE;
++  }
++  ATH_CHECK(m_materialJsonWriterTool.retrieve());
++  ATH_CHECK(m_inputMaterialStepCollection.initialize());
+   return StatusCode::SUCCESS;
+ }
+ 
+ StatusCode FaserActsMaterialMapping::execute(const EventContext &ctx) const {
+   ATH_MSG_VERBOSE(name() << "::" << __FUNCTION__);
+ 
++  const Acts::Transform3 trafo = m_mapSurfaces
++                                     ? m_faserGeoContext.transformation()
++                                     : m_volumeFaserGeoContext.transformation();
++
+   Acts::RecordedMaterialTrack mTrack;
+   SG::ReadHandle<Trk::MaterialStepCollection> materialStepCollection(m_inputMaterialStepCollection, ctx);
++  if (!materialStepCollection.isValid()) {
++    ATH_MSG_ERROR("Invalid MaterialStepCollection handle in " << name());
++    return StatusCode::FAILURE;
++  }
++
++  // Filter physical Geant4 material steps within the active detector z range (-1920, 2500) mm.
++  std::vector<const Trk::MaterialStep*> filteredSteps;
++  filteredSteps.reserve(materialStepCollection->size());
++  for (const Trk::MaterialStep* mat : *materialStepCollection) {
++    if (mat != nullptr && mat->hitZ() > -1920.0 && mat->hitZ() < 2500.0) {
++      filteredSteps.push_back(mat);
++    }
++  }
++  if (filteredSteps.size() < 2) {
++    return StatusCode::SUCCESS;
++  }
++
++  const Trk::MaterialStep* frontStep = filteredSteps.front();
++  const Trk::MaterialStep* backStep = filteredSteps.back();
++  const double x_length = backStep->hitX() - frontStep->hitX();
++  const double y_length = backStep->hitY() - frontStep->hitY();
++  const double z_length = backStep->hitZ() - frontStep->hitZ();
+ 
+-  //make material track collection
+-  Trk::MaterialStepCollection::const_iterator iter = materialStepCollection->begin();
+-  Trk::MaterialStepCollection::const_iterator iter_end = materialStepCollection->end();
+-  Trk::MaterialStepCollection* newmaterialStepCollection= new Trk::MaterialStepCollection;
+-  //remove the material at Z>2500mm
+-  //need further study
+-  for(; iter != iter_end; ++iter){
+-    const Trk::MaterialStep* mat = *iter;
+-    Trk::MaterialStep* newmat  = const_cast<Trk::MaterialStep*>(mat);
+-    //remove the magnets, need to be updated
+-//    if((newmat->hitZ()<-1600&&newmat->hitZ()>-1920)||(newmat->hitZ()>-200&&newmat->hitZ()<100)||(newmat->hitZ()>1000&&newmat->hitZ()<1300)||(newmat->hitZ()>2000&&newmat->hitZ()<2500))
+-    if(newmat->hitZ()>-1920&&newmat->hitZ()<2500)
+-      newmaterialStepCollection->push_back(newmat);
++  const double total_len = std::sqrt(
++      x_length * x_length + y_length * y_length + z_length * z_length);
++  if (!std::isfinite(total_len) || total_len <= 0.0 ||
++      !std::isfinite(z_length) || std::abs(z_length) <= 1e-9) {
++    ATH_MSG_WARNING("Skipping material track with degenerate or non-finite span "
++                    "(total_len=" << total_len << ", z_length=" << z_length << ")");
++    return StatusCode::SUCCESS;
+   }
+-  if(newmaterialStepCollection->size()<1)
++
++  const double inv_total_len = 1.0 / total_len;
++  // Project initial vertex to upstream/downstream z boundary along step direction
++  // so forward (+z) tracks start at -4000 mm and backward (-z) tracks start at +4000 mm.
++  const double z_ini = (z_length >= 0.0) ? -4000.0 : 4000.0;
++  const double dz_front_back = frontStep->hitZ() - backStep->hitZ();
++  const Acts::Vector3 v_pos_faser{
++      frontStep->hitX() - (frontStep->hitZ() - z_ini) * (frontStep->hitX() - backStep->hitX()) / dz_front_back,
++      frontStep->hitY() - (frontStep->hitZ() - z_ini) * (frontStep->hitY() - backStep->hitY()) / dz_front_back,
++      z_ini};
++  const Acts::Vector3 v_imp_faser{
++      x_length * inv_total_len,
++      y_length * inv_total_len,
++      z_length * inv_total_len};
++  if (!v_pos_faser.allFinite() || !v_imp_faser.allFinite()) {
++    ATH_MSG_WARNING("Skipping material track with non-finite initial state");
+     return StatusCode::SUCCESS;
++  }
+ 
+-  /* test */
+   std::vector<Acts::MaterialInteraction> nStep;
++  nStep.reserve(filteredSteps.size());
+   Acts::RecordedMaterial recorded;
+-  double sum_X0 = 0;
+-  double sum_L0 = 0;
+-
+-  double x_length = newmaterialStepCollection->back()->hitX() - newmaterialStepCollection->front()->hitX();
+-  double y_length = newmaterialStepCollection->back()->hitY() - newmaterialStepCollection->front()->hitY();
+-  double z_length = newmaterialStepCollection->back()->hitZ() - newmaterialStepCollection->front()->hitZ();
+-
+-  double norm = 1/(std::sqrt(x_length*x_length +
+-	y_length*y_length +
+-	z_length*z_length));
+-  //set the initial z position to -4000
+-  double z_ini=-4000.;
+-  Acts::Vector3 v_pos{newmaterialStepCollection->front()->hitX()-(newmaterialStepCollection->front()->hitZ()-z_ini)*(newmaterialStepCollection->front()->hitX()-newmaterialStepCollection->back()->hitX())/(newmaterialStepCollection->front()->hitZ()-newmaterialStepCollection->back()->hitZ()),newmaterialStepCollection->front()->hitY()-(newmaterialStepCollection->front()->hitZ()-z_ini)*(newmaterialStepCollection->front()->hitY()-newmaterialStepCollection->back()->hitY())/(newmaterialStepCollection->front()->hitZ()-newmaterialStepCollection->back()->hitZ()),z_ini};
+-  Acts::Vector3 v_imp{x_length*norm, y_length*norm, z_length*norm};
+-  Acts::Vector3 prev_pos = v_pos;
+-  for(auto const step: *newmaterialStepCollection) {
++  double sum_X0 = 0.0;
++  double sum_L0 = 0.0;
+ 
++  Acts::Vector3 prev_pos_faser = v_pos_faser;
++  for (const Trk::MaterialStep* step : filteredSteps) {
+     Acts::MaterialInteraction interaction;
+ 
+-    Acts::Vector3 pos{step->hitX(), step->hitY(), step->hitZ()};
+-    Acts::MaterialSlab matProp(Acts::Material::fromMassDensity(step->x0(), step->l0(), step->A(), step->Z(), (step->rho() * Acts::UnitConstants::g) ),step->steplength());
+-    interaction.position = pos;
++    const Acts::Vector3 pos_faser{step->hitX(), step->hitY(), step->hitZ()};
++    const Acts::MaterialSlab matProp(
++        Acts::Material::fromMassDensity(
++            step->x0(), step->l0(), step->A(), step->Z(),
++            (step->rho() * Acts::UnitConstants::g)),
++        step->steplength());
+ 
+-    double x_dir = pos.x() - prev_pos.x();
+-    double y_dir = pos.y() - prev_pos.y();
+-    double z_dir = pos.z() - prev_pos.z();
+-    double norm_dir = 1/(std::sqrt(x_dir*x_dir +
+-	  y_dir*y_dir +
+-	  z_dir*z_dir));
++    const Acts::Vector3 delta_faser = pos_faser - prev_pos_faser;
++    const double step_dist = delta_faser.norm();
++    const Acts::Vector3 dir_faser =
++        (std::isfinite(step_dist) && step_dist > 0.0)
++            ? Acts::Vector3(delta_faser / step_dist)
++            : v_imp_faser;
+ 
+-    Acts::Vector3 dir{x_dir * norm_dir, y_dir * norm_dir, z_dir * norm_dir};
+-    interaction.direction = dir;
+-    prev_pos = pos;
++    interaction.position = trafo * pos_faser;
++    interaction.direction = trafo.linear() * dir_faser;
++    prev_pos_faser = pos_faser;
+     interaction.materialSlab = matProp;
+     sum_X0 += step->steplengthInX0();
+     sum_L0 += step->steplengthInL0();
+@@ -128,28 +185,24 @@ StatusCode FaserActsMaterialMapping::execute(const EventContext &ctx) const {
+   }
+   recorded.materialInX0 = sum_X0;
+   recorded.materialInL0 = sum_L0;
+-  recorded.materialInteractions = nStep;
+-
+-  mTrack = std::make_pair(std::make_pair(v_pos, v_imp), recorded);
++  recorded.materialInteractions = std::move(nStep);
+ 
+-  if(m_mapSurfaces){
+-    ATH_MSG_INFO(name() << " start surface mapping");
+-    auto mappingState
+-      = const_cast<Acts::SurfaceMaterialMapper::State *>(&m_mappingState);
+-    auto context = m_surfaceMappingTool->trackingGeometryTool()->getNominalGeometryContext().context();
+-    std::reference_wrapper<const Acts::GeometryContext> geoContext(context);
+-    mappingState->geoContext = geoContext;
++  const Acts::Vector3 v_pos = trafo * v_pos_faser;
++  const Acts::Vector3 v_imp = trafo.linear() * v_imp_faser;
++  mTrack = std::make_pair(std::make_pair(v_pos, v_imp), std::move(recorded));
+ 
+-    m_surfaceMappingTool->mapper()->mapMaterialTrack(*mappingState, mTrack);
+-  }
+-  if(m_mapVolumes){
+-    ATH_MSG_INFO(name() << " start volume mapping");
+-    auto mappingStateVol
+-      = const_cast<Acts::VolumeMaterialMapper::State *>(&m_mappingStateVol);
+-    auto context = m_volumeMappingTool->trackingGeometryTool()->getNominalGeometryContext().context();
+-    std::reference_wrapper<const Acts::GeometryContext> geoContext(context);
+-    mappingStateVol->geoContext = geoContext;
+-    m_volumeMappingTool->mapper()->mapMaterialTrack(*mappingStateVol, mTrack);
++  {
++    // Serialize accumulation into member mapping states under AthReentrantAlgorithm;
++    // State::geoContext remains bound to member-owned m_gctx / m_volumeGctx.
++    std::lock_guard<std::mutex> lock(m_mappingMutex);
++    if (m_mapSurfaces) {
++      ATH_MSG_INFO(name() << " start surface mapping");
++      m_surfaceMappingTool->mapper()->mapMaterialTrack(m_mappingState, mTrack);
++    }
++    if (m_mapVolumes) {
++      ATH_MSG_INFO(name() << " start volume mapping");
++      m_volumeMappingTool->mapper()->mapMaterialTrack(m_mappingStateVol, mTrack);
++    }
+   }
+   m_materialTrackWriterSvc->write(mTrack);
+   ATH_MSG_VERBOSE(name() << " execute done");
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
+index 8ddd2a38..5d3c2485 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
+@@ -22,6 +22,7 @@
+ #include "Acts/Material/VolumeMaterialMapper.hpp"
+ // PACKAGE
+ #include "ActsGeometryInterfaces/IActsMaterialTrackWriterSvc.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsSurfaceMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsVolumeMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsMaterialJsonWriterTool.h"
+@@ -63,10 +64,14 @@ private:
+   ToolHandle<IFaserActsVolumeMappingTool>         m_volumeMappingTool{this, "VolumeMappingTool", "FaserActsVolumeMappingTool"};
+   ToolHandle<IFaserActsMaterialJsonWriterTool>    m_materialJsonWriterTool{this, "MaterialJsonWriterTool", "FaserActsMaterialJsonWriterTool"};
+ 
++  FaserActsGeometryContext                        m_faserGeoContext;
++  FaserActsGeometryContext                        m_volumeFaserGeoContext;
+   Acts::MagneticFieldContext                      m_mctx;
+   Acts::GeometryContext                           m_gctx;
+-  Acts::SurfaceMaterialMapper::State              m_mappingState;
+-  Acts::VolumeMaterialMapper::State               m_mappingStateVol;
++  Acts::GeometryContext                           m_volumeGctx;
++  mutable std::mutex                              m_mappingMutex;
++  mutable Acts::SurfaceMaterialMapper::State      m_mappingState;
++  mutable Acts::VolumeMaterialMapper::State       m_mappingStateVol;
+ };
+ 
+ #endif // ActsGeometry_ActsExtrapolation_h
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
+index 2070de63..510455ec 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
+@@ -27,15 +27,47 @@ FaserActsMaterialTrackWriterSvc::FaserActsMaterialTrackWriterSvc( const std::str
+   m_trackingGeometrySvc("FaserActsTrackingGeometrySvc", name) {
+   }
+ 
++FaserActsMaterialTrackWriterSvc::~FaserActsMaterialTrackWriterSvc() {
++  {
++    std::lock_guard<std::mutex> lock(m_writeMutex);
++    m_doEnd = true;
++  }
++  m_queueSpaceCv.notify_all();
++  m_writeCv.notify_all();
++  if (m_writeThread.joinable()) {
++    m_writeThread.join();
++  }
++  if (p_tFile != nullptr) {
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    p_tree = nullptr;
++  }
++}
++
+   StatusCode
+ FaserActsMaterialTrackWriterSvc::initialize()
+ {
++  ATH_CHECK(m_trackingGeometrySvc.retrieve());
+ 
+   std::string filePath = m_filePath;
+   std::string treeName = m_treeName;
+   p_tFile = TFile::Open(filePath.c_str(), "RECREATE");
++  if (p_tFile == nullptr || p_tFile->IsZombie()) {
++    ATH_MSG_ERROR("Unable to open material track output file: " << filePath);
++    delete p_tFile;
++    p_tFile = nullptr;
++    return StatusCode::FAILURE;
++  }
+   p_tFile->cd();
+   p_tree = new TTree(treeName.c_str(), treeName.c_str());
++  if (p_tree == nullptr) {
++    ATH_MSG_ERROR("Unable to create material track TTree: " << treeName);
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    return StatusCode::FAILURE;
++  }
+ 
+   p_tree->Branch("v_x", &m_v_x);
+   p_tree->Branch("v_y", &m_v_y);
+@@ -77,7 +109,12 @@ FaserActsMaterialTrackWriterSvc::initialize()
+ 
+   ATH_MSG_INFO("Starting writer thread");
+   ATH_MSG_DEBUG("Maximum queue size is set to:" << m_maxQueueSize);
+-  m_doEnd = false;
++  {
++    std::lock_guard<std::mutex> lock(m_writeMutex);
++    m_doEnd = false;
++    m_writtenTracks = 0;
++  }
++  m_writeFailed.store(false);
+   m_writeThread = std::thread(&FaserActsMaterialTrackWriterSvc::writerThread, this);
+ 
+   return StatusCode::SUCCESS;
+@@ -86,83 +123,90 @@ FaserActsMaterialTrackWriterSvc::initialize()
+   StatusCode
+ FaserActsMaterialTrackWriterSvc::finalize()
+ {
+-
+   ATH_MSG_INFO("Waiting for writer thread to finish.");
+-  m_doEnd = true;
+-  m_writeThread.join();
+-  ATH_MSG_INFO("Writer thread has terminated.");
+-
+-  ATH_MSG_INFO("Closing TFile");
+-  p_tFile->cd();
+-  p_tree->FlushBaskets();
+-  p_tree->AutoSave();
+-  p_tree->Write();
+-  p_tFile->Write();
+-  p_tFile->Close();
++  {
++    std::lock_guard<std::mutex> lock(m_writeMutex);
++    m_doEnd = true;
++  }
++  m_queueSpaceCv.notify_all();
++  m_writeCv.notify_all();
++  if (m_writeThread.joinable()) {
++    m_writeThread.join();
++  }
++  ATH_MSG_INFO("Writer thread has terminated (written=" << m_writtenTracks << ").");
++
++  bool ioOk = !m_writeFailed.load();
++  if (p_tFile != nullptr && p_tree != nullptr) {
++    ATH_MSG_INFO("Closing TFile");
++    p_tFile->cd();
++    if (p_tree->FlushBaskets() < 0) {
++      ATH_MSG_ERROR("Failed flushing TTree baskets for " << m_filePath.value());
++      ioOk = false;
++    }
++    if (p_tree->Write("", TObject::kOverwrite) <= 0) {
++      ATH_MSG_ERROR("Failed writing material track TTree for " << m_filePath.value());
++      ioOk = false;
++    }
++    if (p_tFile->TestBit(TFile::kWriteError)) {
++      ATH_MSG_ERROR("TFile write error flagged on " << m_filePath.value());
++      ioOk = false;
++    }
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    p_tree = nullptr;
++  } else if (p_tFile != nullptr) {
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    ioOk = false;
++  } else {
++    ioOk = false;
++  }
+ 
+-  return StatusCode::SUCCESS;
++  return ioOk ? StatusCode::SUCCESS : StatusCode::FAILURE;
+ }
+ 
+   void
+ FaserActsMaterialTrackWriterSvc::write(const Acts::RecordedMaterialTrack& mTrack)
+ {
+-  std::lock_guard<std::mutex> lock(m_writeMutex);
+-
+-  ATH_MSG_VERBOSE("Appending material track to write queue");
+-  m_mTracks.push_back(mTrack);
++  {
++    std::unique_lock<std::mutex> lock(m_writeMutex);
++    if (m_maxQueueSize.value() > 0 && !m_doEnd &&
++        m_mTracks.size() >= m_maxQueueSize.value()) {
++      m_queueSpaceCv.wait(lock, [this]() {
++        return m_doEnd || m_mTracks.size() < m_maxQueueSize.value();
++      });
++    }
++    if (m_doEnd) {
++      ATH_MSG_WARNING("Ignoring material track write after finalize was requested");
++      return;
++    }
++    ATH_MSG_VERBOSE("Appending material track to write queue");
++    m_mTracks.push_back(mTrack);
++  }
++  m_writeCv.notify_one();
+ }
+ 
+   void
+ FaserActsMaterialTrackWriterSvc::writerThread()
+ {
+-  using namespace std::chrono_literals;
+-  // wait until we have events
+-  while(m_mTracks.size() == 0) {
+-    std::this_thread::sleep_for(2s);
+-    if (m_doEnd) return;
+-  }
+-
+   ATH_MSG_DEBUG("Begin regular write loop");
+-  while(true) {
+-    ATH_MSG_VERBOSE("Obtaining write lock");
+-    std::unique_lock<std::mutex> lock(m_writeMutex);
+-
+-    if (m_mTracks.empty()) {
+-      lock.unlock();
+-      if (!m_doEnd) {
+-	ATH_MSG_VERBOSE("Queue was empty, delay next execution");
+-	std::this_thread::sleep_for(0.1s);
+-	continue;
+-      } else {
+-	ATH_MSG_INFO("Writer thread caught termination signal. Shutting down.");
+-
+-	return;
++  while (true) {
++    std::deque<Acts::RecordedMaterialTrack> batch;
++    {
++      std::unique_lock<std::mutex> lock(m_writeMutex);
++      m_writeCv.wait(lock, [this]() { return m_doEnd || !m_mTracks.empty(); });
++      if (m_mTracks.empty() && m_doEnd) {
++        ATH_MSG_INFO("Writer thread caught termination signal. Shutting down.");
++        return;
+       }
++      batch.swap(m_mTracks);
+     }
++    m_queueSpaceCv.notify_all();
+ 
+-
+-    if(m_mTracks.size() < m_maxQueueSize) {
+-      // just pop one
+-      ATH_MSG_VERBOSE("Queue at " << m_mTracks.size() << "/" << m_maxQueueSize
+-	  << ": Pop entry and write");
+-      Acts::RecordedMaterialTrack mTrack = std::move(m_mTracks.front());
+-      m_mTracks.pop_front();
+-      // writing can now happen without lock
+-      lock.unlock();
+-      doWrite(std::move(mTrack));
+-    }
+-    else {
+-      ATH_MSG_DEBUG("Queue at " << m_mTracks.size() << "/" << m_maxQueueSize
+-	  << ": Lock and write until empty");
+-      while(!m_mTracks.empty()) {
+-	ATH_MSG_VERBOSE("Pop entry and write");
+-	// keep the lock!
+-	Acts::RecordedMaterialTrack mTrack = std::move(m_mTracks.front());
+-	m_mTracks.pop_front();
+-	doWrite(std::move(mTrack));
+-      }
+-      ATH_MSG_DEBUG("Queue is empty, continue");
+-
++    for (auto& mTrack : batch) {
++      doWrite(mTrack);
+     }
+   }
+ }
+@@ -170,6 +214,11 @@ FaserActsMaterialTrackWriterSvc::writerThread()
+   void
+ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTrack)
+ {
++  if (p_tree == nullptr) {
++    ATH_MSG_ERROR("Output TTree is null during material track write");
++    m_writeFailed.store(true);
++    return;
++  }
+   ATH_MSG_VERBOSE("Write to tree");
+   size_t mints = mTrack.second.materialInteractions.size();
+ 
+@@ -212,7 +261,7 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+   m_step_sz.reserve(mints);
+   m_step_x.reserve(mints);
+   m_step_y.reserve(mints);
+-  m_step_ez.reserve(mints);
++  m_step_z.reserve(mints);
+   m_step_ex.reserve(mints);
+   m_step_ey.reserve(mints);
+   m_step_ez.reserve(mints);
+@@ -278,10 +327,16 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+       const Acts::Surface* surface = mint.surface;
+       Acts::GeometryIdentifier layerID;
+       if (surface) {
+-	auto gctx = std::make_unique<FaserActsGeometryContext>();
+-	gctx->alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
+-	auto sfIntersection = surface->intersect(
+-	    gctx->context(), mint.position, mint.direction, Acts::BoundaryCheck(true)).closest();
++        FaserActsGeometryContext gctx;
++        gctx.geometryRotation = m_trackingGeometrySvc->geometryRotation();
++        gctx.alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
++        if (gctx.alignmentStore == nullptr) {
++          ATH_MSG_ERROR("Nominal alignment store is null during material track write");
++          m_writeFailed.store(true);
++          return;
++        }
++        auto sfIntersection = surface->intersect(
++            gctx.context(), mint.position, mint.direction, Acts::BoundaryCheck(true)).closest();
+ 	layerID = surface->geometryId();
+ 	m_sur_id.push_back(layerID.value());
+ 	m_sur_type.push_back(surface->type());
+@@ -349,6 +404,11 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+     m_step_rho.push_back(mprops.material().massDensity());
+ 
+   }
+-  p_tree->Fill();
++  if (p_tree->Fill() < 0) {
++    ATH_MSG_ERROR("Failed filling material track TTree for " << m_filePath.value());
++    m_writeFailed.store(true);
++  } else {
++    ++m_writtenTracks;
++  }
+   ATH_MSG_VERBOSE("Write complete");
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
+index 962ffbb9..cff251da 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
+@@ -13,11 +13,12 @@
+ //#include "GaudiKernel/IInterface.h"
+ //#include "Gaudi/Property.h"  /*no forward decl: typedef*/
+ 
+-#include <vector>
++#include <atomic>
++#include <condition_variable>
+ #include <deque>
+ #include <mutex>
+ #include <thread>
+-#include <atomic>
++#include <vector>
+ 
+ #include "TTree.h"
+ #include "TFile.h"
+@@ -29,6 +30,7 @@ class FaserActsMaterialTrackWriterSvc : public extends<AthService, IActsMaterial
+     virtual StatusCode finalize() override;
+ 
+     FaserActsMaterialTrackWriterSvc( const std::string& name, ISvcLocator* svc );
++    ~FaserActsMaterialTrackWriterSvc() override;
+ 
+     virtual void
+       write(const Acts::RecordedMaterialTrack& mTrack) override;
+@@ -37,10 +39,14 @@ class FaserActsMaterialTrackWriterSvc : public extends<AthService, IActsMaterial
+ 
+     std::deque<Acts::RecordedMaterialTrack> m_mTracks;
+     std::mutex m_writeMutex;
++    std::condition_variable m_writeCv;
++    std::condition_variable m_queueSpaceCv;
+     std::thread m_writeThread;
+-    std::atomic<bool> m_doEnd;
+-    TFile* p_tFile;
+-    TTree* p_tree;
++    bool m_doEnd{false};
++    std::atomic<bool> m_writeFailed{false};
++    size_t m_writtenTracks{0};
++    TFile* p_tFile{nullptr};
++    TTree* p_tree{nullptr};
+ 
+     float m_v_x;    ///< start global x
+     float m_v_y;    ///< start global y
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
+index eff504bb..0670205b 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
+@@ -51,7 +51,8 @@ FaserActsSurfaceMappingTool::initialize()
+       std::move(propagator),
+       makeActsAthenaLogger(this, "SurfaceMaterialMapper"));
+ 
+-  m_geoContext = m_trackingGeometryTool->getNominalGeometryContext().context();
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_geoContext = m_faserGeoContext.context();
+ 
+   ATH_MSG_INFO("ACTS Surface Mapper successfully initialized");
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
+index 6dab4848..7c26b5cc 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
+@@ -13,6 +13,7 @@
+ #include "GaudiKernel/EventContext.h"
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsSurfaceMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+@@ -53,6 +54,7 @@ public:
+ 
+ private:
+   // Straight line stepper
++  FaserActsGeometryContext   m_faserGeoContext;
+   Acts::MagneticFieldContext m_magFieldContext;
+   Acts::GeometryContext      m_geoContext;
+   using SlStepper  = Acts::StraightLineStepper;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
+index 5e893ade..37911c64 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
+@@ -52,9 +52,10 @@ FaserActsVolumeMappingTool::initialize()
+       std::move(propagator),
+       makeActsAthenaLogger(this, "VolumeMaterialMapper"));
+ 
+-  m_geoContext = m_trackingGeometryTool->getNominalGeometryContext().context();
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_geoContext = m_faserGeoContext.context();
+ 
+-  ATH_MSG_INFO("ACTS Surface Mapper successfully initialized");
++  ATH_MSG_INFO("ACTS Volume Mapper successfully initialized");
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
+index 699509d3..16ce2d03 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
+@@ -13,6 +13,7 @@
+ #include "GaudiKernel/EventContext.h"
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsVolumeMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+@@ -52,6 +53,7 @@ public:
+ 
+ private:
+   // Straight line stepper
++  FaserActsGeometryContext   m_faserGeoContext;
+   Acts::MagneticFieldContext m_magFieldContext;
+   Acts::GeometryContext      m_geoContext;
+   using SlStepper  = Acts::StraightLineStepper;
+-- 
+2.52.1
+

@@ -1,0 +1,476 @@
+From c459a1103c03945a69680d32764351b72ab0a6af Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 09:42:36 +0100
+Subject: [PATCH 3/4] Use equatorial rotated covPhi, adapt KalmanFitterTool to
+ GeoModel Trk::Track, and fix states-writer OOB
+
+---
+ .../python/CKF2Alignment.py                   |   3 +-
+ .../python/CKF2Config.py                      |   4 +-
+ .../python/TI12CKF2Config.py                  |   3 +-
+ .../src/CircleFitTrackSeedTool.cxx            |   6 +-
+ .../src/FaserActsKalmanFilterAlg.cxx          |   4 +
+ .../src/KalmanFitterTool.cxx                  | 122 ++++++++----------
+ .../src/KalmanFitterTool.h                    |   6 +-
+ .../RootAlignmentDerivativesWriterTool.cxx    |   9 ++
+ .../src/RootTrajectorySummaryWriterTool.cxx   |  23 ++--
+ .../src/RootTrajectoryStatesWriterTool.cxx    |   4 +-
+ .../TruthBasedInitialParameterTool.h          |   4 -
+ .../src/TruthBasedInitialParameterTool.cxx    |   7 -
+ 12 files changed, 95 insertions(+), 100 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+index 55e1d7a9..28e6b536 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+@@ -39,8 +39,9 @@ def CKF2AlignmentCfg(flags, **kwargs):
+     track_seed_tool.removeIFT = False
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index 4517024d..73b39b82 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -45,8 +45,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     #sigma_theta = 3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+@@ -84,7 +85,6 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     trajectory_summary_writer_tool = CompFactory.RootTrajectorySummaryWriterTool()
+     trajectory_summary_writer_tool.noDiagnostics = kwargs.get("noDiagnostics", True)
+     trajectory_summary_writer_tool.FilePath = f"{actsOutputTag}_track_summary_ckf.root"
+-    trajectory_summary_writer_tool.writeMeasurements = True
+     trajectory_summary_writer_tool1 = CompFactory.RootTrajectorySummaryWriterTool()
+     #trajectory_summary_writer_tool1.noDiagnostics = kwargs.get("noDiagnostics", True)
+     trajectory_summary_writer_tool1.noDiagnostics = True
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+index 87101612..483a9b7a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+@@ -41,8 +41,9 @@ def TI12CKF2Cfg(flags, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+index f5be373d..bc872de4 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+@@ -7,6 +7,7 @@
+ #include "Identifier/Identifier.h"
+ #include "Acts/Geometry/GeometryIdentifier.hpp"
+ #include "Acts/Surfaces/PerigeeSurface.hpp"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "CircleFit.h"
+ #include "LinearFit.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
+@@ -201,9 +202,8 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+   m_sourceLinks = std::make_shared<std::vector<IndexSourceLink>>(sourceLinks);
+   // m_idLinks = std::make_shared<IdentifierLink>(identifierLinkMap);
+   m_measurements = std::make_shared<std::vector<Measurement>>(measurements);
+-  //@todo make sure this is correct 
+-  m_initialSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
++  m_initialSurface =
++      FaserActs::makeTargetPlaneSurface(origin, fgctx.transformation());
+   m_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(clusters);
+   m_used_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(used_clusters);
+   m_spacePoints = std::make_shared<std::vector<const Tracker::FaserSCT_SpacePoint*>>(spacePoints);
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
+index 3882b7e8..af97f1ec 100755
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/FaserActsKalmanFilterAlg.cxx
+@@ -95,6 +95,10 @@ StatusCode FaserActsKalmanFilterAlg::initialize() {
+   }
+  
+   const auto& fgctx = m_trackingGeometryTool->getNominalGeometryContext();
++  if (fgctx.geometryRotation) {
++    ATH_MSG_FATAL("Legacy FaserActsKalmanFilterAlg does not support TrackingGeometry.ActsGeometryRotation=True; use CKF2 instead.");
++    return StatusCode::FAILURE;
++  }
+   auto magneticField = std::make_shared<FASERMagneticFieldWrapper>(fgctx);
+   //auto magneticField = std::make_shared<FASERMagneticFieldWrapper>();
+   double reverseFilteringMomThreshold = 0.1; //@todo: needs to be validated
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+index 92e82e9d..999681a0 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+@@ -1,6 +1,7 @@
+ #include "KalmanFitterTool.h"
+ 
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "ActsInterop/IndexSourceLink.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
+ 
+@@ -9,10 +10,24 @@
+ #include "Acts/Propagator/Propagator.hpp"
+ #include "Acts/TrackFitting/GainMatrixSmoother.hpp"
+ #include "Acts/TrackFitting/GainMatrixUpdater.hpp"
++#include "Acts/Utilities/Helpers.hpp"
+ #include "TrackerIdentifier/FaserSCT_ID.h"
+ 
+ #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
+ 
++namespace {
++Acts::Transform3 geomodelToActsTransform(
++    const Acts::GeometryContext& gctx,
++    const IFaserActsTrackingGeometryTool& trackingGeometryTool) {
++  if (gctx.hasValue()) {
++    if (const auto* fgctx = gctx.get<const FaserActsGeometryContext*>()) {
++      return fgctx->transformation();
++    }
++  }
++  return trackingGeometryTool.getNominalGeometryContext().transformation();
++}
++}  // namespace
++
+ 
+ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& name, const IInterface* parent) :
+     AthAlgTool(type, name, parent) {}
+@@ -66,8 +81,8 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+                       const std::vector<Measurement>& measurements,
+                       const Acts::BoundTrackParameters& trackParameters,
+                       double origin, double cluster_z, bool removeIFTClusters) const {
+-  auto pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+   Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+   Acts::CalibrationContext calibContext = Acts::CalibrationContext();
+@@ -132,9 +147,9 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+ 	  // const auto& surface = state.referenceSurface();
+ 	  Acts::BoundVector meas = state.projector().transpose() * state.effectiveCalibrated();
+ 	  Acts::Vector2 local(meas[Acts::eBoundLoc0], meas[Acts::eBoundLoc1]);
+-	  // const Acts::Vector3 dir = Acts::makeDirectionUnitFromPhiTheta(meas[Acts::eBoundPhi], meas[Acts::eBoundTheta]);
+-	  resi.push_back({local.x(),local.y(),parameter.position(gctx).x(), parameter.position(gctx).y(), parameter.position(gctx).z(), cluster,residual(Acts::eBoundLoc0),parameter});
+-	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0)<<" "<<parameter.position(gctx).x()<<" "<<parameter.position(gctx).y()<<" "<<parameter.position(gctx).z());
++	  const Acts::Vector3 fitPosFaser = trafo.inverse() * parameter.position(gctx);
++	  resi.push_back({local.x(), local.y(), fitPosFaser.x(), fitPosFaser.y(), fitPosFaser.z(), cluster, residual(Acts::eBoundLoc0), parameter});
++	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0) << " " << fitPosFaser.x() << " " << fitPosFaser.y() << " " << fitPosFaser.z());
+ 	}
+       }
+     } else {
+@@ -157,7 +172,7 @@ KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::Geome
+   }
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, clusz, false);
+ 
+ }
+@@ -189,7 +204,7 @@ KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::Geome
+   }
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, -1000000., true);
+ }
+ 
+@@ -210,38 +225,17 @@ KalmanFitterTool::fit(const EventContext &ctx, const Acts::GeometryContext &gctx
+   }
+   
+ 
+-  const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+-  bool geometryRotation = fgctx->geometryRotation;
+-
+-  double origin;
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface;
+-
+-  // set the start position 10 mm in front of the first track measurement
+-  if(geometryRotation){
+-    
+-    origin = inputTrack->trackParameters()->front()->position().x() - 10;
+-
+-    Acts::RotationMatrix3 rotation = Acts::RotationMatrix3::Identity();
+-    rotation.col(0) = Acts::Vector3(0, 1, 0);
+-    rotation.col(1) = Acts::Vector3(0, 0, -1);
+-    rotation.col(2) = Acts::Vector3(-1, 0, 0);
+-
+-    Acts::Translation3 trans(origin, 0., 0.);
+-    Acts::Transform3 traf(trans * rotation);
+-
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(traf);
+-
+-  }else{
+-    origin = inputTrack->trackParameters()->front()->position().z() - 10;
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
+-  }
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  // Input Trk::Track is always in GeoModel frame; place target plane 10 mm upstream in z.
++  const double origin = inputTrack->trackParameters()->front()->position().z() - 10.0;
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+   Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+   Acts::CalibrationContext calibContext = Acts::CalibrationContext();
+ 
+   auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
+ 
+-  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
++  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
+   //Inflate the covariance of the starting track parameters
+   //@todo: make the inflation configurable
+   if(trackParameters.covariance().has_value()){ 
+@@ -437,54 +431,44 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+ 
+ 
+ Acts::BoundTrackParameters
+-KalmanFitterTool::getParametersFromTrack(const Trk::TrackParameters *inputParameters,
+-                                         const Acts::BoundVector& inputVector, double origin) const {
++KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
++                                         const Trk::TrackParameters* inputParameters,
++                                         const Acts::BoundVector& inputVector,
++                                         double origin) const {
+   using namespace Acts::UnitLiterals;
+-  const bool geometryRotation = m_trackingGeometryTool->getGeometryContext().geometryRotation;
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface;
+-  if(geometryRotation){
+-    Acts::RotationMatrix3 rotation = Acts::RotationMatrix3::Identity();
+-    rotation.col(0) = Acts::Vector3(0, 1, 0);
+-    rotation.col(1) = Acts::Vector3(0, 0, -1);
+-    rotation.col(2) = Acts::Vector3(-1, 0, 0);
+-    Acts::Translation3 trans(origin, 0., 0.);
+-    Acts::Transform3 traf(trans*rotation);
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(traf);
+-
+-  }else{
+-    pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
+-  }
++  const Acts::Transform3 trafo = geomodelToActsTransform(gctx, *m_trackingGeometryTool);
++  auto pSurface = FaserActs::makeTargetPlaneSurface(origin, trafo);
+ 
+-  auto atlasParam = inputParameters->parameters();
+-  auto center = inputParameters->associatedSurface().center();
++  const Acts::Vector3 posFaser = inputParameters->associatedSurface().center();
++  const Acts::Vector3 dirFaser = inputParameters->momentum().normalized();
++  const Acts::Vector3 dirActive = (trafo.linear() * dirFaser).normalized();
+ 
+   Acts::BoundVector params = Acts::BoundVector::Zero();
+   if (inputVector == Acts::BoundVector::Zero()) {
+-    params(0) = center[Trk::locY];
+-    params(1) = center[Trk::locX];
+-    if(geometryRotation){
+-      params(0) = center.y();
+-      params(1) = -center.z();
+-    }
+-    params(2) = atlasParam[Trk::phi0];
+-    params(3) = atlasParam[Trk::theta];
++    // makeTargetPlaneSurface uses GeoModel local axes (+y_F, +x_F, -z_F).
++    params(0) = posFaser.y();
++    params(1) = posFaser.x();
++    params(2) = Acts::VectorHelpers::phi(dirActive);
++    params(3) = Acts::VectorHelpers::theta(dirActive);
+     params(4) = inputParameters->charge() / (inputParameters->momentum().norm() * 1_MeV);
+-    params(5) = 0.;
++    params(5) = 0.0;
+   } else {
+     params = inputVector;
+   }
+-  //std::cout<<"before params : "<<params(0)<<"    "<<params(1)<<"  "<<params(2)<<"   "<<params(3)<<"   "<<params(4)<<std::endl;
+-  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
+-  cov.topLeftCorner(5, 5) = *inputParameters->covariance();
+ 
+-  for(int i=0; i < cov.rows(); i++){
+-    cov(i, 4) = cov(i, 4)/1_MeV;
+-  }
+-  for(int i=0; i < cov.cols(); i++){
+-    cov(4, i) = cov(4, i)/1_MeV;
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  if (inputParameters->covariance() != nullptr) {
++    const Acts::Vector3 posActive = trafo * posFaser;
++    const Acts::BoundSquareMatrix converted =
++        FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            *inputParameters->covariance(), gctx, *pSurface,
++            posActive, dirFaser, trafo);
++    if (converted.allFinite()) {
++      cov = converted;
++    }
+   }
+   for (int i = 0; i < 6; ++i) {
+-    cov(i,i) = m_seedCovarianceScale * cov(i,i);
++    cov(i, i) = m_seedCovarianceScale * cov(i, i);
+   }
+ 
+   return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
+index b0864889..b5274f0c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
+@@ -76,7 +76,11 @@ private:
+   getMeasurementsFromTrack(Trk::Track *track, Identifier& wafer_id) const;
+   std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
+   getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const;
+-  Acts::BoundTrackParameters getParametersFromTrack(const Trk::TrackParameters *inputParameters, const Acts::BoundVector& inputVector, double origin) const;
++  Acts::BoundTrackParameters getParametersFromTrack(
++      const Acts::GeometryContext &gctx,
++      const Trk::TrackParameters *inputParameters,
++      const Acts::BoundVector& inputVector,
++      double origin) const;
+   std::shared_ptr<TrackFitterFunction> m_fit;
+   std::unique_ptr<const Acts::Logger> m_logger;
+   Gaudi::Property<std::string> m_actsLogging {this, "ActsLogging", "VERBOSE"};
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+index f0544990..413c8cbf 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+@@ -5,6 +5,7 @@
+ #include "GeoPrimitives/GeoPrimitives.h"
+ 
+ #include "RootAlignmentDerivativesWriterTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ #include "TrackerPrepRawData/FaserSCT_Cluster.h"
+ #include "Acts/EventData/MultiTrajectory.hpp"
+ #include "Acts/EventData/MultiTrajectoryHelpers.hpp"
+@@ -33,6 +34,14 @@ StatusCode RootAlignmentDerivativesWriterTool::initialize() {
+     return StatusCode::SUCCESS;
+   }
+ 
++  ATH_CHECK(m_extrapolationTool.retrieve());
++  if (const auto* tgTool = m_extrapolationTool->trackingGeometryTool();
++      tgTool != nullptr && tgTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("RootAlignmentDerivativesWriterTool does not support "
++                  "TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
++
+   std::string treeName = m_treeName;
+   m_outputTree = new TTree(treeName.c_str(), treeName.c_str());
+   if (m_outputTree == nullptr) {
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+index f82443d0..3e7fa43a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+@@ -290,10 +290,12 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+         const auto& sl = measurement.sourceLink().template get<IndexSourceLink>();
+         const auto& cluster = sl.hit(); 
+         std::vector<ParticleHitCount> clusterParticleHitCounts;
+-        identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-        for(const auto& [trackId, counts] : clusterParticleHitCounts){
+-          if(counts>1) {
+-            throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++        if (isMC && simData != nullptr) {
++          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++          for(const auto& [trackId, counts] : clusterParticleHitCounts){
++            if(counts>1) {
++              throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++            }
+           }
+         }
+         const auto& geoId = sl.geometryId();
+@@ -339,12 +341,13 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+   }//writerMeasurements
+ 
+ 
++  const bool hasSeedNumber = tracks.hasColumn("trackGroup");
+   Acts::ConstProxyAccessor<unsigned int> seedNumber("trackGroup");
+   Acts::Vector3 truthUnitDir(1,1,1);
+   // Loop over the trajectories
+   for (const auto& track : tracks) {
+     m_trackNr.push_back(track.index());
+-    m_seedNr.push_back(seedNumber(track));
++    m_seedNr.push_back(hasSeedNumber ? seedNumber(track) : 0u);
+ 
+     // Collect the trajectory summary info
+     m_nStates.push_back(track.nTrackStates());
+@@ -394,10 +397,12 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+           IndexSourceLink sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
+           const auto& cluster = sl.hit();
+           std::vector<ParticleHitCount> clusterParticleHitCounts;
+-          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-          for(const auto& [trackId, counts] : clusterParticleHitCounts){
+-            if(counts>1) {
+-              throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++          if (isMC && simData != nullptr) {
++            identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++            for(const auto& [trackId, counts] : clusterParticleHitCounts){
++              if(counts>1) {
++                throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++              }
+             }
+           }
+           const auto& geoId = sl.geometryId();
+diff --git a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+index 3c11d1e6..81675fb9 100644
+--- a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
++++ b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+@@ -54,8 +54,6 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+       return StatusCode::FAILURE;
+     }
+ 
+-    m_outputTree = new TTree("tree", "tree");
+-
+     m_outputTree->Branch("event_nr", &m_eventNr);
+     m_outputTree->Branch("track_nr", &m_trackNr);
+ 
+@@ -375,7 +373,7 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+     // Get the trackStates on the trajectory
+     m_nParams = {0, 0, 0, 0};
+     double t_rMax=0, rMax_hit = 0;
+-    std::array<double,3> rMax_fit={0, 0, 0};
++    std::array<double, eSize> rMax_fit{};
+  
+     for (const auto& state : track.trackStatesReversed()) {
+       const auto& surface = state.referenceSurface();
+diff --git a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+index a83dda28..51c3df7f 100644
+--- a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
++++ b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+@@ -7,10 +7,6 @@
+ 
+ #include "Acts/EventData/TrackParameters.hpp"
+ 
+-#include "HepMC3/GenParticle.h"
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-
+-
+ 
+ class TruthBasedInitialParameterTool : public AthAlgTool {
+  public:
+diff --git a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+index b7203171..08fe9c32 100644
+--- a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+@@ -7,12 +7,6 @@
+ #include <random>
+ #include <cmath>
+ 
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-#include "Acts/Utilities/Helpers.hpp"
+-
+-#include "HepMC3/GenParticle.h"
+-#include "HepMC3/GenVertex.h"
+-
+ 
+ using namespace Acts::UnitLiterals;
+ 
+@@ -122,4 +116,3 @@ Acts::BoundTrackParameters TruthBasedInitialParameterTool::getInitialParameters(
+  
+   return Acts::BoundTrackParameters(perigee, params, cov, particleHypothesis); 
+ }
+-
+-- 
+2.52.1
+
