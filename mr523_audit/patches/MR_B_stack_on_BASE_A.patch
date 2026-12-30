@@ -1893,10 +1893,10 @@ index 83349929..31571d6b 100644
    Gaudi::Property<double> m_covLoc1 {this, "covLoc1", 1};
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
 new file mode 100644
-index 00000000..fe938add
+index 00000000..29023ba9
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,299 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +#ifndef FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
 +#define FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
@@ -1905,16 +1905,20 @@ index 00000000..fe938add
 +
 +#include "Acts/Definitions/Algebra.hpp"
 +#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Definitions/Tolerance.hpp"
 +#include "Acts/Definitions/TrackParametrization.hpp"
 +#include "Acts/Definitions/Units.hpp"
 +#include "Acts/EventData/TrackParameters.hpp"
++#include "Acts/EventData/detail/TransformationFreeToBound.hpp"
 +#include "Acts/Geometry/CuboidVolumeBounds.hpp"
 +#include "Acts/Geometry/GeometryContext.hpp"
 +#include "Acts/Geometry/TrackingGeometry.hpp"
 +#include "Acts/Geometry/TrackingVolume.hpp"
 +#include "Acts/MagneticField/MagneticFieldContext.hpp"
 +#include "Acts/Propagator/Propagator.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
 +#include "Acts/Surfaces/Surface.hpp"
++#include "Acts/Utilities/Helpers.hpp"
 +
 +#include <algorithm>
 +#include <cmath>
@@ -2103,14 +2107,100 @@ index 00000000..fe938add
 +  return endParams;
 +}
 +
++/// Build ACTS bound source parameters from persisted Option II
++/// Trk::TrackParameters (posFaser, momFaser, charge, persistedCov) for
++/// direct Trk::Track refit transport.
++///
++/// When @p waferTransformFaser is provided (frontTsos->measurementOnTrack() !=
++/// nullptr), constructs the source surface directly from R * waferTransformFaser
++/// so silicon wafer stereo (+/-20 mrad) and alignment tilts are preserved
++/// identically in OFF and ON modes. When omitted (e.g. CKF fittedParams
++/// target-plane Hole state), falls back to the (+y_F, +x_F, -z_F) target plane
++/// at z = posFaser.z().
++inline std::optional<Acts::BoundTrackParameters>
++buildDirectTrkRefitSourceParameters(
++    const Acts::GeometryContext& gctx,
++    const Acts::Transform3& geomodelToActs,
++    bool geometryRotation,
++    const Acts::Vector3& posFaser,
++    const Acts::Vector3& momFaser,
++    double charge,
++    const Eigen::Matrix<double, 5, 5>* persistedCov,
++    const std::optional<Acts::Transform3>& waferTransformFaser = std::nullopt) {
++  const double pMeV = momFaser.norm();
++  if (!posFaser.allFinite() || !momFaser.allFinite() ||
++      !std::isfinite(pMeV) || pMeV <= 0.0 ||
++      !std::isfinite(charge) || charge == 0.0) {
++    return std::nullopt;
++  }
++
++  const Acts::Vector3 dirFaser = momFaser / pMeV;
++  const Acts::Vector3 dirActive =
++      geometryRotation ? (geomodelToActs.linear() * dirFaser).normalized()
++                       : dirFaser;
++  const Acts::Vector3 posActive =
++      geometryRotation ? (geomodelToActs * posFaser) : posFaser;
++  const double qOverPGeV = charge / (pMeV * Acts::UnitConstants::MeV);
++
++  std::shared_ptr<const Acts::PlaneSurface> srcSurface;
++  Acts::BoundVector srcBound = Acts::BoundVector::Zero();
++  if (waferTransformFaser.has_value()) {
++    if (!waferTransformFaser->matrix().allFinite()) {
++      return std::nullopt;
++    }
++    const Acts::Transform3 activeWafer =
++        geometryRotation ? (geomodelToActs * (*waferTransformFaser))
++                         : (*waferTransformFaser);
++    srcSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(activeWafer);
++    const auto boundRes = Acts::detail::transformFreeToBoundParameters(
++        posActive, 0.0, dirActive, qOverPGeV, *srcSurface, gctx,
++        Acts::s_onSurfaceTolerance * 5.0);
++    if (!boundRes.ok()) {
++      return std::nullopt;
++    }
++    srcBound = boundRes.value();
++  } else {
++    srcSurface =
++        geometryRotation
++            ? FaserActs::makeTargetPlaneSurface(posFaser.z(), geomodelToActs)
++            : Acts::Surface::makeShared<Acts::PlaneSurface>(
++                  Acts::Vector3{0.0, 0.0, posFaser.z()},
++                  Acts::Vector3{0.0, 0.0, -1.0});
++    srcBound[Acts::eBoundLoc0] = posFaser.y();
++    srcBound[Acts::eBoundLoc1] = posFaser.x();
++    srcBound[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dirActive);
++    srcBound[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dirActive);
++    srcBound[Acts::eBoundQOverP] = qOverPGeV;
++    srcBound[Acts::eBoundTime] = 0.0;
++  }
++
++  if (!srcBound.allFinite()) {
++    return std::nullopt;
++  }
++
++  Acts::BoundSquareMatrix srcCov = Acts::BoundSquareMatrix::Identity();
++  if (persistedCov != nullptr) {
++    srcCov = FaserActs::localPreservingGeoModelToActsCovariance(
++        *persistedCov, dirFaser,
++        geometryRotation ? geomodelToActs : Acts::Transform3::Identity());
++  }
++  if (!srcCov.allFinite()) {
++    return std::nullopt;
++  }
++
++  return Acts::BoundTrackParameters(
++      std::move(srcSurface), srcBound, srcCov,
++      Acts::ParticleHypothesis::muon());
++}
++
 +}  // namespace FaserActsKalman
 +
 +#endif  // FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
-index 43c3054d..ef5988bb 100644
+index 43c3054d..1df11520 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
-@@ -5,17 +5,31 @@
+@@ -5,17 +5,33 @@
  #include "ActsInterop/IndexSourceLink.h"
  #include "FaserActsGeometry/FaserActsGeometryContext.h"
  
@@ -2125,14 +2215,16 @@ index 43c3054d..ef5988bb 100644
  #include "TrackerIdentifier/FaserSCT_ID.h"
 -
  #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
- 
++#include "TrkMeasurementBase/MeasurementBase.h"
++#include "TrkTrack/TrackStateOnSurface.h"
++
 +// Must remain after KalmanFitterTool.h so EventPrimitives Eigen plugins load first.
 +#include "KalmanFitterHelpers.h"
 +
 +#include <algorithm>
 +#include <cmath>
 +#include <limits>
-+
+ 
  namespace {
 +
 +constexpr double kConfinedGeometryClampMarginMm = 0.5;
@@ -2143,7 +2235,7 @@ index 43c3054d..ef5988bb 100644
  FaserActsGeometryContext resolveGeometryContext(
      const Acts::GeometryContext& gctx,
      const IFaserActsTrackingGeometryTool& trackingGeometryTool) {
-@@ -29,6 +43,39 @@ FaserActsGeometryContext resolveGeometryContext(
+@@ -29,6 +45,51 @@ FaserActsGeometryContext resolveGeometryContext(
    }
    return trackingGeometryTool.getNominalGeometryContext();
  }
@@ -2180,10 +2272,22 @@ index 43c3054d..ef5988bb 100644
 +  return std::numeric_limits<double>::infinity();
 +}
 +
++const Trk::TrackStateOnSurface* findFrontTrackState(const Trk::Track* track) {
++  if (track == nullptr || track->trackStateOnSurfaces() == nullptr) {
++    return nullptr;
++  }
++  for (const Trk::TrackStateOnSurface* tsos : *track->trackStateOnSurfaces()) {
++    if (tsos != nullptr && tsos->trackParameters() != nullptr) {
++      return tsos;
++    }
++  }
++  return nullptr;
++}
++
  }  // namespace
  
  
-@@ -37,10 +84,16 @@ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& n
+@@ -37,10 +98,16 @@ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& n
  
  
  StatusCode KalmanFitterTool::initialize() {
@@ -2201,7 +2305,7 @@ index 43c3054d..ef5988bb 100644
    if (m_statesWriter && !m_noDiagnostics) ATH_CHECK(m_trajectoryStatesWriterTool.retrieve());
    if (m_summaryWriter && !m_noDiagnostics) ATH_CHECK(m_trajectorySummaryWriterTool.retrieve());
    if (m_actsLogging == "VERBOSE" && !m_noDiagnostics) {
-@@ -50,47 +103,143 @@ StatusCode KalmanFitterTool::initialize() {
+@@ -50,47 +117,143 @@ StatusCode KalmanFitterTool::initialize() {
    } else {
      m_logger = Acts::getDefaultLogger("KalmanFitter", Acts::Logging::INFO);
    }
@@ -2360,7 +2464,7 @@ index 43c3054d..ef5988bb 100644
  
    Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
    Acts::CalibrationContext calibContext = Acts::CalibrationContext();
-@@ -105,223 +254,430 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+@@ -105,223 +268,433 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
    auto actsTrackStateContainer = std::make_shared<Acts::VectorMultiTrajectory>();
    FaserActsTrackContainer tracks(actsTrackContainer, actsTrackStateContainer);
  
@@ -2517,7 +2621,8 @@ index 43c3054d..ef5988bb 100644
 +  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
 +  auto trackParameters = getParametersFromTrackTransport(
 +      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
-+      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false);
++      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false,
++      findFrontTrackState(inputTrack));
 +  if (!trackParameters.has_value()) {
 +    return {};
 +  }
@@ -2593,7 +2698,8 @@ index 43c3054d..ef5988bb 100644
 +  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
 +  auto trackParameters = getParametersFromTrackTransport(
 +      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
-+      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false);
++      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false,
++      findFrontTrackState(inputTrack));
 +  if (!trackParameters.has_value()) {
 +    return {};
 +  }
@@ -2700,12 +2806,12 @@ index 43c3054d..ef5988bb 100644
 +  faserActsOutlierFinder.idHelper = m_idHelper;
 +  faserActsOutlierFinder.rejectedByChi2Counter =
 +      m_usePreUpdateInnovationChi2 ? &m_preUpdateOutliersRejected : nullptr;
- 
++
 +  auto result = (*m_fit)(
 +      actsSls, initialParameters, options,
 +      MeasurementCalibratorAdapter(MeasurementCalibrator(), measurements),
 +      faserActsOutlierFinder, tracks);
-+
+ 
 +  std::unique_ptr<Trk::Track> newTrack = nullptr;
    if (result.ok()) {
      const auto& track = result.value();
@@ -2807,7 +2913,8 @@ index 43c3054d..ef5988bb 100644
 +
 +  auto trackParameters = getParametersFromTrackTransport(
 +      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
-+      desiredOrigin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/true);
++      desiredOrigin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/true,
++      findFrontTrackState(inputTrack));
 +  if (!trackParameters.has_value()) {
 +    ATH_MSG_WARNING("Failed to construct/transport initial parameters for Trk::Track refit");
 +    return nullptr;
@@ -2919,7 +3026,7 @@ index 43c3054d..ef5988bb 100644
  
  Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const EventContext& ctx) const {
    SG::ReadCondHandle<FaserFieldCacheCondObj> readHandle{m_fieldCondObjInputKey, ctx};
-@@ -335,6 +691,61 @@ Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const Event
+@@ -335,6 +708,61 @@ Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const Event
  }
  
  
@@ -2981,7 +3088,7 @@ index 43c3054d..ef5988bb 100644
  std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
  KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const {
    const int kSize = 1;
-@@ -358,7 +769,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+@@ -358,7 +786,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
          Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
          IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
          Eigen::Matrix<double, 1, 1> pos {cluster->localPosition().x()};
@@ -2990,7 +3097,7 @@ index 43c3054d..ef5988bb 100644
          ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
          sourceLinks.push_back(std::move(sourceLink));
          measurements.emplace_back(std::move(actsMeas));
-@@ -376,7 +787,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+@@ -376,7 +804,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
            Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
            IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
            Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
@@ -2999,7 +3106,7 @@ index 43c3054d..ef5988bb 100644
            ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
            sourceLinks.push_back(std::move(sourceLink));
            measurements.emplace_back(std::move(actsMeas));
-@@ -410,7 +821,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
+@@ -410,7 +838,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
            Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
            IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
            Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
@@ -3008,7 +3115,7 @@ index 43c3054d..ef5988bb 100644
            ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
            sourceLinks.push_back(std::move(sourceLink));
            measurements.emplace_back(std::move(actsMeas));
-@@ -420,6 +831,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
+@@ -420,6 +848,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
    }
    return std::make_tuple(sourceLinks, measurements);
  }
@@ -3016,7 +3123,7 @@ index 43c3054d..ef5988bb 100644
  std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
  KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
    const int kSize = 1;
-@@ -442,7 +854,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+@@ -442,7 +871,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
            Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
            IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
            Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
@@ -3025,7 +3132,7 @@ index 43c3054d..ef5988bb 100644
            ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
            sourceLinks.push_back(std::move(sourceLink));
            measurements.emplace_back(std::move(actsMeas));
-@@ -462,7 +874,7 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+@@ -462,7 +891,7 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
    using namespace Acts::UnitLiterals;
    const FaserActsGeometryContext fgctx = resolveGeometryContext(gctx, *m_trackingGeometryTool);
  
@@ -3034,7 +3141,7 @@ index 43c3054d..ef5988bb 100644
    if (!fgctx.geometryRotation) {
      std::shared_ptr<const Acts::Surface> pSurface =
          Acts::Surface::makeShared<Acts::PlaneSurface>(
-@@ -491,8 +903,15 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+@@ -491,8 +920,15 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
      for (int i = 0; i < cov.cols(); i++) {
        cov(4, i) = cov(4, i) / 1_MeV;
      }
@@ -3052,7 +3159,7 @@ index 43c3054d..ef5988bb 100644
      }
      return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
    }
-@@ -528,9 +947,115 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+@@ -528,9 +964,106 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
        cov = converted;
      }
    }
@@ -3082,7 +3189,8 @@ index 43c3054d..ef5988bb 100644
 +    double desiredOrigin,
 +    double clampedOrigin,
 +    const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
-+    bool applyLegacyFitExtraFactor) const {
++    bool applyLegacyFitExtraFactor,
++    const Trk::TrackStateOnSurface* frontTsos) const {
 +  if (inputParameters == nullptr || targetSurface == nullptr) {
 +    ATH_MSG_WARNING("Input Trk::TrackParameters or target surface is null");
 +    return std::nullopt;
@@ -3092,48 +3200,38 @@ index 43c3054d..ef5988bb 100644
 +      resolveGeometryContext(gctx, *m_trackingGeometryTool);
 +  const Acts::Transform3 trafo = fgctx.transformation();
 +
-+  const Acts::Vector3 posFaser = inputParameters->position();
-+  const Acts::Vector3 momFaser = inputParameters->momentum();
-+  const double pMeV = momFaser.norm();
-+  const double charge = inputParameters->charge();
-+  if (!posFaser.allFinite() || !momFaser.allFinite() ||
-+      !std::isfinite(pMeV) || pMeV <= 0.0 ||
-+      !std::isfinite(charge) || charge == 0.0) {
-+    ATH_MSG_WARNING("Input Trk::TrackParameters has non-finite or zero momentum/charge");
-+    return std::nullopt;
-+  }
-+  const Acts::Vector3 dirFaser = momFaser / pMeV;
-+  const Acts::Vector3 dirActive =
-+      fgctx.geometryRotation ? (trafo.linear() * dirFaser).normalized() : dirFaser;
-+
-+  // B1-1 fix: preserve Option II surface-local (+y_F, +x_F, -z_F) basis on
-+  // BASE_A/master Trk::TrackParameters (never flip loc0 sign via Athena CurvilinearUVT).
-+  auto srcSurface = makeTargetPlane(fgctx, posFaser.z());
-+  Acts::BoundVector srcBound = Acts::BoundVector::Zero();
-+  srcBound[Acts::eBoundLoc0] = posFaser.y();
-+  srcBound[Acts::eBoundLoc1] = posFaser.x();
-+  srcBound[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dirActive);
-+  srcBound[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dirActive);
-+  srcBound[Acts::eBoundQOverP] = charge / (pMeV * Acts::UnitConstants::MeV);
-+  srcBound[Acts::eBoundTime] = 0.0;
-+  if (!srcBound.allFinite()) {
-+    return std::nullopt;
++  // R2 upgrade: when frontTsos carries a silicon measurement, start ACTS
++  // transport directly on R * associatedSurface().transform() so +/-20 mrad
++  // stereo and alignment wafer tilts are preserved identically in OFF and ON;
++  // otherwise (e.g. CKF fittedParams Hole state), fall back to the
++  // (+y_F, +x_F, -z_F) target plane at posFaser.z().
++  std::optional<Acts::Transform3> waferTransformFaser = std::nullopt;
++  if (frontTsos != nullptr &&
++      frontTsos->trackParameters() == inputParameters &&
++      frontTsos->measurementOnTrack() != nullptr) {
++    const Acts::Transform3 waferFaser =
++        frontTsos->measurementOnTrack()->associatedSurface().transform();
++    if (!waferFaser.matrix().allFinite()) {
++      ATH_MSG_WARNING("Non-finite wafer transform on front measurement TSOS");
++      return std::nullopt;
++    }
++    waferTransformFaser = waferFaser;
 +  }
 +
-+  Acts::BoundSquareMatrix srcCov = Acts::BoundSquareMatrix::Identity();
-+  if (inputParameters->covariance() != nullptr) {
-+    srcCov = FaserActs::localPreservingGeoModelToActsCovariance(
-+        *inputParameters->covariance(), dirFaser, trafo);
-+  }
-+  if (!srcCov.allFinite()) {
-+    ATH_MSG_WARNING("Converted source covariance is non-finite");
++  const auto srcParams = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++      gctx, trafo, fgctx.geometryRotation,
++      inputParameters->position(), inputParameters->momentum(),
++      inputParameters->charge(), inputParameters->covariance(),
++      waferTransformFaser);
++  if (!srcParams.has_value()) {
++    ATH_MSG_WARNING(
++        (waferTransformFaser.has_value()
++             ? "Failed to build direct-Trk refit source parameters on persisted wafer origin surface"
++             : "Failed to build direct-Trk refit source parameters on target plane"));
 +    return std::nullopt;
 +  }
 +
-+  const Acts::BoundTrackParameters srcParams(
-+      std::move(srcSurface), srcBound, srcCov, Acts::ParticleHypothesis::muon());
-+
-+  auto transported = transportToTargetPlane(gctx, mfContext, srcParams, *targetSurface);
++  auto transported = transportToTargetPlane(gctx, mfContext, *srcParams, *targetSurface);
 +  if (!transported.has_value()) {
 +    return std::nullopt;
 +  }
@@ -3171,10 +3269,18 @@ index 43c3054d..ef5988bb 100644
 +      Acts::ParticleHypothesis::muon(), applyLegacyFitExtraFactor);
 +}
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
-index 127e59be..0061a945 100644
+index 127e59be..13bbe401 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
-@@ -23,6 +23,12 @@
+@@ -15,6 +15,7 @@
+ #include "RootTrajectorySummaryWriterTool.h"
+ #include "TrkTrack/Track.h"
+ #include "TrkTrack/TrackCollection.h"
++#include "TrkTrack/TrackStateOnSurface.h"
+ #include "CreateTrkTrackTool.h"
+ #include "TrackerIdentifier/FaserSCT_ID.h"
+ #include "Identifier/Identifier.h"
+@@ -23,6 +24,12 @@
  
  #include "TrackFitterFunction.h"
  
@@ -3187,7 +3293,7 @@ index 127e59be..0061a945 100644
  struct TSOS4Residual{
    double fit_local_x;
    double fit_local_y;
-@@ -50,11 +56,20 @@ public:
+@@ -50,11 +57,20 @@ public:
  
    virtual Acts::MagneticFieldContext getMagneticFieldContext(const EventContext& ctx) const;
  
@@ -3208,7 +3314,7 @@ index 127e59be..0061a945 100644
    std::vector<TSOS4Residual> getUnbiasedResidual(const EventContext &ctx, const Acts::GeometryContext &gctx,
                                    Trk::Track *inputTrack,
                                    const Acts::BoundVector& inputVector = Acts::BoundVector::Zero(),
-@@ -78,16 +93,57 @@ private:
+@@ -78,16 +94,58 @@ private:
    getMeasurementsFromTrack(Trk::Track *track, Identifier& wafer_id) const;
    std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
    getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const;
@@ -3243,7 +3349,8 @@ index 127e59be..0061a945 100644
 +                                  double desiredOrigin,
 +                                  double clampedOrigin,
 +                                  const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
-+                                  bool applyLegacyFitExtraFactor) const;
++                                  bool applyLegacyFitExtraFactor,
++                                  const Trk::TrackStateOnSurface* frontTsos = nullptr) const;
 +  std::unique_ptr<Trk::Track>
 +  runKalmanFit(const Acts::GeometryContext& gctx,
 +               const Acts::MagneticFieldContext& mfContext,
@@ -3266,7 +3373,7 @@ index 127e59be..0061a945 100644
    Gaudi::Property<bool> m_isMC {this, "isMC", false};
    Gaudi::Property<bool> m_summaryWriter {this, "SummaryWriter", false};
    Gaudi::Property<bool> m_statesWriter {this, "StatesWriter", false};
-@@ -105,7 +161,9 @@ private:
+@@ -105,7 +163,9 @@ private:
                            const std::vector<IndexSourceLink>& sourceLinks,
                            const std::vector<Measurement>& measurements,
                            const Acts::BoundTrackParameters& trackParameters,
@@ -4380,7 +4487,7 @@ index 9fc43b63..6e341cde 100644
    mutable std::vector<double> m_align_id;
    mutable std::vector<double> m_align_global_residual_x;
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
-index b921a7c1..8bd4e307 100644
+index 4bf416f0..8bd4e307 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
 @@ -1,48 +1,51 @@
@@ -4564,7 +4671,7 @@ index b921a7c1..8bd4e307 100644
      m_outputTree->Branch("t_vx", &m_t_vx);
      m_outputTree->Branch("t_vy", &m_t_vy);
      m_outputTree->Branch("t_vz", &m_t_vz);
-@@ -225,13 +227,12 @@ StatusCode RootSeedWriterTool::initialize() {
+@@ -225,11 +227,10 @@ StatusCode RootSeedWriterTool::initialize() {
      m_outputTree->Branch("t_eta", &m_t_eta);
      m_outputTree->Branch("t_p", &m_t_p);
      m_outputTree->Branch("t_pT", &m_t_pT);
@@ -4575,12 +4682,9 @@ index b921a7c1..8bd4e307 100644
  }
 +
  StatusCode RootSeedWriterTool::finalize() {
--  if (!m_noDiagnostics) {
-+  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+   if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
      m_outputFile->cd();
-     m_outputTree->Write();
-     m_outputFile->Close();
-@@ -239,157 +240,297 @@ StatusCode RootSeedWriterTool::finalize() {
+@@ -239,160 +240,297 @@ StatusCode RootSeedWriterTool::finalize() {
    return StatusCode::SUCCESS;
  }
  
@@ -4622,9 +4726,7 @@ index b921a7c1..8bd4e307 100644
 +  m_truthM_py.clear();
 +  m_truthM_pz.clear();
 +  m_truthM_isFiducial.clear();
- 
--StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, const double &targetZPosition, const Acts::BoundSquareMatrix& cov, const std::vector<CircleFitTrackSeedTool::Seed> &seeds, const std::vector<const Tracker::FaserSCT_Cluster*>& clusters, bool isMC, bool backward) const {
--  EventContext ctx = Gaudi::Hive::currentContext();
++
 +  m_truthd0_P.clear();
 +  m_truthd0_px.clear();
 +  m_truthd0_py.clear();
@@ -4640,7 +4742,9 @@ index b921a7c1..8bd4e307 100644
 +  m_truthd1_x.clear();
 +  m_truthd1_y.clear();
 +  m_truthd1_z.clear();
-+
+ 
+-StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, const double &targetZPosition, const Acts::BoundSquareMatrix& cov, const std::vector<CircleFitTrackSeedTool::Seed> &seeds, const std::vector<const Tracker::FaserSCT_Cluster*>& clusters, bool isMC, bool backward) const {
+-  EventContext ctx = Gaudi::Hive::currentContext();
 +  m_clusterContributionParticleId.clear();
 +  m_clusterContributionParticleIsFiducial.clear();
 +  m_clusterCounts.clear();
@@ -4695,13 +4799,7 @@ index b921a7c1..8bd4e307 100644
 +  m_track_p.clear();
 +  m_track_pT.clear();
 +  m_track_eta.clear();
- 
--  const auto& fgctx= m_trackingGeometryTool->getGeometryContext();
--  Acts::Transform3 trafo(fgctx.rotationMatrix());
--  
--  std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
--  std::map<int, const HepMC::GenParticle*> particles {};
--  std::map<int,std::vector<FaserSiHit>> hitCountMap;
++
 +  m_t_loc0.clear();
 +  m_t_loc1.clear();
 +  m_t_theta.clear();
@@ -4720,6 +4818,8 @@ index b921a7c1..8bd4e307 100644
 +  m_t_eta.clear();
 +}
  
+-  const auto& fgctx= m_trackingGeometryTool->getGeometryContext();
+-  Acts::Transform3 trafo(fgctx.rotationMatrix());
 +StatusCode RootSeedWriterTool::write(
 +    const Acts::GeometryContext& geoContext,
 +    const double& targetZPosition,
@@ -4728,10 +4828,14 @@ index b921a7c1..8bd4e307 100644
 +    const std::vector<const Tracker::FaserSCT_Cluster*>& clusters,
 +    bool isMC,
 +    bool backward) const {
-+  if (m_outputFile == nullptr || m_outputTree == nullptr) {
-+    return StatusCode::SUCCESS;
-+  }
-+
+   if (m_outputFile == nullptr || m_outputTree == nullptr) {
+     return StatusCode::SUCCESS;
+   }
+-  
+-  std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
+-  std::map<int, const HepMC::GenParticle*> particles {};
+-  std::map<int,std::vector<FaserSiHit>> hitCountMap;
+ 
 +  EventContext ctx = Gaudi::Hive::currentContext();
 +  const auto& fgctx = m_trackingGeometryTool->getGeometryContext();
 +  const Acts::Transform3 trafo = fgctx.transformation();
@@ -4747,16 +4851,16 @@ index b921a7c1..8bd4e307 100644
 -    SG::ReadHandle<FaserSiHitCollection> siHitCollection(m_siHitCollectionKey);
 -    if (!siHitCollection.isValid()) {
 -      ATH_MSG_WARNING("FaserSiHitCollection not valid.");
+-    } else {
+-      // create map
+-      for(const FaserSiHit &hit : *siHitCollection){
+-        hitCountMap[hit.trackNumber()].push_back(hit);
 +    if (m_mcEventCollectionKey.empty() || m_simDataCollectionKey.empty()) {
 +      ATH_MSG_ERROR(
 +          "RootSeedWriterTool::write called with isMC=true, but MC "
 +          "ReadHandleKeys were not initialized (set isMC=True or MC=True).");
 +      return StatusCode::FAILURE;
-     }
--  
--    // create map
--    for(const FaserSiHit &hit : *siHitCollection){
--      hitCountMap[hit.trackNumber()].push_back(hit);
++    }
 +
 +    if (!m_siHitCollectionKey.empty()) {
 +      SG::ReadHandle<FaserSiHitCollection> siHitCollection(
@@ -4768,7 +4872,7 @@ index b921a7c1..8bd4e307 100644
 +        }
 +      } else {
 +        ATH_MSG_WARNING("FaserSiHitCollection not valid.");
-+      }
+       }
      }
 -    
 -    //get truthParticle information
@@ -4972,7 +5076,7 @@ index b921a7c1..8bd4e307 100644
          m_truth_barcode.push_back(barcode);
          m_truth_pdg.push_back(particle->pdg_id());
          m_truthParticle_Hits.push_back(truthParticle_nHits);
-@@ -409,52 +550,44 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -412,52 +550,44 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
          m_truth_decay_x.push_back(truth_decay_x);
          m_truth_decay_y.push_back(truth_decay_y);
          m_truth_decay_z.push_back(truth_decay_z);
@@ -5032,7 +5136,7 @@ index b921a7c1..8bd4e307 100644
              for (int station = 1; station < 4; ++station) {
                m_truthd1_x.push_back(positions[station].x());
                m_truthd1_y.push_back(positions[station].y());
-@@ -462,166 +595,151 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -465,168 +595,151 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
              }
            }
          }
@@ -5052,47 +5156,45 @@ index b921a7c1..8bd4e307 100644
    m_targetZPosition = targetZPosition;
    m_nseeds = seeds.size();
  
-+  if (isMC && simData != nullptr) {
+-
+-  //std::map<uint64_t,unsigned int> clusterIdentify;
+-  std::map<uint64_t,std::vector<const Tracker::FaserSCT_Cluster*>> clusterIdentify;
+-
+   if (isMC && simData != nullptr) {
+-    for(size_t iCluster =0; iCluster<clusters.size(); iCluster++){
+-
 +    std::map<uint64_t, std::vector<const Tracker::FaserSCT_Cluster*>>
 +        clusterIdentify;
 +    for (size_t iCluster = 0; iCluster < clusters.size(); ++iCluster) {
-+      const auto* cluster = clusters.at(iCluster);
+       const auto* cluster = clusters.at(iCluster);
 +      if (cluster == nullptr) {
 +        continue;
 +      }
  
--  //std::map<uint64_t,unsigned int> clusterIdentify;
--  std::map<uint64_t,std::vector<const Tracker::FaserSCT_Cluster*>> clusterIdentify;
--
--  for(size_t iCluster =0; iCluster<clusters.size(); iCluster++){
--    
--    const auto* cluster = clusters.at(iCluster);
--
--    //classify the clusters
--    std::vector<ParticleHitCount> clusterParticleHitCounts;
--    identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
--    for(const auto& [clusterId,counts] : clusterParticleHitCounts){
--      if(counts>1) {
--        throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
-+      std::vector<ParticleHitCount> clusterParticleHitCounts;
-+      identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-      //classify the clusters
+       std::vector<ParticleHitCount> clusterParticleHitCounts;
+       identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-      for(const auto& [clusterId,counts] : clusterParticleHitCounts){
+-        if(counts>1) {
+-          throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
 +      for (const auto& [clusterId, counts] : clusterParticleHitCounts) {
 +        if (counts > 1) {
 +          ATH_MSG_WARNING("More than one hit ("
 +                          << counts << ") from particle " << clusterId
 +                          << " contributing to cluster " << iCluster);
-+        }
+         }
        }
--    }
  
--    if (!clusterParticleHitCounts.empty()) {
--      
--      //store all particles matching this cluster.
--      for(const auto& particle : clusterParticleHitCounts){
--        uint64_t particleId = particle.particleId;
+-      if (!clusterParticleHitCounts.empty()) {
+-
+-        //store all particles matching this cluster.
+-        for(const auto& particle : clusterParticleHitCounts){
+-          uint64_t particleId = particle.particleId;
+-          clusterIdentify[particleId].push_back(cluster);
+-        }
 +      for (const auto& particle : clusterParticleHitCounts) {
 +        const uint64_t particleId = particle.particleId;
-         clusterIdentify[particleId].push_back(cluster);
++        clusterIdentify[particleId].push_back(cluster);
        }
      }
 -  }
@@ -5176,7 +5278,7 @@ index b921a7c1..8bd4e307 100644
          }
 -
        }
--    }else{
+-    } else if (isMC) {
 -       ATH_MSG_WARNING("All the clusters did not match any particles.");
 +    } else {
 +      ATH_MSG_WARNING("All the clusters did not match any particles.");
@@ -5290,7 +5392,7 @@ index b921a7c1..8bd4e307 100644
      float track_QoverP = NaNfloat;
      float track_time = NaNfloat;
      float track_charge = NaNfloat;
-@@ -639,7 +757,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -644,7 +757,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
      float t_loc0 = NaNfloat;
      float t_loc1 = NaNfloat;
      float t_phi = NaNfloat;
@@ -5299,7 +5401,7 @@ index b921a7c1..8bd4e307 100644
      float t_QoverP = NaNfloat;
      float t_time = NaNfloat;
  
-@@ -653,98 +771,115 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -658,98 +771,115 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
      float t_eta = NaNfloat;
      float t_p = NaNfloat;
      float t_pT = NaNfloat;
@@ -5381,18 +5483,18 @@ index b921a7c1..8bd4e307 100644
 +      if (!particleHitCounts.empty()) {
          majorityParticleId = particleHitCounts.front().particleId;
 -        nMajorityHits = particleHitCounts.front().hitCount;
--
 +        nMajorityHits = static_cast<double>(particleHitCounts.front().hitCount);
  
--        //Get the purity of every seed
--        t_truthHitRatio = nMajorityHits / seed.Measurements.size();
--        
 +        // Denominator matches the seed cluster collection counted above.
 +        if (!validSeedClusters.empty()) {
 +          t_truthHitRatio =
 +              nMajorityHits / static_cast<double>(validSeedClusters.size());
 +        }
  
+-        //Get the purity of every seed
+-        t_truthHitRatio = nMajorityHits / seed.Measurements.size();
+-        
+-
 -        // Find the truth particle via the barcode
          auto ip = particles.find(majorityParticleId);
          if (ip != particles.end()) {
@@ -5487,7 +5589,7 @@ index b921a7c1..8bd4e307 100644
      m_track_loc0.push_back(track_loc0);
      m_track_loc1.push_back(track_loc1);
      m_track_theta.push_back(track_theta);
-@@ -752,7 +887,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -757,7 +887,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
      m_track_QoverP.push_back(track_QoverP);
      m_track_time.push_back(track_time);
      m_track_charge.push_back(track_charge);
@@ -5496,15 +5598,17 @@ index b921a7c1..8bd4e307 100644
      m_track_vx.push_back(track_vx);
      m_track_vy.push_back(track_vy);
      m_track_vz.push_back(track_vz);
-@@ -780,305 +915,23 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+@@ -785,312 +915,23 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
      m_t_eta.push_back(t_eta);
      m_t_p.push_back(t_p);
      m_t_pT.push_back(t_pT);
 -     
 -    iseed++;
--  } 
--    
--  m_outputTree->Fill();
+-  }
+-
+-  if (m_outputFile != nullptr && m_outputTree != nullptr) {
+-    m_outputTree->Fill();
+-  }
 -  
 -  m_truth_pdg.clear();
 -  m_truth_barcode.clear();
@@ -5619,7 +5723,7 @@ index b921a7c1..8bd4e307 100644
 -  m_track_p.clear();
 -  m_track_pT.clear();
 -  m_track_eta.clear();
- 
+-
 -  m_t_loc0.clear();
 -  m_t_loc1.clear();
 -  m_t_theta.clear();
@@ -5627,13 +5731,15 @@ index b921a7c1..8bd4e307 100644
 -  m_t_QoverP.clear();
 -  m_t_time.clear();
 -  m_t_charge.clear();
--
+ 
 -  m_t_vx.clear();
 -  m_t_vy.clear();
 -  m_t_vz.clear();
 -  m_t_px.clear();
 -  m_t_py.clear();
 -  m_t_pz.clear();
+-  m_t_p.clear();
+-  m_t_pT.clear();
 -  m_t_eta.clear();
 +  m_outputTree->Fill();
 +  clearEventBranches();
@@ -5644,7 +5750,10 @@ index b921a7c1..8bd4e307 100644
  
 -std::optional<const Acts::BoundTrackParameters> RootSeedWriterTool::extrapolateToReferenceSurface(
 -    const EventContext& ctx, const HepMC::GenParticle* particle, double targetZ) const {
--  
+-  if (particle == nullptr || !particle->production_vertex()) {
+-    return std::nullopt;
+-  }
+-
 -  const HepMC::FourVector &vertex = particle->production_vertex()->position();
 -  const HepMC::FourVector &momentum = particle->momentum();
 -
@@ -5815,7 +5924,7 @@ index b921a7c1..8bd4e307 100644
 -
 -
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
-index 5b8883a7..2a1ad9e7 100644
+index b3a5a043..2a1ad9e7 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
 @@ -66,10 +66,12 @@ private:
@@ -5824,10 +5933,9 @@ index 5b8883a7..2a1ad9e7 100644
    Gaudi::Property<bool> m_mc {this, "MC", false};
 +  Gaudi::Property<bool> m_isMC {this, "isMC", false, "Initialize MC truth ReadHandleKeys"};
  
--  const FaserSCT_ID* m_idHelper {nullptr}; 
--  TFile* m_outputFile;
--  TTree* m_outputTree;
-+  const FaserSCT_ID* m_idHelper {nullptr};
+   const FaserSCT_ID* m_idHelper {nullptr};
+-  TFile* m_outputFile {nullptr};
+-  TTree* m_outputTree {nullptr};
 +  TFile* m_outputFile{nullptr};
 +  TTree* m_outputTree{nullptr};
 +  void clearEventBranches() const;
@@ -5835,7 +5943,7 @@ index 5b8883a7..2a1ad9e7 100644
    mutable std::vector<int> m_truth_pdg;
    mutable std::vector<uint64_t> m_truth_barcode;
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
-index f82443d0..0e58bc34 100644
+index 0b54937c..9e60c088 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
 @@ -4,33 +4,35 @@
@@ -5974,18 +6082,15 @@ index f82443d0..0e58bc34 100644
      m_outputTree->Branch("hasFittedParams", &m_hasFittedParams);
      m_outputTree->Branch("surface_x", &m_surface_x);
      m_outputTree->Branch("surface_y", &m_surface_y);
-@@ -185,9 +184,8 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
+@@ -185,7 +184,6 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
    return StatusCode::SUCCESS;
  }
  
 -
  StatusCode RootTrajectorySummaryWriterTool::finalize() {
--  if (!m_noDiagnostics) {
-+  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+   if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
      m_outputFile->cd();
-     m_outputTree->Write();
-     m_outputFile->Close();
-@@ -195,158 +193,320 @@ StatusCode RootTrajectorySummaryWriterTool::finalize() {
+@@ -195,166 +193,324 @@ StatusCode RootTrajectorySummaryWriterTool::finalize() {
    return StatusCode::SUCCESS;
  }
  
@@ -6110,18 +6215,20 @@ index f82443d0..0e58bc34 100644
 +    const std::vector<Measurement>& measurements,
      bool isMC) const {
 -  EventContext ctx = Gaudi::Hive::currentContext();
-+  if (m_outputFile == nullptr || m_outputTree == nullptr) {
-+    return StatusCode::SUCCESS;
-+  }
- 
-+  EventContext ctx = Gaudi::Hive::currentContext();
-   const auto& fgctx = m_trackingGeometryTool->getGeometryContext();
+-
+-  const auto& fgctx = m_trackingGeometryTool->getGeometryContext();
 -  const bool geometryRotation = fgctx.geometryRotation;
 -  Acts::Transform3 trafo(fgctx.rotationMatrix());
-+  const Acts::Transform3 trafo = fgctx.transformation();
+   if (m_outputFile == nullptr || m_outputTree == nullptr) {
+     return StatusCode::SUCCESS;
+   }
  
 -  std::shared_ptr<TrackerSimDataCollection> simData {nullptr};
 -  std::map<int, const HepMC::GenParticle*> particles {};
++  EventContext ctx = Gaudi::Hive::currentContext();
++  const auto& fgctx = m_trackingGeometryTool->getGeometryContext();
++  const Acts::Transform3 trafo = fgctx.transformation();
++
 +  std::shared_ptr<TrackerSimDataCollection> simData{nullptr};
 +  std::map<int, const HepMC::GenParticle*> particles{};
  
@@ -6136,8 +6243,7 @@ index f82443d0..0e58bc34 100644
 +
    if (isMC) {
 -    SG::ReadHandle<TrackerSimDataCollection> simDataHandle {m_simDataCollectionKey, ctx};
-+    if (m_simDataCollectionKey.empty() || m_mcEventCollectionKey.empty() ||
-+        m_faserSiHitKey.empty()) {
++    if (m_simDataCollectionKey.empty() || m_mcEventCollectionKey.empty()) {
 +      ATH_MSG_ERROR(
 +          "RootTrajectorySummaryWriterTool::write called with isMC=true, but "
 +          "MC ReadHandleKeys were not initialized (set isMC=True).");
@@ -6168,115 +6274,124 @@ index f82443d0..0e58bc34 100644
  
 -    //loop and write out all SiHits in this event
 -    SG::ReadHandle<FaserSiHitCollection> siHitCollection {m_faserSiHitKey, ctx};
-+    SG::ReadHandle<FaserSiHitCollection> siHitCollection{m_faserSiHitKey, ctx};
-     ATH_CHECK(siHitCollection.isValid());
-     for (const FaserSiHit& hit : *siHitCollection) {
--      int trackNumber = hit.trackNumber();
--      m_siHitParticleId.push_back(trackNumber);   
--      m_siHitParticleIsFiducial.push_back(static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
-- 
--      //the geometry info of the hit
--      Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
--      Acts::GeometryIdentifier geoId = identifierMap->at(id);
--      m_siHitStation.push_back(hit.getStation());   
--      m_siHitPlane.push_back(hit.getPlane());   
--      m_siHitRow.push_back(hit.getRow());   
--      m_siHitModule.push_back(hit.getModule());   
--      m_siHitSensor.push_back(hit.getSensor());   
--      m_siHitVolume.push_back(geoId.volume());   
--      m_siHitLayer.push_back(geoId.layer());   
--      m_siHitSensitive.push_back(geoId.sensitive());   
--     
--      // the position 
--      auto localStartPos = hit.localStartPosition();
--      auto localEndPos = hit.localEndPosition();
--      HepGeom::Point3D<double> localPos = 0.5 * (localEndPos + localStartPos);
--      m_siHitLocX.push_back(localPos[0]);   
--      m_siHitLocY.push_back(localPos[1]);   
--   
--      const TrackerDD::SiDetectorElement *element = m_detMgr->getDetectorElement(id);
--      auto globalPos = Amg::EigenTransformToCLHEP(element->transformHit()) * localPos;
--      m_siHitGloX.push_back(globalPos[0]);   
--      m_siHitGloY.push_back(globalPos[1]);   
--      m_siHitGloZ.push_back(globalPos[2]);   
--      
--      // the momentum 
--      float p = NaNfloat; 
--      float theta = NaNfloat; 
--      float phi = NaNfloat; 
--      if(hit.particleLink()){ 
--        p = hit.particleLink()->momentum().rho();    
--        auto globalStartPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localStartPos;
--        auto globalEndPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localEndPos;
--        HepGeom::Point3D<double> globalDirection = globalEndPosition - globalStartPosition;
--        theta = std::atan2(std::hypot(globalDirection[0], globalDirection[1]), globalDirection[2]); 
--        phi = std::atan2(globalDirection[1], globalDirection[0]); 
-+      const int trackNumber = hit.trackNumber();
-+      m_siHitParticleId.push_back(trackNumber);
-+      m_siHitParticleIsFiducial.push_back(
-+          static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
-+
-+      const Identifier id = m_idHelper->wafer_id(
-+          hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(),
-+          hit.getSensor());
-+      const Acts::GeometryIdentifier geoId =
-+          FaserActsKalman::lookupGeometryIdentifier(identifierMap.get(), id);
-+      m_siHitStation.push_back(hit.getStation());
-+      m_siHitPlane.push_back(hit.getPlane());
-+      m_siHitRow.push_back(hit.getRow());
-+      m_siHitModule.push_back(hit.getModule());
-+      m_siHitSensor.push_back(hit.getSensor());
-+      m_siHitVolume.push_back(geoId.volume());
-+      m_siHitLayer.push_back(geoId.layer());
-+      m_siHitSensitive.push_back(geoId.sensitive());
-+
-+      const auto localStartPos = hit.localStartPosition();
-+      const auto localEndPos = hit.localEndPosition();
-+      const HepGeom::Point3D<double> localPos =
-+          0.5 * (localEndPos + localStartPos);
-+      m_siHitLocX.push_back(localPos[0]);
-+      m_siHitLocY.push_back(localPos[1]);
-+
-+      const TrackerDD::SiDetectorElement* element =
-+          m_detMgr->getDetectorElement(id);
-+      if (element != nullptr) {
-+        const auto hitTransform =
-+            Amg::EigenTransformToCLHEP(element->transformHit());
-+        const auto globalPos = hitTransform * localPos;
-+        m_siHitGloX.push_back(globalPos[0]);
-+        m_siHitGloY.push_back(globalPos[1]);
-+        m_siHitGloZ.push_back(globalPos[2]);
+-    if (!siHitCollection.isValid()) {
+-      ATH_MSG_WARNING("FaserSiHitCollection not valid.");
+-    } else {
+-      for (const FaserSiHit& hit : *siHitCollection) {
+-        int trackNumber = hit.trackNumber();
+-        m_siHitParticleId.push_back(trackNumber);
+-        m_siHitParticleIsFiducial.push_back(static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
+-
+-        //the geometry info of the hit
+-        Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
+-        Acts::GeometryIdentifier geoId = identifierMap->at(id);
+-        m_siHitStation.push_back(hit.getStation());
+-        m_siHitPlane.push_back(hit.getPlane());
+-        m_siHitRow.push_back(hit.getRow());
+-        m_siHitModule.push_back(hit.getModule());
+-        m_siHitSensor.push_back(hit.getSensor());
+-        m_siHitVolume.push_back(geoId.volume());
+-        m_siHitLayer.push_back(geoId.layer());
+-        m_siHitSensitive.push_back(geoId.sensitive());
+-
+-        // the position
+-        auto localStartPos = hit.localStartPosition();
+-        auto localEndPos = hit.localEndPosition();
+-        HepGeom::Point3D<double> localPos = 0.5 * (localEndPos + localStartPos);
+-        m_siHitLocX.push_back(localPos[0]);
+-        m_siHitLocY.push_back(localPos[1]);
+-
+-        const TrackerDD::SiDetectorElement *element = m_detMgr->getDetectorElement(id);
+-        auto globalPos = Amg::EigenTransformToCLHEP(element->transformHit()) * localPos;
+-        m_siHitGloX.push_back(globalPos[0]);
+-        m_siHitGloY.push_back(globalPos[1]);
+-        m_siHitGloZ.push_back(globalPos[2]);
+-
+-        // the momentum
+-        float p = NaNfloat;
+-        float theta = NaNfloat;
+-        float phi = NaNfloat;
+-        if(hit.particleLink()){
+-          p = hit.particleLink()->momentum().rho();
+-          auto globalStartPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localStartPos;
+-          auto globalEndPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localEndPos;
+-          HepGeom::Point3D<double> globalDirection = globalEndPosition - globalStartPosition;
+-          theta = std::atan2(std::hypot(globalDirection[0], globalDirection[1]), globalDirection[2]);
+-          phi = std::atan2(globalDirection[1], globalDirection[0]);
++    if (!m_faserSiHitKey.empty()) {
++      SG::ReadHandle<FaserSiHitCollection> siHitCollection{m_faserSiHitKey, ctx};
++      if (!siHitCollection.isValid()) {
++        ATH_MSG_WARNING("FaserSiHitCollection not valid.");
 +      } else {
-+        ATH_MSG_WARNING("Null SiDetectorElement for SiHit wafer id " << id);
-+        m_siHitGloX.push_back(NaNdouble);
-+        m_siHitGloY.push_back(NaNdouble);
-+        m_siHitGloZ.push_back(NaNdouble);
-+      }
++        for (const FaserSiHit& hit : *siHitCollection) {
++          const int trackNumber = hit.trackNumber();
++          m_siHitParticleId.push_back(trackNumber);
++          m_siHitParticleIsFiducial.push_back(
++              static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
 +
-+      double p = NaNdouble;
-+      double siTheta = NaNdouble;
-+      double siPhi = NaNdouble;
-+      if (hit.particleLink()) {
-+        p = hit.particleLink()->momentum().rho();
-+        if (element != nullptr) {
-+          const auto hitTransform =
-+              Amg::EigenTransformToCLHEP(element->transformHit());
-+          const auto globalStartPosition = hitTransform * localStartPos;
-+          const auto globalEndPosition = hitTransform * localEndPos;
-+          const HepGeom::Point3D<double> globalDirection =
-+              globalEndPosition - globalStartPosition;
-+          siTheta = std::atan2(
-+              std::hypot(globalDirection[0], globalDirection[1]),
-+              globalDirection[2]);
-+          siPhi = std::atan2(globalDirection[1], globalDirection[0]);
-+        }
++          const Identifier id = m_idHelper->wafer_id(
++              hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(),
++              hit.getSensor());
++          const Acts::GeometryIdentifier geoId =
++              FaserActsKalman::lookupGeometryIdentifier(identifierMap.get(), id);
++          m_siHitStation.push_back(hit.getStation());
++          m_siHitPlane.push_back(hit.getPlane());
++          m_siHitRow.push_back(hit.getRow());
++          m_siHitModule.push_back(hit.getModule());
++          m_siHitSensor.push_back(hit.getSensor());
++          m_siHitVolume.push_back(geoId.volume());
++          m_siHitLayer.push_back(geoId.layer());
++          m_siHitSensitive.push_back(geoId.sensitive());
++
++          const auto localStartPos = hit.localStartPosition();
++          const auto localEndPos = hit.localEndPosition();
++          const HepGeom::Point3D<double> localPos =
++              0.5 * (localEndPos + localStartPos);
++          m_siHitLocX.push_back(localPos[0]);
++          m_siHitLocY.push_back(localPos[1]);
++
++          const TrackerDD::SiDetectorElement* element =
++              m_detMgr->getDetectorElement(id);
++          if (element != nullptr) {
++            const auto hitTransform =
++                Amg::EigenTransformToCLHEP(element->transformHit());
++            const auto globalPos = hitTransform * localPos;
++            m_siHitGloX.push_back(globalPos[0]);
++            m_siHitGloY.push_back(globalPos[1]);
++            m_siHitGloZ.push_back(globalPos[2]);
++          } else {
++            ATH_MSG_WARNING("Null SiDetectorElement for SiHit wafer id " << id);
++            m_siHitGloX.push_back(NaNdouble);
++            m_siHitGloY.push_back(NaNdouble);
++            m_siHitGloZ.push_back(NaNdouble);
++          }
++
++          double p = NaNdouble;
++          double siTheta = NaNdouble;
++          double siPhi = NaNdouble;
++          if (hit.particleLink()) {
++            p = hit.particleLink()->momentum().rho();
++            if (element != nullptr) {
++              const auto hitTransform =
++                  Amg::EigenTransformToCLHEP(element->transformHit());
++              const auto globalStartPosition = hitTransform * localStartPos;
++              const auto globalEndPosition = hitTransform * localEndPos;
++              const HepGeom::Point3D<double> globalDirection =
++                  globalEndPosition - globalStartPosition;
++              siTheta = std::atan2(
++                  std::hypot(globalDirection[0], globalDirection[1]),
++                  globalDirection[2]);
++              siPhi = std::atan2(globalDirection[1], globalDirection[0]);
++            }
++          }
++          m_siHitParticleP.push_back(p);
++          m_siHitParticleTheta.push_back(siTheta);
++          m_siHitParticlePhi.push_back(siPhi);
+         }
+-        m_siHitParticleP.push_back(p);
+-        m_siHitParticleTheta.push_back(theta);
+-        m_siHitParticlePhi.push_back(phi);
        }
--      m_siHitParticleP.push_back(p);   
--      m_siHitParticleTheta.push_back(theta);   
--      m_siHitParticlePhi.push_back(phi);   
-+      m_siHitParticleP.push_back(p);
-+      m_siHitParticleTheta.push_back(siTheta);
-+      m_siHitParticlePhi.push_back(siPhi);
      }
    }
  
@@ -6289,7 +6404,9 @@ index f82443d0..0e58bc34 100644
 -        const auto& sl = measurement.sourceLink().template get<IndexSourceLink>();
 -        const auto& cluster = sl.hit(); 
 -        std::vector<ParticleHitCount> clusterParticleHitCounts;
--        identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-        if (isMC && simData != nullptr) {
+-          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-        }
 -        for(const auto& [trackId, counts] : clusterParticleHitCounts){
 -          if(counts>1) {
 -            throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
@@ -6427,7 +6544,7 @@ index f82443d0..0e58bc34 100644
      m_nStates.push_back(track.nTrackStates());
      m_nMeasurements.push_back(track.nMeasurements());
      m_nOutliers.push_back(track.nOutliers());
-@@ -364,8 +524,8 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -372,8 +528,8 @@ StatusCode RootTrajectorySummaryWriterTool::write(
        std::vector<double> outlierVolume;
        std::vector<double> outlierLayer;
        std::vector<int> outlierIndex;
@@ -6438,7 +6555,7 @@ index f82443d0..0e58bc34 100644
        std::vector<double> measurementLocX;
        std::vector<double> measurementLocY;
        std::vector<double> measurementGloX;
-@@ -377,89 +537,100 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -385,91 +541,100 @@ StatusCode RootTrajectorySummaryWriterTool::write(
        std::vector<uint64_t> measurementParticleId;
        std::vector<double> measurementParticleP;
        std::vector<int> measurementParticleIsFiducial;
@@ -6466,7 +6583,9 @@ index f82443d0..0e58bc34 100644
 +          const auto slInfo = FaserActsKalman::extractStateSourceLinkInfo(state);
 +          const Tracker::FaserSCT_Cluster* cluster = slInfo.cluster;
            std::vector<ParticleHitCount> clusterParticleHitCounts;
--          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-          if (isMC && simData != nullptr) {
+-            identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-          }
 -          for(const auto& [trackId, counts] : clusterParticleHitCounts){
 -            if(counts>1) {
 -              throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
@@ -6596,7 +6715,7 @@ index f82443d0..0e58bc34 100644
        m_measurementChi2.push_back(std::move(measurementChi2));
        m_measurementVolume.push_back(std::move(measurementVolume));
        m_measurementLayer.push_back(std::move(measurementLayer));
-@@ -468,8 +639,7 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -478,8 +643,7 @@ StatusCode RootTrajectorySummaryWriterTool::write(
        m_outlierVolume.push_back(std::move(outlierVolume));
        m_outlierLayer.push_back(std::move(outlierLayer));
        m_outlierIndex.push_back(std::move(outlierIndex));
@@ -6606,7 +6725,7 @@ index f82443d0..0e58bc34 100644
  
        m_measurementLocX.push_back(std::move(measurementLocX));
        m_measurementLocY.push_back(std::move(measurementLocY));
-@@ -481,15 +651,15 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -491,15 +655,15 @@ StatusCode RootTrajectorySummaryWriterTool::write(
        m_measurementRDOSize.push_back(std::move(measurementRDOSize));
        m_measurementParticleId.push_back(std::move(measurementParticleId));
        m_measurementParticleP.push_back(std::move(measurementParticleP));
@@ -6629,7 +6748,7 @@ index f82443d0..0e58bc34 100644
      float t_time = NaNfloat;
      float t_vx = NaNfloat;
      float t_vy = NaNfloat;
-@@ -505,92 +675,98 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -515,93 +679,98 @@ StatusCode RootTrajectorySummaryWriterTool::write(
      float t_loc0 = NaNfloat;
      float t_loc1 = NaNfloat;
  
@@ -6682,40 +6801,26 @@ index f82443d0..0e58bc34 100644
 -          // extrapolate parameters from vertex to reference surface at fitted parameters position.
 -          std::optional<const Acts::BoundTrackParameters> truthParameters
 -              = extrapolateToReferenceSurface(ctx, particle, fittedParametersZPosition);
--          if (!truthParameters) {
--            continue;
--          }
--          // Get the truth particle info at vertex
--          // const HepMC::GenVertex* vertex = particle->production_vertex();
--          Acts::Vector3 v;
--          t_p = truthParameters->momentum().norm();
--          t_charge = truthParameters->charge();
--          t_time = truthParameters->time();
--          t_vx = truthParameters->position(geoContext).x();
--          t_vy = truthParameters->position(geoContext).y();
--          t_vz = truthParameters->position(geoContext).z();
--          t_px = truthParameters->momentum().x();
--          t_py = truthParameters->momentum().y();
--          t_pz = truthParameters->momentum().z();
--          t_theta = theta(truthParameters->momentum().normalized());
--          t_phi = phi(truthParameters->momentum().normalized());
--          t_eta = eta(truthParameters->momentum().normalized());
--          t_pT = t_p * perp(truthParameters->momentum().normalized());
+-          if (truthParameters) {
+-            // Get the truth particle info at vertex
+-            // const HepMC::GenVertex* vertex = particle->production_vertex();
+-            Acts::Vector3 v;
+-            t_p = truthParameters->momentum().norm();
+-            t_charge = truthParameters->charge();
+-            t_time = truthParameters->time();
+-            t_vx = truthParameters->position(geoContext).x();
+-            t_vy = truthParameters->position(geoContext).y();
+-            t_vz = truthParameters->position(geoContext).z();
+-            t_px = truthParameters->momentum().x();
+-            t_py = truthParameters->momentum().y();
+-            t_pz = truthParameters->momentum().z();
+-            t_theta = theta(truthParameters->momentum().normalized());
+-            t_phi = phi(truthParameters->momentum().normalized());
+-            t_eta = eta(truthParameters->momentum().normalized());
+-            t_pT = t_p * perp(truthParameters->momentum().normalized());
 -
--          auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
--          auto position = Acts::Vector3 (t_vx, t_vy, t_vz);
--   
--          if (pSurface != nullptr) {
--            auto position = truthParameters->position(geoContext);
--
--            // get the truth parameter at the target surface (same as the fitted track parameters)
--            auto lpResult = pSurface->globalToLocal(geoContext, position,
--                                                    unitDirection);
--            if (lpResult.ok()) {
--              t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
--              t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
--            } else {
--              ATH_MSG_ERROR("Global to local transformation did not succeed.");
+-            auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
+-            auto position = Acts::Vector3 (t_vx, t_vy, t_vz);
 +          ATH_MSG_DEBUG("Found truth particle with barcode = "
 +                        << majorityParticleId);
 +
@@ -6748,24 +6853,33 @@ index f82443d0..0e58bc34 100644
 +                FaserActsKalman::beamAxisEta(truthDirActive, trafo));
 +            t_pT = FaserActsKalman::safeFloat(
 +                FaserActsKalman::beamAxisPt(truthMomActive, trafo));
-+
-+            if (pSurface != nullptr) {
+ 
+             if (pSurface != nullptr) {
+-              auto position = truthParameters->position(geoContext);
+-
+-              // get the truth parameter at the target surface (same as the fitted track parameters)
+-              auto lpResult = pSurface->globalToLocal(geoContext, position,
+-                                                      unitDirection);
 +              auto lpResult = pSurface->globalToLocal(
 +                  geoContext, truthPosActive, truthDirActive);
-+              if (lpResult.ok()) {
+               if (lpResult.ok()) {
+-                t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
+-                t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
 +                t_loc0 = FaserActsKalman::safeFloat(
 +                    lpResult.value()[Acts::BoundIndices::eBoundLoc0]);
 +                t_loc1 = FaserActsKalman::safeFloat(
 +                    lpResult.value()[Acts::BoundIndices::eBoundLoc1]);
-+              } else {
+               } else {
+-                ATH_MSG_ERROR("Global to local transformation did not succeed.");
 +                ATH_MSG_ERROR(
 +                    "Global to local transformation did not succeed.");
-+              }
+               }
              }
-+          } else {
-+            ATH_MSG_DEBUG("Truth extrapolation failed for particle barcode = "
-+                          << majorityParticleId << " on track "
-+                          << track.index());
+           } else {
+-            ATH_MSG_WARNING("Truth extrapolation failed for track " << track.index());
++            ATH_MSG_WARNING("Truth extrapolation failed for track "
++                            << track.index() << " (particle barcode = "
++                            << majorityParticleId << ")");
            }
 -
          } else {
@@ -6789,7 +6903,7 @@ index f82443d0..0e58bc34 100644
      m_majorityParticleId.push_back(majorityParticleId);
      m_nMajorityHits.push_back(nMajorityHits);
      m_t_charge.push_back(t_charge);
-@@ -609,45 +785,55 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -620,45 +789,55 @@ StatusCode RootTrajectorySummaryWriterTool::write(
      m_t_loc0.push_back(t_loc0);
      m_t_loc1.push_back(t_loc1);
  
@@ -6877,7 +6991,7 @@ index f82443d0..0e58bc34 100644
      m_eLOC0_fit.push_back(param[Acts::eBoundLoc0]);
      m_eLOC1_fit.push_back(param[Acts::eBoundLoc1]);
      m_ePHI_fit.push_back(param[Acts::eBoundPhi]);
-@@ -677,182 +863,21 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+@@ -688,187 +867,21 @@ StatusCode RootTrajectorySummaryWriterTool::write(
      m_pull_eT_fit.push_back(pull[Acts::eBoundTime]);
  
      m_hasFittedParams.push_back(hasFittedParams);
@@ -6886,7 +7000,9 @@ index f82443d0..0e58bc34 100644
  
 -
 -  // fill the variables
-   m_outputTree->Fill();
+-  if (m_outputFile != nullptr && m_outputTree != nullptr) {
+-    m_outputTree->Fill();
+-  }
 -
 -  m_siHitLocX.clear();
 -  m_siHitLocY.clear();
@@ -7000,6 +7116,7 @@ index f82443d0..0e58bc34 100644
 -  m_pull_eTHETA_fit.clear();
 -  m_pull_eQOP_fit.clear();
 -  m_pull_eT_fit.clear();
++  m_outputTree->Fill();
 +  clearEventBranches();
  
    return StatusCode::SUCCESS;
@@ -7008,7 +7125,10 @@ index f82443d0..0e58bc34 100644
 -
 -std::optional<const Acts::BoundTrackParameters> RootTrajectorySummaryWriterTool::extrapolateToReferenceSurface(
 -    const EventContext& ctx, const HepMC::GenParticle* particle, double targetZ) const {
--	
+-  if (particle == nullptr || !particle->production_vertex()) {
+-    return std::nullopt;
+-  }
+-
 -  const HepMC::FourVector &vertex = particle->production_vertex()->position();
 -  const HepMC::FourVector &momentum = particle->momentum();
 -  
@@ -7071,7 +7191,7 @@ index f82443d0..0e58bc34 100644
 +      fgctx.transformation());
  }
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
-index d1b81aee..12666642 100644
+index ef4739e6..12666642 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
 @@ -54,11 +54,13 @@ private:
@@ -7082,8 +7202,8 @@ index d1b81aee..12666642 100644
  
    const double m_MeV2GeV = 0.001;
  
--  TFile* m_outputFile;
--  TTree* m_outputTree;
+-  TFile* m_outputFile {nullptr};
+-  TTree* m_outputTree {nullptr};
 +  TFile* m_outputFile{nullptr};
 +  TTree* m_outputTree{nullptr};
 +  void clearEventBranches() const;
@@ -8154,10 +8274,10 @@ index 00000000..9fa02b8e
 +}
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
 new file mode 100644
-index 00000000..53c6f3b2
+index 00000000..5846c31b
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,951 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +// Focused unit tests for MR B1 ablation switches (F2, F4, F5, F6) & fixes (B1-1..B1-7):
 +//  1) F2: whole-matrix covariance scaling vs legacy near-pole diagonal explosion
@@ -8195,6 +8315,8 @@ index 00000000..53c6f3b2
 +#include "Acts/Surfaces/RectangleBounds.hpp"
 +#include "Acts/Surfaces/SurfaceArray.hpp"
 +#include "Acts/Utilities/Helpers.hpp"
++
++#include <Eigen/Cholesky>
 +
 +#include <array>
 +#include <atomic>
@@ -8508,6 +8630,262 @@ index 00000000..53c6f3b2
 +               Acts::BoundTrackParameters(srcOff, parVec, baseCov, Acts::ParticleHypothesis::muon()),
 +               *dstOff).has_value(),
 +          "Parallel-to-plane ray must be rejected");
++}
++
++void testDirectTrkRefitTiltedWaferSurfaceBasis() {
++  using namespace Acts::UnitLiterals;
++
++  const Acts::GeometryContext gctx;
++  const Acts::MagneticFieldContext mfctx;
++  const Acts::BoundSquareMatrix baseCov = makeDenseSpdCovariance();
++  // Confirm all 10 off-diagonal 5x5 covariance cross-terms are strictly non-zero.
++  for (int i = 0; i < 5; ++i) {
++    for (int j = i + 1; j < 5; ++j) {
++      require(std::abs(baseCov(i, j)) > 1e-12,
++              "Expected strictly non-zero off-diagonal covariance cross-term");
++    }
++  }
++
++  const Acts::Transform3 idTrafo = Acts::Transform3::Identity();
++  const Acts::Transform3 rotY90(
++      Acts::AngleAxis3(0.5 * std::numbers::pi, Acts::Vector3::UnitY()));
++
++  auto makeVacuumProp = [](const Acts::Transform3& worldTrf,
++                           const Acts::Vector3& halfExt,
++                           const Acts::Vector3& bField) {
++    const std::shared_ptr<const Acts::TrackingVolumeArray> noSub{nullptr};
++    auto world = Acts::TrackingVolume::create(
++        worldTrf,
++        std::make_shared<const Acts::CuboidVolumeBounds>(
++            halfExt.x(), halfExt.y(), halfExt.z()),
++        noSub, "WaferTestWorld");
++    auto tg = std::make_shared<const Acts::TrackingGeometry>(world);
++    Acts::Navigator::Config navCfg{tg};
++    navCfg.resolvePassive = false;
++    navCfg.resolveMaterial = false;
++    navCfg.resolveSensitive = false;
++    auto logger = Acts::getDefaultLogger("TestWaferProp", Acts::Logging::WARNING);
++    auto navLogger = logger->cloneWithSuffix("Nav");
++    return Propagator(Stepper(std::make_shared<Acts::ConstantBField>(bField)),
++                      Acts::Navigator(navCfg, std::move(navLogger)),
++                      std::move(logger));
++  };
++
++  const Acts::Vector3 bFieldFaser(0.57 * 1_T, 0.0, 0.0);
++  const Acts::Vector3 bFieldRot = rotY90.linear() * bFieldFaser;
++  auto propOff = makeVacuumProp(
++      Acts::Transform3(Acts::Translation3(0.0, 0.0, 100.0)),
++      {300.0, 300.0, 500.0}, bFieldFaser);
++  auto propOn = makeVacuumProp(
++      Acts::Transform3(Acts::Translation3(100.0, 0.0, 0.0)),
++      {500.0, 300.0, 300.0}, bFieldRot);
++
++  // Build both -20 mrad and +20 mrad stereo wafers around (+y_F, +x_F, -z_F)
++  // with realistic 3D alignment tilt (pitch=5 mrad, yaw=-3 mrad).
++  const Acts::RotationMatrix3 baseTargetRot = FaserActs::makeTargetPlaneRotationFaser();
++  const std::array<double, 2> stereoAngles = {-0.020, +0.020};
++  const std::array<double, 2> targetZs = {90.0, 115.0};  // backward and forward transport
++
++  const Acts::Vector3 dirFaser = Acts::Vector3(0.025, -0.018, 1.0).normalized();
++  const Acts::Vector3 dirOn = (rotY90.linear() * dirFaser).normalized();
++  const double pGeV = 120.0;
++  const double pMeV = pGeV * 1000.0;
++  const double charge = +1.0;
++  const double qopGeV = charge / pGeV;
++  const Acts::Vector3 momFaser = pMeV * dirFaser;
++
++  for (double stereoAlpha : stereoAngles) {
++    // Stereo rotation around wafer normal (-z_F) plus small 3D alignment tilt.
++    const Acts::RotationMatrix3 stereoRot =
++        Acts::AngleAxis3(stereoAlpha, Acts::Vector3::UnitZ()).toRotationMatrix();
++    const Acts::RotationMatrix3 alignTilt =
++        (Acts::AngleAxis3(0.005, Acts::Vector3::UnitX()) *
++         Acts::AngleAxis3(-0.003, Acts::Vector3::UnitY())).toRotationMatrix();
++    const Acts::Transform3 waferFaser =
++        Acts::Translation3(1.2, -2.3, 100.0) * (alignTilt * stereoRot * baseTargetRot);
++
++    auto waferSurfOff = Acts::Surface::makeShared<Acts::PlaneSurface>(waferFaser);
++    auto waferSurfOn = Acts::Surface::makeShared<Acts::PlaneSurface>(rotY90 * waferFaser);
++
++    // Construct native ACTS bound state directly on the tilted wafer (loc0=3.1, loc1=-4.7 mm).
++    Acts::BoundVector nativeVecOff = Acts::BoundVector::Zero();
++    nativeVecOff << 3.1, -4.7,
++        Acts::VectorHelpers::phi(dirFaser), Acts::VectorHelpers::theta(dirFaser),
++        qopGeV, 0.0;
++    const Acts::BoundTrackParameters nativeOff(
++        waferSurfOff, nativeVecOff, baseCov, Acts::ParticleHypothesis::muon());
++
++    // Exact Option II persistence as performed by CreateTrkTrackTool.
++    const Acts::Vector3 posFaser = nativeOff.position(gctx);
++    const Eigen::Matrix<double, 5, 5> persistedCov =
++        FaserActs::localPreservingActsToGeoModelCovariance(baseCov, dirFaser, idTrafo);
++
++    // Construct conjugate native ON state directly on R * waferFaser.
++    Acts::BoundVector nativeVecOn = Acts::BoundVector::Zero();
++    nativeVecOn << 3.1, -4.7,
++        Acts::VectorHelpers::phi(dirOn), Acts::VectorHelpers::theta(dirOn),
++        qopGeV, 0.0;
++    const Acts::BoundSquareMatrix nativeCovOn =
++        FaserActs::localPreservingGeoModelToActsCovariance(persistedCov, dirFaser, rotY90);
++    const Acts::BoundTrackParameters nativeOn(
++        waferSurfOn, nativeVecOn, nativeCovOn, Acts::ParticleHypothesis::muon());
++
++    // Reconstruct direct-Trk refit source parameters via production helper in OFF and ON.
++    const auto rebuiltOff = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++        gctx, idTrafo, /*geometryRotation=*/false,
++        posFaser, momFaser, charge, &persistedCov, waferFaser);
++    const auto rebuiltOn = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++        gctx, rotY90, /*geometryRotation=*/true,
++        posFaser, momFaser, charge, &persistedCov, waferFaser);
++    require(rebuiltOff.has_value() && rebuiltOff->covariance().has_value(),
++            "R2: buildDirectTrkRefitSourceParameters failed in OFF on tilted wafer");
++    require(rebuiltOn.has_value() && rebuiltOn->covariance().has_value(),
++            "R2: buildDirectTrkRefitSourceParameters failed in ON on tilted wafer");
++
++    require((rebuiltOff->parameters() - nativeOff.parameters()).cwiseAbs().maxCoeff() < 1e-12 &&
++                (rebuiltOff->covariance().value() - baseCov).cwiseAbs().maxCoeff() < 1e-12,
++            "R2: OFF rebuilt wafer source state differs from native ACTS wafer state");
++    require((rebuiltOn->parameters() - nativeOn.parameters()).cwiseAbs().maxCoeff() < 1e-12 &&
++                (rebuiltOn->covariance().value() - nativeCovOn).cwiseAbs().maxCoeff() < 1e-12,
++            "R2: ON rebuilt wafer source state differs from native ACTS wafer state");
++
++    // Sensitivity check: naive target-plane assumption (no wafer transform) deviates on tilted wafer.
++    const auto naiveOff = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++        gctx, idTrafo, /*geometryRotation=*/false,
++        posFaser, momFaser, charge, &persistedCov, std::nullopt);
++    require(naiveOff.has_value(), "R2: naive target-plane fallback unexpectedly failed");
++
++    // Test BOTH target plane normals (-z_F and +z_F) and BOTH backward (90 mm) and forward (115 mm).
++    for (double targetZ : targetZs) {
++      for (bool positiveNormal : {false, true}) {
++        Acts::Transform3 targetFaser;
++        if (!positiveNormal) {
++          targetFaser = FaserActs::makeTargetPlaneTransformFaser(targetZ);
++        } else {
++          // +z_F normal plane with GeoModel axes (+x_F, +y_F, +z_F).
++          targetFaser = Acts::Transform3(Acts::Translation3(0.0, 0.0, targetZ));
++        }
++        auto dstOff = Acts::Surface::makeShared<Acts::PlaneSurface>(targetFaser);
++        auto dstOn = Acts::Surface::makeShared<Acts::PlaneSurface>(rotY90 * targetFaser);
++
++        const auto trNativeOff = FaserActsKalman::transportBoundStateWithPropagator(
++            propOff, gctx, mfctx, nativeOff, *dstOff);
++        const auto trRebuiltOff = FaserActsKalman::transportBoundStateWithPropagator(
++            propOff, gctx, mfctx, *rebuiltOff, *dstOff);
++        const auto trNativeOn = FaserActsKalman::transportBoundStateWithPropagator(
++            propOn, gctx, mfctx, nativeOn, *dstOn);
++        const auto trRebuiltOn = FaserActsKalman::transportBoundStateWithPropagator(
++            propOn, gctx, mfctx, *rebuiltOn, *dstOn);
++        const auto trNaiveOff = FaserActsKalman::transportBoundStateWithPropagator(
++            propOff, gctx, mfctx, *naiveOff, *dstOff);
++
++        require(trNativeOff.has_value() && trRebuiltOff.has_value() &&
++                    trNativeOn.has_value() && trRebuiltOn.has_value() &&
++                    trNaiveOff.has_value(),
++                "R2: B-field transport from tilted wafer failed");
++
++        // Exact match to native ACTS wafer propagation in BOTH OFF and ON.
++        require((trRebuiltOff->parameters() - trNativeOff->parameters()).cwiseAbs().maxCoeff() < 1e-11 &&
++                    (trRebuiltOff->covariance().value() - trNativeOff->covariance().value())
++                        .cwiseAbs().maxCoeff() < 1e-11,
++                "R2: OFF direct-Trk wafer transport diverged from native ACTS wafer transport");
++        require((trRebuiltOn->parameters() - trNativeOn->parameters()).cwiseAbs().maxCoeff() < 1e-11 &&
++                    (trRebuiltOn->covariance().value() - trNativeOn->covariance().value())
++                        .cwiseAbs().maxCoeff() < 1e-11,
++                "R2: ON direct-Trk wafer transport diverged from native ACTS wafer transport");
++
++        // Confirm naive target-plane start misses the +/-20 mrad wafer rotation!
++        const double naiveCovDiff =
++            (trNaiveOff->covariance().value().topLeftCorner<2, 2>() -
++             trNativeOff->covariance().value().topLeftCorner<2, 2>()).cwiseAbs().maxCoeff();
++        require(naiveCovDiff > 1e-4,
++                "R2: tilted wafer test was not sensitive to +/-20 mrad stereo rotation");
++
++        // Exact OFF == ON conjugacy on position, momentum, local coords, and all 25 5x5 cov entries.
++        const Acts::Vector3 endPosOff = trRebuiltOff->position(gctx);
++        const Acts::Vector3 endPosOnF = rotY90.inverse() * trRebuiltOn->position(gctx);
++        const Acts::Vector3 endMomOff = trRebuiltOff->momentum();
++        const Acts::Vector3 endMomOnF = rotY90.inverse().linear() * trRebuiltOn->momentum();
++        require((endPosOnF - endPosOff).norm() < 1e-11,
++                "R2: tilted wafer OFF vs ON transported position mismatch");
++        require((endMomOnF - endMomOff).norm() < 1e-11,
++                "R2: tilted wafer OFF vs ON transported momentum mismatch");
++        require(std::abs(trRebuiltOn->parameters()[Acts::eBoundLoc0] -
++                         trRebuiltOff->parameters()[Acts::eBoundLoc0]) < 1e-11 &&
++                    std::abs(trRebuiltOn->parameters()[Acts::eBoundLoc1] -
++                             trRebuiltOff->parameters()[Acts::eBoundLoc1]) < 1e-11,
++                "R2: tilted wafer OFF vs ON transported local (loc0, loc1) mismatch");
++
++        const Eigen::Matrix<double, 5, 5> endCovOffF =
++            FaserActs::localPreservingActsToGeoModelCovariance(
++                trRebuiltOff->covariance().value(), trRebuiltOff->direction(), idTrafo);
++        const Eigen::Matrix<double, 5, 5> endCovOnF =
++            FaserActs::localPreservingActsToGeoModelCovariance(
++                trRebuiltOn->covariance().value(), trRebuiltOn->direction(), rotY90);
++        require((endCovOnF - endCovOffF).cwiseAbs().maxCoeff() < 1e-11,
++                "R2: tilted wafer OFF vs ON transported 5x5 covariance mismatch");
++        Eigen::LLT<Eigen::Matrix<double, 5, 5>> lltOff(endCovOffF);
++        Eigen::LLT<Eigen::Matrix<double, 5, 5>> lltOn(endCovOnF);
++        require(lltOff.info() == Eigen::Success && lltOn.info() == Eigen::Success,
++                "R2: transported 5x5 covariance lost SPD");
++      }
++    }
++  }
++
++  // Fallback check: CKF fittedParams target-plane Hole state (waferTransformFaser == std::nullopt).
++  {
++    const Acts::Vector3 holePosF(1.5, -2.0, 100.0);
++    auto holeSurfOff = FaserActs::makeTargetPlaneSurface(100.0, idTrafo);
++    auto holeSurfOn = FaserActs::makeTargetPlaneSurface(100.0, rotY90);
++    auto dstOff = FaserActs::makeTargetPlaneSurface(90.0, idTrafo);
++    auto dstOn = FaserActs::makeTargetPlaneSurface(90.0, rotY90);
++
++    Acts::BoundVector holeVecOff;
++    holeVecOff << holePosF.y(), holePosF.x(),
++        Acts::VectorHelpers::phi(dirFaser), Acts::VectorHelpers::theta(dirFaser),
++        qopGeV, 0.0;
++    const Acts::BoundTrackParameters holeNativeOff(
++        holeSurfOff, holeVecOff, baseCov, Acts::ParticleHypothesis::muon());
++    const Eigen::Matrix<double, 5, 5> holePersistedCov =
++        FaserActs::localPreservingActsToGeoModelCovariance(baseCov, dirFaser, idTrafo);
++
++    const auto holeRebuiltOff = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++        gctx, idTrafo, false, holePosF, momFaser, charge, &holePersistedCov, std::nullopt);
++    const auto holeRebuiltOn = FaserActsKalman::buildDirectTrkRefitSourceParameters(
++        gctx, rotY90, true, holePosF, momFaser, charge, &holePersistedCov, std::nullopt);
++    require(holeRebuiltOff.has_value() && holeRebuiltOn.has_value(),
++            "R2: target-plane Hole fallback failed");
++
++    const auto trHoleNativeOff = FaserActsKalman::transportBoundStateWithPropagator(
++        propOff, gctx, mfctx, holeNativeOff, *dstOff);
++    const auto trHoleOff = FaserActsKalman::transportBoundStateWithPropagator(
++        propOff, gctx, mfctx, *holeRebuiltOff, *dstOff);
++    const auto trHoleOn = FaserActsKalman::transportBoundStateWithPropagator(
++        propOn, gctx, mfctx, *holeRebuiltOn, *dstOn);
++    require(trHoleNativeOff.has_value() && trHoleOff.has_value() && trHoleOn.has_value(),
++            "R2: target-plane Hole transport failed");
++    require((trHoleOff->parameters() - trHoleNativeOff->parameters()).cwiseAbs().maxCoeff() < 1e-11 &&
++                (trHoleOff->covariance().value() - trHoleNativeOff->covariance().value())
++                    .cwiseAbs().maxCoeff() < 1e-11,
++            "R2: target-plane Hole fallback diverged from native target-plane propagation");
++
++    const Eigen::Matrix<double, 5, 5> covOffF =
++        FaserActs::localPreservingActsToGeoModelCovariance(
++            trHoleOff->covariance().value(), trHoleOff->direction(), idTrafo);
++    const Eigen::Matrix<double, 5, 5> covOnF =
++        FaserActs::localPreservingActsToGeoModelCovariance(
++            trHoleOn->covariance().value(), trHoleOn->direction(), rotY90);
++    require((covOnF - covOffF).cwiseAbs().maxCoeff() < 1e-11,
++            "R2: target-plane Hole fallback OFF vs ON covariance mismatch");
++
++    // Non-finite wafer transform must fail closed.
++    Acts::Transform3 nanWafer = Acts::Transform3::Identity();
++    nanWafer.matrix()(0, 3) = std::numeric_limits<double>::quiet_NaN();
++    require(!FaserActsKalman::buildDirectTrkRefitSourceParameters(
++                 gctx, rotY90, true, holePosF, momFaser, charge, &holePersistedCov, nanWafer)
++                 .has_value(),
++            "R2: non-finite wafer transform must be rejected");
++  }
 +}
 +
 +class TestFaserSCTCluster final : public Tracker::FaserSCT_Cluster {
@@ -8840,6 +9218,7 @@ index 00000000..53c6f3b2
 +  try {
 +    testF2CovarianceInflation();
 +    testF4PropagatorTransportAndClamping();
++    testDirectTrkRefitTiltedWaferSurfaceBasis();
 +    FourStationSctIdFixture idFixture;
 +    testF5AndF6OutlierFinder(idFixture.sctId);
 +    testRealFitterRejectsOutlierAndB16(idFixture.sctId);
@@ -9336,20 +9715,16 @@ index 8bc9a1cb..50fc7d31 100644
 +    POST_EXEC_SCRIPT nopost.sh
 +)
 diff --git a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
-index f9911574..38d95e25 100644
+index 9a9ed058..38d95e25 100644
 --- a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
 +++ b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
-@@ -53,8 +53,9 @@ private:
+@@ -53,6 +53,7 @@ private:
    Gaudi::Property<std::string> m_filePath {this, "FilePath", "track_states_ckf.root", "Output root file"};
    Gaudi::Property<std::string> m_treeName {this, "TreeName", "tree", "Tree name"};
    Gaudi::Property<bool> m_mc {this, "MC", false};
--  TFile* m_outputFile;
--  TTree* m_outputTree;
 +  Gaudi::Property<bool> m_isMC {this, "isMC", false, "Initialize MC truth ReadHandleKeys"};
-+  TFile* m_outputFile{nullptr};
-+  TTree* m_outputTree{nullptr};
- 
-   enum ParameterType { ePredicted, eFiltered, eSmoothed, eUnbiased, eSize };
+   TFile* m_outputFile{nullptr};
+   TTree* m_outputTree{nullptr};
  
 diff --git a/Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h b/Tracking/Acts/RootWriterTools/RootWriterTools/TrajectoryStateHelpers.h
 new file mode 100644
@@ -9433,7 +9808,7 @@ index 00000000..6aa2caa2
 +
 +#endif  // ROOTWRITERTOOLS_TRAJECTORYSTATEHELPERS_H
 diff --git a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
-index 3c11d1e6..d7534ac4 100644
+index 2bd19193..71cf6b1a 100644
 --- a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
 +++ b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
 @@ -5,36 +5,180 @@
@@ -9659,7 +10034,7 @@ index 3c11d1e6..d7534ac4 100644
      m_outputTree->Branch("nUnbiased", &m_nParams[eUnbiased]);
      m_outputTree->Branch("unbiased", &m_hasParams[eUnbiased]);
      m_outputTree->Branch("eLOC0_ubs", &m_eLOC0[eUnbiased]);
-@@ -253,18 +392,13 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+@@ -253,16 +392,11 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
      m_outputTree->Branch("eta_ubs", &m_eta[eUnbiased]);
      m_outputTree->Branch("pT_ubs", &m_pT[eUnbiased]);
      m_outputTree->Branch("rMax_ubs", &m_rMax[eUnbiased]);
@@ -9674,12 +10049,9 @@ index 3c11d1e6..d7534ac4 100644
  
 -
  StatusCode RootTrajectoryStatesWriterTool::finalize() {
--  if (!m_noDiagnostics) {
-+  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+   if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
      m_outputFile->cd();
-     m_outputTree->Write();
-     m_outputFile->Close();
-@@ -272,58 +406,69 @@ StatusCode RootTrajectoryStatesWriterTool::finalize() {
+@@ -272,61 +406,73 @@ StatusCode RootTrajectoryStatesWriterTool::finalize() {
    return StatusCode::SUCCESS;
  }
  
@@ -9690,7 +10062,7 @@ index 3c11d1e6..d7534ac4 100644
 -  const bool geometryRotation = fgctx.geometryRotation;
 -  Acts::Transform3 trafo(fgctx.rotationMatrix());
 -
--  if (m_outputFile == nullptr)
+-  if (m_outputFile == nullptr || m_outputTree == nullptr)
 +StatusCode RootTrajectoryStatesWriterTool::write(
 +    const Acts::GeometryContext& gctx,
 +    const FaserActsTrackContainer& tracks,
@@ -9720,8 +10092,7 @@ index 3c11d1e6..d7534ac4 100644
    if (isMC) {
 -    SG::ReadHandle<McEventCollection> mcEvents {m_mcEventCollectionKey, ctx};
 -        ATH_CHECK(mcEvents.isValid());
-+    if (m_mcEventCollectionKey.empty() || m_simDataCollectionKey.empty() ||
-+        m_faserSiHitKey.empty()) {
++    if (m_mcEventCollectionKey.empty() || m_simDataCollectionKey.empty()) {
 +      ATH_MSG_ERROR(
 +          "RootTrajectoryStatesWriterTool::write called with isMC=true, but "
 +          "MC ReadHandleKeys were not initialized (set isMC=True or MC=True).");
@@ -9754,22 +10125,32 @@ index 3c11d1e6..d7534ac4 100644
      simData = std::make_shared<TrackerSimDataCollection>(*simDataHandle);
  
 -    SG::ReadHandle<FaserSiHitCollection> siHitCollection {m_faserSiHitKey, ctx};
-+    SG::ReadHandle<FaserSiHitCollection> siHitCollection{m_faserSiHitKey, ctx};
-     ATH_CHECK(siHitCollection.isValid());
-     for (const FaserSiHit& hit : *siHitCollection) {
--      int trackNumber = hit.trackNumber();
--      Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
-+      const int trackNumber = hit.trackNumber();
-+      const Identifier id = m_idHelper->wafer_id(
-+          hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(),
-+          hit.getSensor());
-       siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
--      siHitMapSize[std::make_pair(trackNumber, id)]++;
--      //@TODO: how to handle multiple hits on one sensor 
--      //if(siHitMapSize[std::make_pair(trackNumber, id)]>1){
--      //  std::cout<<"siHitMapSize[std::make_pair(trackNumber, id)] = " << siHitMapSize[std::make_pair(trackNumber, id)] << std::endl;
--      //  throw std::runtime_error("There are multiple hits on one sensor?");
--      //}  
+-    if (!siHitCollection.isValid()) {
+-      ATH_MSG_WARNING("FaserSiHitCollection not valid.");
+-    } else {
+-      for (const FaserSiHit& hit : *siHitCollection) {
+-        int trackNumber = hit.trackNumber();
+-        Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
+-        siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
+-        siHitMapSize[std::make_pair(trackNumber, id)]++;
+-        //@TODO: how to handle multiple hits on one sensor
+-        //if(siHitMapSize[std::make_pair(trackNumber, id)]>1){
+-        //  std::cout<<"siHitMapSize[std::make_pair(trackNumber, id)] = " << siHitMapSize[std::make_pair(trackNumber, id)] << std::endl;
+-        //  throw std::runtime_error("There are multiple hits on one sensor?");
+-        //}
++    if (!m_faserSiHitKey.empty()) {
++      SG::ReadHandle<FaserSiHitCollection> siHitCollection{m_faserSiHitKey, ctx};
++      if (!siHitCollection.isValid()) {
++        ATH_MSG_WARNING("FaserSiHitCollection not valid.");
++      } else {
++        for (const FaserSiHit& hit : *siHitCollection) {
++          const int trackNumber = hit.trackNumber();
++          const Identifier id = m_idHelper->wafer_id(
++              hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(),
++              hit.getSensor());
++          siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
++        }
+       }
      }
    }
  
@@ -9778,7 +10159,7 @@ index 3c11d1e6..d7534ac4 100644
    for (const auto& track : tracks) {
      m_trackNr = track.index();
  
-@@ -336,145 +481,170 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+@@ -339,145 +485,170 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
      m_NDF = track.nDoF();
  
      // Get the majority truth particle to this track
@@ -10065,7 +10446,7 @@ index 3c11d1e6..d7534ac4 100644
          }
          m_t_x.push_back(nan);
          m_t_y.push_back(nan);
-@@ -490,97 +660,75 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+@@ -493,97 +664,75 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
          m_t_eT.push_back(nan);
        }
  
@@ -10210,7 +10591,7 @@ index 3c11d1e6..d7534ac4 100644
            m_eLOC0[ipar].push_back(nan);
            m_eLOC1[ipar].push_back(nan);
            m_ePHI[ipar].push_back(nan);
-@@ -613,140 +761,129 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+@@ -616,142 +765,131 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
            m_pz[ipar].push_back(nan);
            m_pT[ipar].push_back(nan);
            m_eta[ipar].push_back(nan);
@@ -10442,14 +10823,16 @@ index 3c11d1e6..d7534ac4 100644
 -    // fill the variables for one track to tree
 +
 +    // Fill the variables for one track to tree
-     m_outputTree->Fill();
+     if (m_outputFile != nullptr && m_outputTree != nullptr) {
+       m_outputTree->Fill();
+     }
  
 -    // now reset
 +    // Reset per-track buffers
      m_t_x.clear();
      m_t_y.clear();
      m_t_z.clear();
-@@ -821,7 +958,7 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+@@ -826,7 +964,7 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
      }
  
      m_chi2.clear();

@@ -51,6 +51,7 @@ def main() -> int:
     parser.add_argument("--cond", default="OFLCOND-FASER-05")
     parser.add_argument("--nevents", type=int, default=-1)
     parser.add_argument("--material-source", default=CVMFS_MATERIAL_MAP)
+    parser.add_argument("--mrd-switches-json", default=None, help="JSON dict of individual MR D switches")
     parser.add_argument("--ablation-json", default=None, help="JSON dict of Part 1 B1 ablation switches (F2..F6)")
     parser.add_argument(
         "--rot-mode",
@@ -155,17 +156,19 @@ def main() -> int:
     # Apply Part 1 single-factor B1 ablation & MR D runtime switches cleanly & fail-closed
     abl_raw = args.ablation_json or os.environ.get("MR523_ABLATION_JSON", "")
     abl = json.loads(abl_raw) if abl_raw and abl_raw.strip() not in ("", "{}") else {}
+    mrd_sw_raw = args.mrd_switches_json or os.environ.get("MR523_MRD_SWITCHES_JSON", "")
+    mrd_switches = json.loads(mrd_sw_raw) if mrd_sw_raw and mrd_sw_raw.strip() not in ("", "{}") else {}
     mrd_enabled = (
         args.rot_mode == "acts_flag_true_mrd"
         or os.environ.get("MR523_MRD_ENABLED") == "1"
     )
 
-    ckf_kwargs = prepare_ckf2_kwargs(ckf_kwargs, mrd_enabled=mrd_enabled)
+    ckf_kwargs = prepare_ckf2_kwargs(ckf_kwargs, mrd_enabled=mrd_enabled, mrd_switches=mrd_switches)
     ckf_acc = CKF2Cfg(flags, **ckf_kwargs)
 
     # Apply/verify TrackSeed (covLoc0/covLoc1, UseLocalTangent, covPhi) and
     # CKF_woIFT / KalmanFitterTool switches — raises RuntimeError if ANY switch is unapplied!
-    if abl or mrd_enabled:
+    if abl or mrd_enabled or mrd_switches:
         ckf_alg = ckf_acc.getEventAlgo("CKF_woIFT")
         rotated = bool(
             flags.hasFlag("TrackingGeometry.ActsGeometryRotation")
@@ -175,6 +178,7 @@ def main() -> int:
             ckf_alg,
             ablation=abl,
             mrd_enabled=mrd_enabled,
+            mrd_switches=mrd_switches,
             rotated=rotated,
         )
         print(

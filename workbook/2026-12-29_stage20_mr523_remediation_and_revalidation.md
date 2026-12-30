@@ -1,5 +1,9 @@
 # Stage 20：Calypso MR !523 独立审核闭环整改、深度自审修复与 Phase F-v2 全量复验报告
 
+> [!NOTE]
+> **后续更新指引（Stage 21 取代说明）**：本报告保留 2026-12-29–30 基线 `7118741` 的历史记录；针对第二轮独立审核 `R1`–`R10` 与 `§4` 的全部闭环整改、最终分支 SHA、13/13 构建（`288/288` CTest，含 `fullstack_v3` `27/27`）与严格 fail-closed **Phase F-v3（`303/303` 分片）**复验结果，请以 [2026-12-30_stage21_mr523_round2_remediation_and_revalidation.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/workbook/2026-12-30_stage21_mr523_round2_remediation_and_revalidation.md) 为准。
+> 关键历史表述更正（行号按基线 `7118741` 原第 47/56/319 行，现第 51/60/323 行）：① `R3` 最小写入器安全守卫在 Stage 21 已正式前移至 Layer 1（`MR B0_v2` + `MR A_v2`，基线 `7118741` 原第 56 行／现第 60 行曾误归因于旧 `MR B0`）；② `R5` 在 Stage 21 已为 OFF 模式精确恢复 `master` 的 `Acts::VectorHelpers::perp(mom)`（更正基线 `7118741` 原第 47 行／现第 51 行）；③ `R10` 明确 `B8` 为 `MR D` 三项可选开关同时开启（更正基线 `7118741` 原第 319 行／现第 323 行），收窄 OFF 闭合口径（区分 3-st/overlay 起始运动学与 overlay 严格 `0.0` + 外推/POCA 机器精度一致 vs 4-st `R4` 有界护栏），并严格区分 `B7 vs B5` 与 `B7 vs B6` 显著性。
+
 - **日期**：2026-12-29 – 2026-12-30
 - **触发依据**：独立审核报告 [independent_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/stage19_mr523_review/20261229_3f8abb3/independent_review.md)（针对 Stage 19 提交 `3f8abb3` 提出 `Request changes`）及 4 份深度对抗式自审报告（[forensics_b4_off_drift.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/forensics_b4_off_drift.md)、[selfaudit_mra_mrc.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/selfaudit_mra_mrc.md)、[selfaudit_mrb_mrd.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/selfaudit_mrb_mrd.md)、[selfaudit_val_docs.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/selfaudit_val_docs.md)）
 - **上游权威基线与历史只读备份（全部原样保留）**：

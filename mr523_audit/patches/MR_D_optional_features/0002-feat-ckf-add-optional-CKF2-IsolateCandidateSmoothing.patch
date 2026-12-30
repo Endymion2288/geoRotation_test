@@ -1,4 +1,4 @@
-From 74a3e0300c9f463c00809af5cfb705f16e9e7780 Mon Sep 17 00:00:00 2001
+From 5afc6279bf4466de10473f17f34b6c37c2aad129 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Wed, 30 Dec 2026 01:49:52 +0100
 Subject: [PATCH 2/2] feat(ckf): add optional CKF2 IsolateCandidateSmoothing

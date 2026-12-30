@@ -40,12 +40,45 @@ _FITTER_TOOL_ATTRS = (
     "fitterTool1",
     "fitterTool2",
 )
+VALID_MRD_SWITCHES: tuple[str, ...] = (
+    "useLocalTangent",
+    "anisotropicRotatedCovPhi",
+    "IsolateCandidateSmoothing",
+)
+
+
+def normalize_mrd_switches(
+    *,
+    mrd_enabled: bool = False,
+    mrd_switches: dict[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Resolve effective MR D switches and enforce `CKF2Config.py:62` constraints."""
+    resolved: dict[str, bool] = {}
+    if mrd_enabled:
+        resolved = {
+            "useLocalTangent": True,
+            "anisotropicRotatedCovPhi": True,
+            "IsolateCandidateSmoothing": True,
+        }
+    if mrd_switches:
+        unknown = sorted(set(mrd_switches.keys()) - set(VALID_MRD_SWITCHES))
+        if unknown:
+            raise RuntimeError(f"Unknown MR D switch(es): {unknown}")
+        for k, v in mrd_switches.items():
+            resolved[k] = bool(v)
+    if resolved.get("anisotropicRotatedCovPhi") is True and not resolved.get("useLocalTangent", False):
+        raise RuntimeError(
+            "Invalid MR D switch combination: CKF2Config.py:62 requires "
+            "useLocalTangent=True when anisotropicRotatedCovPhi=True"
+        )
+    return resolved
 
 
 def prepare_ckf2_kwargs(
     ckf_kwargs: dict[str, Any],
     *,
     mrd_enabled: bool = False,
+    mrd_switches: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare kwargs passed into `CKF2Cfg(flags, **kwargs)`.
 
@@ -53,10 +86,9 @@ def prepare_ckf2_kwargs(
     NOT on `CKF2`, so they are NEVER placed into `ckf_kwargs`.
     """
     out = dict(ckf_kwargs)
-    if mrd_enabled:
-        out["anisotropicRotatedCovPhi"] = True
-        out["useLocalTangent"] = True
-        out["IsolateCandidateSmoothing"] = True
+    resolved = normalize_mrd_switches(mrd_enabled=mrd_enabled, mrd_switches=mrd_switches)
+    for key, val in resolved.items():
+        out[key] = bool(val)
     return out
 
 
@@ -65,6 +97,7 @@ def apply_and_verify_ckf2_switches(
     *,
     ablation: dict[str, Any] | None = None,
     mrd_enabled: bool = False,
+    mrd_switches: dict[str, Any] | None = None,
     rotated: bool = False,
 ) -> set[str]:
     """Apply and verify MR D and/or Part 1 F2..F6 switches directly on `ckf_alg`,
@@ -74,43 +107,54 @@ def apply_and_verify_ckf2_switches(
     """
     alg_name = getattr(ckf_alg, "name", None) or str(ckf_alg)
     applied: set[str] = set()
+    resolved_mrd = normalize_mrd_switches(mrd_enabled=mrd_enabled, mrd_switches=mrd_switches)
 
-    if mrd_enabled:
-        if not hasattr(ckf_alg, "IsolateCandidateSmoothing"):
-            raise RuntimeError(
-                f"MR D switch 'IsolateCandidateSmoothing' not found on {alg_name}"
-            )
-        if getattr(ckf_alg, "IsolateCandidateSmoothing") is not True:
-            ckf_alg.IsolateCandidateSmoothing = True
-        if getattr(ckf_alg, "IsolateCandidateSmoothing") is not True:
-            raise RuntimeError(
-                f"MR D switch 'IsolateCandidateSmoothing' failed to apply on {alg_name}"
-            )
-        applied.add("IsolateCandidateSmoothing")
+    if resolved_mrd:
+        if "IsolateCandidateSmoothing" in resolved_mrd:
+            want_smooth = bool(resolved_mrd["IsolateCandidateSmoothing"])
+            if not hasattr(ckf_alg, "IsolateCandidateSmoothing"):
+                raise RuntimeError(
+                    f"MR D switch 'IsolateCandidateSmoothing' not found on {alg_name}"
+                )
+            if getattr(ckf_alg, "IsolateCandidateSmoothing") is not want_smooth:
+                ckf_alg.IsolateCandidateSmoothing = want_smooth
+            if getattr(ckf_alg, "IsolateCandidateSmoothing") is not want_smooth:
+                raise RuntimeError(
+                    f"MR D switch 'IsolateCandidateSmoothing'={want_smooth} failed to apply on {alg_name}"
+                )
+            applied.add("IsolateCandidateSmoothing")
 
         track_seed = getattr(ckf_alg, "TrackSeed", None)
-        if track_seed is None or not hasattr(track_seed, "UseLocalTangent"):
-            raise RuntimeError(
-                f"MR D switch 'TrackSeed.UseLocalTangent' not found on {alg_name}"
-            )
-        if getattr(track_seed, "UseLocalTangent") is not True:
-            track_seed.UseLocalTangent = True
-        if getattr(track_seed, "UseLocalTangent") is not True:
-            raise RuntimeError(
-                f"MR D switch 'TrackSeed.UseLocalTangent' failed to apply on {alg_name}"
-            )
-        applied.add("UseLocalTangent")
+        if "useLocalTangent" in resolved_mrd:
+            want_tan = bool(resolved_mrd["useLocalTangent"])
+            if track_seed is None or not hasattr(track_seed, "UseLocalTangent"):
+                raise RuntimeError(
+                    f"MR D switch 'TrackSeed.UseLocalTangent' not found on {alg_name}"
+                )
+            if getattr(track_seed, "UseLocalTangent") is not want_tan:
+                track_seed.UseLocalTangent = want_tan
+            if getattr(track_seed, "UseLocalTangent") is not want_tan:
+                raise RuntimeError(
+                    f"MR D switch 'TrackSeed.UseLocalTangent'={want_tan} failed to apply on {alg_name}"
+                )
+            applied.add("UseLocalTangent")
 
-        if rotated:
-            if not hasattr(track_seed, "covPhi"):
+        if "anisotropicRotatedCovPhi" in resolved_mrd and rotated:
+            want_aniso = bool(resolved_mrd["anisotropicRotatedCovPhi"])
+            if track_seed is None or not hasattr(track_seed, "covPhi"):
                 raise RuntimeError(
                     f"MR D property 'TrackSeed.covPhi' not found on {alg_name}"
                 )
             cov_phi = float(getattr(track_seed, "covPhi"))
-            if cov_phi > MRD_ROTATED_COV_PHI_MAX:
+            if want_aniso and cov_phi > MRD_ROTATED_COV_PHI_MAX:
                 raise RuntimeError(
-                    f"MR D switch 'anisotropicRotatedCovPhi' not applied on {alg_name}.TrackSeed: "
+                    f"MR D switch 'anisotropicRotatedCovPhi'=True not applied on {alg_name}.TrackSeed: "
                     f"covPhi={cov_phi} > {MRD_ROTATED_COV_PHI_MAX}"
+                )
+            if (not want_aniso) and cov_phi <= MRD_ROTATED_COV_PHI_MAX:
+                raise RuntimeError(
+                    f"MR D switch 'anisotropicRotatedCovPhi'=False violated on {alg_name}.TrackSeed: "
+                    f"covPhi={cov_phi} <= {MRD_ROTATED_COV_PHI_MAX}"
                 )
             applied.add("anisotropicRotatedCovPhi")
 
@@ -198,12 +242,15 @@ def make_wrapped_ckf2_cfg(
     orig_ckf2_cfg: Any,
     *,
     mrd_enabled: bool = False,
+    mrd_switches: dict[str, Any] | None = None,
     ablation: dict[str, Any] | None = None,
     tracker: dict[str, Any] | None = None,
 ):
     """Return a drop-in wrapper around `CKF2Cfg` that injects and verifies switches."""
     def _wrapped_ckf2_cfg(flags: Any, *args: Any, **kwargs: Any) -> Any:
-        patched_kwargs = prepare_ckf2_kwargs(kwargs, mrd_enabled=mrd_enabled)
+        patched_kwargs = prepare_ckf2_kwargs(
+            kwargs, mrd_enabled=mrd_enabled, mrd_switches=mrd_switches
+        )
         ckf_acc = orig_ckf2_cfg(flags, *args, **patched_kwargs)
         alg_name = str(patched_kwargs.get("name", "CKF2"))
         ckf_alg = _find_ckf_algo(ckf_acc, alg_name)
@@ -213,6 +260,7 @@ def make_wrapped_ckf2_cfg(
             ckf_alg,
             ablation=ablation,
             mrd_enabled=mrd_enabled,
+            mrd_switches=mrd_switches,
             rotated=rotated,
         )
         if tracker is not None:
@@ -235,14 +283,16 @@ def run_wrapped_reco(
     reco_argv: list[str],
     *,
     mrd_enabled: bool = False,
+    mrd_switches: dict[str, Any] | None = None,
     ablation: dict[str, Any] | None = None,
     reco_path: Path | str | None = None,
     ckf2_module: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute `faser_reco.py` in memory with wrapped `CKF2Cfg` and fail-closed verification."""
-    if not mrd_enabled and not ablation:
+    resolved_mrd = normalize_mrd_switches(mrd_enabled=mrd_enabled, mrd_switches=mrd_switches)
+    if not resolved_mrd and not ablation:
         raise RuntimeError(
-            "run_phase_f_reco.py requires --mrd-enabled and/or non-empty --ablation-json"
+            "run_phase_f_reco.py requires --mrd-enabled, --mrd-switches-json, and/or non-empty --ablation-json"
         )
 
     if reco_path is None:
@@ -261,6 +311,7 @@ def run_wrapped_reco(
     ckf2_module.CKF2Cfg = make_wrapped_ckf2_cfg(
         orig_ckf2_cfg,
         mrd_enabled=mrd_enabled,
+        mrd_switches=mrd_switches,
         ablation=ablation,
         tracker=tracker,
     )
@@ -297,7 +348,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="In-memory faser_reco.py wrapper for MR D (B8) and Part 1 F2..F6 ablations."
     )
-    parser.add_argument("--mrd-enabled", action="store_true", help="Enable MR D optional features (D1+D2)")
+    parser.add_argument("--mrd-enabled", action="store_true", help="Enable MR D optional features (all 3 D1+D2 ON)")
+    parser.add_argument("--mrd-switches-json", default=None, help="JSON dict of individual MR D switches (useLocalTangent, anisotropicRotatedCovPhi, IsolateCandidateSmoothing)")
     parser.add_argument("--ablation-json", default=None, help="JSON dict of Part 1 B1 ablation switches (F2..F6)")
     parser.add_argument("--reco-script", default=None, help="Optional explicit path to faser_reco.py")
     parser.add_argument("reco_args", nargs=argparse.REMAINDER, help="Arguments forwarded verbatim to faser_reco.py")
@@ -308,12 +360,19 @@ def main() -> int:
         reco_argv = reco_argv[1:]
 
     mrd_enabled = bool(args.mrd_enabled or os.environ.get("MR523_MRD_ENABLED") == "1")
+    mrd_sw_raw = (
+        args.mrd_switches_json
+        if args.mrd_switches_json is not None
+        else os.environ.get("MR523_MRD_SWITCHES_JSON", "")
+    )
+    mrd_switches = json.loads(mrd_sw_raw) if mrd_sw_raw and mrd_sw_raw.strip() not in ("", "{}") else {}
     abl_raw = args.ablation_json if args.ablation_json is not None else os.environ.get("MR523_ABLATION_JSON", "")
     ablation = json.loads(abl_raw) if abl_raw and abl_raw.strip() not in ("", "{}") else {}
 
     rc, _ = run_wrapped_reco(
         reco_argv,
         mrd_enabled=mrd_enabled,
+        mrd_switches=mrd_switches,
         ablation=ablation,
         reco_path=args.reco_script,
     )

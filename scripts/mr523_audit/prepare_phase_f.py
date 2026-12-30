@@ -28,14 +28,11 @@ from phase_f_config import (  # noqa: E402
     AFS_SUBMIT_ROOT,
     ALL_ARMS,
     ARM_SPECS,
-    PHASE_F_V1_ARMS,
-    PHASE_F_V2_ARMS,
-    PHASE_F_V2_PART1_ARMS,
     VAL_RUNS_ROOT,
     VALID_GROUPS,
     atomic_write_json,
-    build_ablation_shards,
-    build_pilot_shards,
+    build_suite_shards,
+    sha_matches,
 )
 
 
@@ -92,24 +89,87 @@ def _write_submit_file(
     sub_path.write_text("\n".join(lines) + "\n")
 
 
-def _read_build_manifest_sha(setup_sh: str) -> str | None:
+def _read_build_manifest(setup_sh: str) -> dict[str, Any] | None:
     manifest_p = Path(setup_sh).parent / "build_manifest.json"
     if not manifest_p.is_file():
         return None
     try:
-        return json.loads(manifest_p.read_text()).get("git_sha")
+        data = json.loads(manifest_p.read_text())
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
 
+def _read_build_manifest_sha(setup_sh: str) -> str | None:
+    manifest = _read_build_manifest(setup_sh)
+    if manifest is None:
+        return None
+    sha = manifest.get("git_sha")
+    return str(sha).strip() if isinstance(sha, str) and sha.strip() else None
+
+
+def _sha_matches(obs_sha: str | None, exp_sha: str | None) -> bool:
+    return sha_matches(obs_sha, exp_sha)
+
+
+def _shard_provenance_matches(
+    summary: dict[str, Any],
+    expected_prov: dict[str, Any],
+    *,
+    allow_unverified_baseline: bool = False,
+) -> tuple[bool, list[str]]:
+    """Verify full shard provenance before `--only-missing` skips/reuses an existing shard."""
+    reasons: list[str] = []
+    if summary.get("status") != "ok":
+        reasons.append(f"status={summary.get('status')}")
+
+    obs_sha = summary.get("git_sha") or summary.get("build_git_sha")
+    exp_sha = expected_prov.get("git_sha")
+    if exp_sha:
+        if not isinstance(obs_sha, str) or not _sha_matches(obs_sha, exp_sha):
+            reasons.append(f"git_sha(obs={obs_sha},exp={exp_sha})")
+    elif not allow_unverified_baseline:
+        reasons.append("git_sha_missing")
+
+    for k in ("arm", "shard_tag", "input_file", "mode"):
+        if summary.get(k) != expected_prov.get(k):
+            reasons.append(f"{k}(obs={summary.get(k)},exp={expected_prov.get(k)})")
+
+    obs_skip = summary.get("skip")
+    if obs_skip is None or int(obs_skip) != int(expected_prov["skip"]):
+        reasons.append(f"skip(obs={obs_skip},exp={expected_prov['skip']})")
+
+    obs_nev = summary.get("nevents_requested", summary.get("nevents"))
+    if obs_nev is None or int(obs_nev) != int(expected_prov["nevents"]):
+        reasons.append(f"nevents(obs={obs_nev},exp={expected_prov['nevents']})")
+
+    if "rotated" not in summary or bool(summary["rotated"]) != bool(expected_prov["rotated"]):
+        reasons.append(f"rotated(obs={summary.get('rotated')},exp={expected_prov['rotated']})")
+
+    if "mrd_enabled" not in summary or bool(summary["mrd_enabled"]) != bool(expected_prov["mrd_enabled"]):
+        reasons.append(f"mrd_enabled(obs={summary.get('mrd_enabled')},exp={expected_prov['mrd_enabled']})")
+
+    obs_mrd_sw = summary.get("mrd_switches") or {}
+    exp_mrd_sw = expected_prov.get("mrd_switches") or {}
+    if obs_mrd_sw != exp_mrd_sw:
+        reasons.append(f"mrd_switches(obs={obs_mrd_sw},exp={exp_mrd_sw})")
+
+    obs_abl = summary.get("ablation_switches") or {}
+    exp_abl = expected_prov.get("ablation_switches") or {}
+    if obs_abl != exp_abl:
+        reasons.append(f"ablation_switches(obs={obs_abl},exp={exp_abl})")
+
+    return (len(reasons) == 0), reasons
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Prepare Phase F / F-v2 HTCondor validation tasks.")
+    parser = argparse.ArgumentParser(description="Prepare Phase F / F-v2 / F-v3 HTCondor validation tasks.")
     parser.add_argument("--run-id", default="phase_f_v2", help="Run identifier under validation_runs/")
     parser.add_argument(
         "--suite",
         default="v2_part2",
-        choices=("v2_part2", "v2_part1", "v1_pilot"),
-        help="Validation suite preset: v2_part2 (B0..B8, 31 shards), v2_part1 (16 B1 ablation arms, 12 shards), v1_pilot (legacy)",
+        choices=("v2_part2", "v2_part1", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"),
+        help="Validation suite preset: v2_part2/v3_core (8 arms, 31 shards), v2_part1 (16 B1 ablation arms, 12 shards), v3_mrd (4 MR D arms, 12 shards), v3_b1ift (B1_ift, 7 4-st shards), v1_pilot (legacy)",
     )
     parser.add_argument(
         "--wave",
@@ -139,18 +199,19 @@ def main() -> int:
     parser.add_argument(
         "--only-missing",
         action="store_true",
-        help="Skip (arm, shard) pairs that already have status=='ok' in shards/<arm>/<shard_tag>/summary.json",
+        help="Skip (arm, shard) pairs that already have status=='ok' AND full matching provenance in summary.json",
+    )
+    parser.add_argument(
+        "--allow-unverified-baseline",
+        action="store_true",
+        help="Allow legacy/dry-run preparation when build_manifest.json or expected_git_sha verification is unavailable (default: strict fail-closed)",
     )
     parser.add_argument("--dry-run", action="store_true", help="Verify inputs/paths without submitting")
     parser.add_argument("--submit", action="store_true", help="Submit generated .sub files to HTCondor")
     parser.add_argument("--schedd", default=None, help="Explicit HTCondor schedd name (required with --submit)")
     args = parser.parse_args()
 
-    default_arms = (
-        PHASE_F_V2_PART1_ARMS
-        if args.suite == "v2_part1"
-        else (PHASE_F_V1_ARMS if args.suite == "v1_pilot" else PHASE_F_V2_ARMS)
-    )
+    default_arms, suite_shards = build_suite_shards(args.suite)
     raw_arms = args.arms if args.arms is not None else list(default_arms)
 
     # Accept both space-separated and comma-separated --arms / --groups with strict validation
@@ -206,8 +267,7 @@ def main() -> int:
     manifest_json = run_dir / f"manifest{wave_suffix}.json"
     sub_dir = AFS_SUBMIT_ROOT / args.run_id
 
-    shard_builder = build_ablation_shards if args.suite == "v2_part1" else build_pilot_shards
-    all_shards = [s for s in shard_builder() if s["group"] in set(args.groups)]
+    all_shards = [s for s in suite_shards if s["group"] in set(args.groups)]
     if not all_shards:
         print(f"ERROR: No shards matched suite={args.suite} groups={args.groups}", file=sys.stderr)
         return 4
@@ -221,45 +281,98 @@ def main() -> int:
             print(f"  MISSING: {p}", file=sys.stderr)
         return 2
 
-    # 2. Check arm setup.sh availability & verify expected_git_sha against build_manifest.json
+    # 2. Check arm setup.sh availability & verify expected_git_sha against build_manifest.json (fail-closed!)
     arm_setup_status: dict[str, dict[str, Any]] = {}
     for arm_id in args.arms:
         spec = dict(ARM_SPECS[arm_id])
         if arm_id in setup_overrides:
             spec["setup_sh"] = setup_overrides[arm_id]
         exists = os.path.isfile(spec["setup_sh"])
-        manifest_sha = _read_build_manifest_sha(spec["setup_sh"]) if exists else None
+        manifest_obj = _read_build_manifest(spec["setup_sh"]) if exists else None
+        manifest_sha = (
+            str(manifest_obj.get("git_sha")).strip()
+            if (manifest_obj and isinstance(manifest_obj.get("git_sha"), str) and manifest_obj.get("git_sha").strip())
+            else None
+        )
         expected_sha = spec.get("expected_git_sha")
         sha_match: bool | None = None
         if expected_sha and manifest_sha:
-            sha_match = manifest_sha.startswith(expected_sha) or expected_sha.startswith(manifest_sha)
+            sha_match = _sha_matches(manifest_sha, expected_sha)
+        manifest_status_ok = bool(
+            manifest_obj is not None
+            and manifest_obj.get("status", "ok") == "ok"
+            and int(manifest_obj.get("verify_rc", 0)) == 0
+            and int(manifest_obj.get("ctest_rc", 0)) == 0
+        )
         arm_setup_status[arm_id] = {
             "setup_sh": spec["setup_sh"],
             "exists": exists,
             "expected_git_sha": expected_sha,
             "manifest_git_sha": manifest_sha,
             "sha_match": sha_match,
+            "manifest_status_ok": manifest_status_ok,
         }
-        if args.submit and not exists:
-            print(f"ERROR: Arm {arm_id} setup.sh missing: {spec['setup_sh']}", file=sys.stderr)
-            return 3
-        if args.submit and sha_match is False:
-            print(
-                f"ERROR: Arm {arm_id} SHA mismatch: expected {expected_sha}, got {manifest_sha} in {spec['setup_sh']}",
-                file=sys.stderr,
-            )
-            return 5
+        if not args.allow_unverified_baseline:
+            if not exists:
+                print(f"ERROR: Arm {arm_id} setup.sh missing: {spec['setup_sh']}", file=sys.stderr)
+                return 3
+            if manifest_sha is None:
+                print(
+                    f"ERROR: Arm {arm_id} missing verified build_manifest.json/git_sha for {spec['setup_sh']} "
+                    "(pass --allow-unverified-baseline only for legacy dry-run/tests)",
+                    file=sys.stderr,
+                )
+                return 5
+            if sha_match is not True:
+                print(
+                    f"ERROR: Arm {arm_id} build SHA verification failed (sha_match={sha_match}): "
+                    f"expected={expected_sha}, manifest={manifest_sha} in {spec['setup_sh']}",
+                    file=sys.stderr,
+                )
+                return 5
+            if not manifest_status_ok:
+                print(
+                    f"ERROR: Arm {arm_id} build_manifest.json status/verify_rc/ctest_rc not ok in {spec['setup_sh']}: "
+                    f"status={manifest_obj.get('status')} verify_rc={manifest_obj.get('verify_rc')} ctest_rc={manifest_obj.get('ctest_rc')}",
+                    file=sys.stderr,
+                )
+                return 5
+        else:
+            if args.submit and not exists:
+                print(f"ERROR: Arm {arm_id} setup.sh missing: {spec['setup_sh']}", file=sys.stderr)
+                return 3
+            if args.submit and sha_match is False:
+                print(
+                    f"ERROR: Arm {arm_id} SHA mismatch: expected {expected_sha}, got {manifest_sha} in {spec['setup_sh']}",
+                    file=sys.stderr,
+                )
+                return 5
 
     # 3. Build frozen task list (1 task = 1 (arm, shard))
     tasks: list[dict[str, Any]] = []
     by_flavour: dict[str, list[int]] = {}
     skipped_ok = 0
+    stale_requeued = 0
     for arm_id in args.arms:
         spec = dict(ARM_SPECS[arm_id])
         if arm_id in setup_overrides:
             spec["setup_sh"] = setup_overrides[arm_id]
+        eff_git_sha = arm_setup_status[arm_id]["manifest_git_sha"] or spec.get("expected_git_sha")
         for shard in all_shards:
             out_dir = run_dir / "shards" / arm_id / shard["shard_tag"]
+            expected_prov = {
+                "git_sha": eff_git_sha,
+                "arm": arm_id,
+                "shard_tag": shard["shard_tag"],
+                "input_file": shard["input_file"],
+                "skip": shard["skip"],
+                "nevents": shard["nevents"],
+                "mode": shard["mode"],
+                "rotated": bool(spec.get("rotated", False)),
+                "mrd_enabled": bool(spec.get("mrd_enabled", False)),
+                "mrd_switches": dict(spec.get("mrd_switches", {})),
+                "ablation_switches": dict(spec.get("ablation_switches", {})),
+            }
             if args.only_missing:
                 sj = out_dir / "summary.json"
                 npz = out_dir / "shard.npz"
@@ -273,11 +386,24 @@ def main() -> int:
                     and lsj.stat().st_size > 0
                 ):
                     try:
-                        if json.loads(sj.read_text()).get("status") == "ok":
+                        s_obj = json.loads(sj.read_text())
+                        ls_obj = json.loads(lsj.read_text())
+                        logs_ok = (
+                            not ls_obj.get("any_log_missing")
+                            and not ls_obj.get("any_log_empty")
+                            and not ls_obj.get("any_terminal_failed")
+                        )
+                        prov_ok, _ = _shard_provenance_matches(
+                            s_obj,
+                            expected_prov,
+                            allow_unverified_baseline=args.allow_unverified_baseline,
+                        )
+                        if logs_ok and prov_ok:
                             skipped_ok += 1
                             continue
+                        stale_requeued += 1
                     except Exception:
-                        pass
+                        stale_requeued += 1
             idx = len(tasks)
             task = {
                 "index": idx,
@@ -296,6 +422,7 @@ def main() -> int:
                 "cond": shard["cond"],
                 "flavour": shard["flavour"],
                 "setup_sh": spec["setup_sh"],
+                "expected_git_sha": eff_git_sha,
                 "rotated": bool(spec.get("rotated", False)),
                 "flag_style": spec.get("flag_style", "none"),
                 "reco_extra": list(spec.get("reco_extra", [])),
@@ -304,7 +431,8 @@ def main() -> int:
                 "expect_merge_native": bool(spec.get("expect_merge_native", False)),
                 "overlay_rot_arg": spec.get("overlay_rot_arg", "none"),
                 "mrd_enabled": bool(spec.get("mrd_enabled", False)),
-                "ablation_switches": spec.get("ablation_switches", {}),
+                "mrd_switches": dict(spec.get("mrd_switches", {})),
+                "ablation_switches": dict(spec.get("ablation_switches", {})),
                 "run_bwd": bool(shard.get("run_bwd", shard["mode"] in ("mc_3st", "mc_4st"))),
                 "run_merge": bool(shard.get("run_merge", shard["mode"] == "mc_4st")),
                 "run_roundtrip": bool(shard.get("run_roundtrip", False)),
@@ -340,13 +468,32 @@ def main() -> int:
         "suite": args.suite,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "dry_run": bool(args.dry_run),
+        "allow_unverified_baseline": bool(args.allow_unverified_baseline),
         "arms": args.arms,
         "groups": args.groups,
         "worker_sh": str(worker_sh),
         "n_unique_inputs_verified": len(unique_inputs),
         "n_shards_per_arm": len(all_shards),
+        "shards": [
+            {
+                "shard_tag": s["shard_tag"],
+                "group": s["group"],
+                "mode": s["mode"],
+                "dataset_id": s["dataset_id"],
+                "input_file": s["input_file"],
+                "skip": s["skip"],
+                "nevents": s["nevents"],
+                "run_bwd": bool(s.get("run_bwd", s["mode"] in ("mc_3st", "mc_4st"))),
+                "run_merge": bool(s.get("run_merge", s["mode"] == "mc_4st")),
+                "run_roundtrip": bool(s.get("run_roundtrip", False)),
+                "expect_poca_roundtrip": bool(s.get("expect_poca_roundtrip", False)),
+                "expect_pixelps_roundtrip": bool(s.get("expect_pixelps_roundtrip", False)),
+            }
+            for s in all_shards
+        ],
         "n_total_tasks": len(tasks),
         "skipped_ok": skipped_ok,
+        "stale_requeued": stale_requeued,
         "tasks_by_flavour": {k: len(v) for k, v in by_flavour.items()},
         "arm_setup_status": arm_setup_status,
         "tasks_json": str(tasks_json),

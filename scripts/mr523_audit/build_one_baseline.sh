@@ -1,24 +1,104 @@
 #!/usr/bin/env bash
 # Reusable clean Release build + EOS install + env-i verification + CTest runner
-# Usage: bash build_one_baseline.sh <name> <src_dir> [jobs=24]
+# Usage: bash build_one_baseline.sh <name> <src_dir> [jobs=24] [--write-manifest-only]
 set -uo pipefail
 
-NAME="${1:?Usage: $0 <name> <src_dir> [jobs]}"
-SRC="${2:?Usage: $0 <name> <src_dir> [jobs]}"
-JOBS="${3:-24}"
+WRITE_MANIFEST_ONLY=0
+POSITIONAL=()
+for arg in "$@"; do
+    case "${arg}" in
+        --write-manifest-only)
+            WRITE_MANIFEST_ONLY=1
+            ;;
+        --*)
+            echo "ERROR: Unknown option: ${arg}" >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("${arg}")
+            ;;
+    esac
+done
 
-OUT_DIR="/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/builds/${NAME}"
+NAME="${POSITIONAL[0]:?Usage: $0 <name> <src_dir> [jobs] [--write-manifest-only]}"
+SRC="${POSITIONAL[1]:?Usage: $0 <name> <src_dir> [jobs] [--write-manifest-only]}"
+JOBS="${POSITIONAL[2]:-24}"
+
+OUT_DIR="${BUILD_OUT_DIR:-/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/builds/${NAME}}"
 EOS_INSTALL="${OUT_DIR}/install"
 BUILD_LOG="${OUT_DIR}/build.log"
 CTEST_LOG="${OUT_DIR}/ctest.log"
 VERIFY_LOG="${OUT_DIR}/verify_install.log"
 SUMMARY_JSON="${OUT_DIR}/summary.json"
 MANIFEST_JSON="${EOS_INSTALL}/build_manifest.json"
-rm -f "${CTEST_LOG}" "${OUT_DIR}/LastTest.log" "${VERIFY_LOG}" "${SUMMARY_JSON}"
+[[ "${WRITE_MANIFEST_ONLY}" -eq 1 ]] || rm -f "${CTEST_LOG}" "${OUT_DIR}/LastTest.log" "${VERIFY_LOG}" "${SUMMARY_JSON}" "${MANIFEST_JSON}"
 
 GIT_SHA="$(git -C "${SRC}" rev-parse HEAD 2>/dev/null || echo unknown)"
 GIT_BRANCH="$(git -C "${SRC}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 SUBMOD_SHA="$(git -C "${SRC}/faser-common" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+if [[ "${WRITE_MANIFEST_ONLY}" -eq 1 ]]; then
+    if [[ ! -f "${EOS_INSTALL}/setup.sh" || ! -f "${BUILD_LOG}" || ! -f "${VERIFY_LOG}" || ! -f "${CTEST_LOG}" ]]; then
+        echo "ERROR: --write-manifest-only requires existing setup.sh, build.log, verify_install.log, and ctest.log in ${OUT_DIR}" >&2
+        exit 13
+    fi
+    if [[ "${GIT_SHA}" == "unknown" ]]; then
+        echo "ERROR: Could not resolve git SHA for ${SRC}" >&2
+        exit 14
+    fi
+    BUILD_LOG_SHA="$(python3 - "${BUILD_LOG}" <<'PYSHA'
+import pathlib, re, sys
+txt = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+m = re.search(r"^Commit SHA\s*:\s*([0-9a-fA-F]{7,40})\s*$", txt, re.MULTILINE)
+print(m.group(1) if m else "")
+PYSHA
+)"
+    if [[ -z "${BUILD_LOG_SHA}" ]]; then
+        echo "ERROR: Could not parse valid 'Commit SHA :' from ${BUILD_LOG}" >&2
+        exit 15
+    fi
+    if [[ "${GIT_SHA,,}" != "${BUILD_LOG_SHA,,}" ]]; then
+        echo "ERROR: git HEAD SHA (${GIT_SHA}) != build.log Commit SHA (${BUILD_LOG_SHA}) in ${BUILD_LOG}" >&2
+        exit 16
+    fi
+    VERIFY_RC=1
+    grep -q "^VERIFY_OK=true$" "${VERIFY_LOG}" && VERIFY_RC=0
+    CTEST_RC="$(python3 -c 'import pathlib,re,sys; m=re.search(r"\[TIMING\]\s+ctest_s=(\d+)\s+rc=(\d+)", pathlib.Path(sys.argv[1]).read_text(errors="replace")); print(m.group(2) if m else "1")' "${CTEST_LOG}")"
+    CTEST_S="$(python3 -c 'import pathlib,re,sys; m=re.search(r"\[TIMING\]\s+ctest_s=(\d+)\s+rc=(\d+)", pathlib.Path(sys.argv[1]).read_text(errors="replace")); print(m.group(1) if m else "0")' "${CTEST_LOG}")"
+    python3 - "${MANIFEST_JSON}" "${SUMMARY_JSON}" "${NAME}" "${SRC}" "${GIT_SHA}" "${BUILD_LOG_SHA}" "${GIT_BRANCH}" "${SUBMOD_SHA}" "${EOS_INSTALL}" "${VERIFY_RC}" "${CTEST_RC}" "${CTEST_S}" <<'PYEOF'
+import datetime, json, pathlib, socket, sys
+manifest_p, summary_p, name, src, sha, log_sha, br, sub_sha, install_dir, vrc, crc, cs = sys.argv[1:]
+lib_dir = pathlib.Path(install_dir) / "lib"
+so_count = len(list(lib_dir.glob("*.so"))) if lib_dir.is_dir() else 0
+payload = {
+    "build_type": "full_baseline",
+    "provenance_level": "retroactive_verified_from_build_logs",
+    "build_name": name,
+    "source_dir": src,
+    "git_sha": sha,
+    "build_log_git_sha": log_sha,
+    "branch": br,
+    "submodule_sha": sub_sha,
+    "install_dir": install_dir,
+    "so_count": so_count,
+    "verify_rc": int(vrc),
+    "ctest_rc": int(crc),
+    "ctest_s": int(cs),
+    "status": "ok" if int(vrc) == 0 and int(crc) == 0 else "failed",
+    "host": socket.getfqdn(),
+    "utc_timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+for out_p in (manifest_p, summary_p):
+    p = pathlib.Path(out_p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp.replace(p)
+PYEOF
+    echo "=== WROTE MANIFEST ${NAME}: sha=${GIT_SHA} build_log_sha=${BUILD_LOG_SHA} verify_rc=${VERIFY_RC} ctest_rc=${CTEST_RC} ==="
+    [[ "${VERIFY_RC}" -eq 0 && "${CTEST_RC}" -eq 0 ]] && exit 0
+    exit 1
+fi
 
 BLD="/tmp/xcheng_mr523_build/${NAME}"
 LOCAL_STAGE="/tmp/xcheng_mr523_build/${NAME}_stage"
@@ -207,14 +287,18 @@ fi
 python3 - "${MANIFEST_JSON}" "${SUMMARY_JSON}" "${NAME}" "${SRC}" "${GIT_SHA}" "${GIT_BRANCH}" "${SUBMOD_SHA}" "${EOS_INSTALL}" "${VERIFY_RC}" "${CTEST_RC}" "${CTEST_S}" <<'PYEOF'
 import datetime, json, pathlib, socket, sys
 manifest_p, summary_p, name, src, sha, br, sub_sha, install_dir, vrc, crc, cs = sys.argv[1:]
+lib_dir = pathlib.Path(install_dir) / "lib"
+so_count = len(list(lib_dir.glob("*.so"))) if lib_dir.is_dir() else 0
 payload = {
     "build_type": "full_baseline",
+    "provenance_level": "clean_build",
     "build_name": name,
     "source_dir": src,
     "git_sha": sha,
     "branch": br,
     "submodule_sha": sub_sha,
     "install_dir": install_dir,
+    "so_count": so_count,
     "verify_rc": int(vrc),
     "ctest_rc": int(crc),
     "ctest_s": int(cs),
@@ -225,7 +309,9 @@ payload = {
 for out_p in (manifest_p, summary_p):
     p = pathlib.Path(out_p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp.replace(p)
 PYEOF
 
 echo "=== DONE ${NAME}: verify_rc=${VERIFY_RC} ctest_rc=${CTEST_RC} ctest_s=${CTEST_S} ==="

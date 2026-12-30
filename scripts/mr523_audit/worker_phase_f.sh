@@ -65,6 +65,9 @@ for key, envk, default in (
     lines.append(f"{envk}={1 if t.get(key, default) else 0}")
 lines.append("RECO_EXTRA=(" + " ".join(shlex.quote(x) for x in t.get("reco_extra", [])) + ")")
 lines.append("NTUP_EXTRA=(" + " ".join(shlex.quote(x) for x in t.get("ntup_extra", [])) + ")")
+lines.append(f"RECO_EXTRA_JSON={shlex.quote(json.dumps(t.get('reco_extra', [])))}")
+lines.append(f"NTUP_EXTRA_JSON={shlex.quote(json.dumps(t.get('ntup_extra', [])))}")
+lines.append(f"EXPECTED_GIT_SHA={shlex.quote(str(t.get('expected_git_sha') or ''))}")
 abl = t.get("ablation_switches") or {}
 lines.append(f"ABLATION_SWITCHES_JSON={shlex.quote(json.dumps(abl))}")
 if abl:
@@ -74,6 +77,10 @@ if abl:
     lines.append(f"export MR523_B1_F4={int(abl.get('F4_RefitTransportMode', 0))}")
     lines.append(f"export MR523_B1_F5={1 if abl.get('F5_IFTStationZeroId', True) else 0}")
     lines.append(f"export MR523_B1_F6={1 if abl.get('F6_PreUpdateOutlierChi2') else 0}")
+mrd_sw = t.get("mrd_switches") or {}
+lines.append(f"MRD_SWITCHES_JSON={shlex.quote(json.dumps(mrd_sw))}")
+if mrd_sw:
+    lines.append(f"export MR523_MRD_SWITCHES_JSON={shlex.quote(json.dumps(mrd_sw))}")
 if t.get("mrd_enabled"):
     lines.append("export MR523_MRD_ENABLED=1")
 open(sys.argv[3], "w").write("\n".join(lines) + "\n")
@@ -83,13 +90,80 @@ source "$TASK_ENV"
 
 mkdir -p "$OUT_DIR"
 
-# Skip cleanly if already completed (summary.json + shard.npz + log_summary.json)
+# Skip cleanly ONLY if already completed with matching full provenance (summary.json + shard.npz + log_summary.json)
 if [[ -s "${OUT_DIR}/summary.json" && -s "${OUT_DIR}/shard.npz" && -s "${OUT_DIR}/log_summary.json" ]]; then
-    if python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('status')=='ok' else 1)" "${OUT_DIR}/summary.json"; then
-        echo "[worker_phase_f] ${TASK_ID} already complete; skipping."
+    if python3 - "$SCRIPT_DIR" "${OUT_DIR}/summary.json" "${OUT_DIR}/log_summary.json" "$TASKS_JSON" "$TASK_INDEX" <<'PYCHK'
+import json, pathlib, sys
+script_dir, sj_p, lsj_p, tasks_p, idx_s = sys.argv[1:]
+sys.path.insert(0, script_dir)
+from prepare_phase_f import _read_build_manifest_sha, _sha_matches, _shard_provenance_matches
+t = json.loads(pathlib.Path(tasks_p).read_text())[int(idx_s)]
+s = json.loads(pathlib.Path(sj_p).read_text())
+ls = json.loads(pathlib.Path(lsj_p).read_text())
+if ls.get("any_log_missing") or ls.get("any_log_empty") or ls.get("any_terminal_failed"):
+    sys.exit(1)
+setup_sh = t.get("setup_sh", "")
+bm_p = pathlib.Path(setup_sh).parent / "build_manifest.json" if setup_sh else None
+live_sha = _read_build_manifest_sha(setup_sh) if setup_sh else None
+task_exp_sha = t.get("expected_git_sha")
+if bm_p is not None and bm_p.is_file():
+    if not live_sha:
+        sys.exit(1)
+    if task_exp_sha and not _sha_matches(live_sha, task_exp_sha):
+        sys.exit(1)
+exp_sha = live_sha or task_exp_sha
+exp_prov = {
+    "git_sha": exp_sha,
+    "arm": t["arm"],
+    "shard_tag": t["shard_tag"],
+    "input_file": t["input_file"],
+    "skip": t["skip"],
+    "nevents": t["nevents"],
+    "mode": t["mode"],
+    "rotated": bool(t.get("rotated", False)),
+    "mrd_enabled": bool(t.get("mrd_enabled", False)),
+    "mrd_switches": dict(t.get("mrd_switches", {})),
+    "ablation_switches": dict(t.get("ablation_switches", {})),
+}
+ok, _ = _shard_provenance_matches(s, exp_prov, allow_unverified_baseline=(exp_sha is None))
+sys.exit(0 if ok else 1)
+PYCHK
+    then
+        echo "[worker_phase_f] ${TASK_ID} already complete with verified provenance; skipping."
         exit 0
     fi
 fi
+
+# Verify live installed build_manifest.json git_sha matches EXPECTED_GIT_SHA before running Athena (fail-closed!)
+python3 - "$SCRIPT_DIR" "$ARM_SETUP" "$EXPECTED_GIT_SHA" <<'PYMAN'
+import json, pathlib, sys
+script_dir, setup_sh, exp_sha = sys.argv[1:]
+sys.path.insert(0, script_dir)
+from phase_f_config import sha_matches
+exp_sha = exp_sha.strip()
+if not setup_sh:
+    sys.exit(0)
+bm_p = pathlib.Path(setup_sh).parent / "build_manifest.json"
+if not bm_p.is_file():
+    # Legacy no-manifest build; extract_shard.py records installed_manifest_git_sha=None
+    sys.exit(0)
+try:
+    bm = json.loads(bm_p.read_text())
+except Exception as exc:
+    print(f"[worker_phase_f] ERROR: Invalid build_manifest.json at {bm_p}: {exc}", file=sys.stderr)
+    sys.exit(6)
+live_sha = str(bm.get("git_sha") or "").strip() if isinstance(bm, dict) else ""
+if not live_sha or not sha_matches(live_sha, live_sha):
+    print(f"[worker_phase_f] ERROR: Missing or invalid git_sha in {bm_p}: {live_sha!r}", file=sys.stderr)
+    sys.exit(6)
+if exp_sha and not sha_matches(live_sha, exp_sha):
+    print(
+        f"[worker_phase_f] ERROR: Live build_manifest.json git_sha={live_sha} "
+        f"does not match EXPECTED_GIT_SHA={exp_sha} ({bm_p})",
+        file=sys.stderr,
+    )
+    sys.exit(6)
+PYMAN
 
 echo "[$(date -u +%FT%TZ)] [worker_phase_f] Start ${TASK_ID} arm=${ARM} mode=${MODE} ds=${DATASET_ID} skip=${SKIP_EVENTS} n=${NEVENTS} host=$(hostname -f)"
 
@@ -195,6 +269,8 @@ if [[ "$MODE" == "overlay" ]]; then
     [[ "$IS_MC" == "1" ]] && MC_ARGS=(--isMC)
     ABL_ARGS=()
     [[ -n "${ABLATION_SWITCHES_JSON}" && "${ABLATION_SWITCHES_JSON}" != "{}" ]] && ABL_ARGS=(--ablation-json "${ABLATION_SWITCHES_JSON}")
+    MRD_ARGS=()
+    [[ -n "${MRD_SWITCHES_JSON}" && "${MRD_SWITCHES_JSON}" != "{}" ]] && MRD_ARGS=(--mrd-switches-json "${MRD_SWITCHES_JSON}")
     set +e
     /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
         python3 "${SCRIPT_DIR}/overlay_phase_f.py" \
@@ -206,6 +282,7 @@ if [[ "$MODE" == "overlay" ]]; then
         --rot-mode "$OVERLAY_ROT_ARG" \
         "${MC_ARGS[@]}" \
         "${ABL_ARGS[@]}" \
+        "${MRD_ARGS[@]}" \
         > "${RUN_DIR}/reco.log" 2>&1
     RC=$?
     set -e
@@ -222,10 +299,11 @@ else
     [[ "$MODE" == "mc_3st" || ( "$MODE" == "real_data" && "$USE_IFT" == "0" ) ]] && RECO_ARGS+=(--noIFT)
     RECO_ARGS+=("${RECO_EXTRA[@]}")
 
-    # Use explicit in-memory wrapper ONLY when MR D (B8) or Part 1 ablation JSON (F2..F6)
-    # is requested; run completely unmodified native faser_reco.py for B0..B7!
+    # Use explicit in-memory wrapper ONLY when MR D (B8/B8_tan/B8_tancov/B8_smooth) or Part 1
+    # ablation JSON (F2..F6) is requested; run completely unmodified native faser_reco.py for B0..B7 & B8_def!
     RECO_WRAP_ARGS=()
     [[ "$MRD_ENABLED" == "1" ]] && RECO_WRAP_ARGS+=(--mrd-enabled)
+    [[ -n "${MRD_SWITCHES_JSON}" && "${MRD_SWITCHES_JSON}" != "{}" ]] && RECO_WRAP_ARGS+=(--mrd-switches-json "${MRD_SWITCHES_JSON}")
     [[ -n "${ABLATION_SWITCHES_JSON}" && "${ABLATION_SWITCHES_JSON}" != "{}" ]] && RECO_WRAP_ARGS+=(--ablation-json "${ABLATION_SWITCHES_JSON}")
 
     set +e
@@ -431,23 +509,33 @@ tot_fat = 0
 tot_warn = 0
 tot_pyexc = 0
 any_missing = False
+any_empty = False
+any_terminal_failed = False
 for lg in logs.values():
     if lg.get("log_missing"):
         any_missing = True
+    elif lg.get("log_empty"):
+        any_empty = True
+        any_terminal_failed = True
     else:
+        if lg.get("terminal_ok") is False:
+            any_terminal_failed = True
         tot_err += int(lg.get("n_errors") or 0)
         tot_fat += int(lg.get("n_fatals") or 0)
         tot_warn += int(lg.get("n_warnings") or 0)
         tot_pyexc += int(lg.get("n_python_exc") or 0)
 
+any_unreadable = any_missing or any_empty
 payload = {
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "any_log_missing": any_missing,
+    "any_log_empty": any_empty,
+    "any_terminal_failed": any_terminal_failed,
     "totals": {
-        "n_errors": None if any_missing else tot_err,
-        "n_fatals": None if any_missing else tot_fat,
-        "n_warnings": None if any_missing else tot_warn,
-        "n_python_exc": None if any_missing else tot_pyexc,
+        "n_errors": None if any_unreadable else tot_err,
+        "n_fatals": None if any_unreadable else tot_fat,
+        "n_warnings": None if any_unreadable else tot_warn,
+        "n_python_exc": None if any_unreadable else tot_pyexc,
     },
     "cli_status": {
         "raw_reco_rc": int(rcs.get("RAW_RECO_RC", 0) or 0),
@@ -491,6 +579,17 @@ else
     fi
 fi
 
+PROV_EXTRACT_ARGS=(
+    --setup-sh "$ARM_SETUP"
+    --mrd-switches-json "${MRD_SWITCHES_JSON}"
+    --ablation-switches-json "${ABLATION_SWITCHES_JSON}"
+    --reco-extra-json "${RECO_EXTRA_JSON}"
+    --ntup-extra-json "${NTUP_EXTRA_JSON}"
+)
+[[ -n "${EXPECTED_GIT_SHA}" ]] && PROV_EXTRACT_ARGS+=(--git-sha "${EXPECTED_GIT_SHA}")
+[[ "${ROTATED}" == "1" ]] && PROV_EXTRACT_ARGS+=(--rotated)
+[[ "${MRD_ENABLED}" == "1" ]] && PROV_EXTRACT_ARGS+=(--mrd-enabled)
+
 run_in_lcg107 "$RUN_DIR" \
     python3 "${SCRIPT_DIR}/extract_shard.py" \
     --mode "$MODE" \
@@ -502,6 +601,7 @@ run_in_lcg107 "$RUN_DIR" \
     --nevents "$NEVENTS" \
     --phys-fwd "$PHYS_FWD" \
     "${EXTRA_EXTRACT_ARGS[@]}" \
+    "${PROV_EXTRACT_ARGS[@]}" \
     --reco-log "${RUN_DIR}/reco.log" \
     --log-summary "${OUT_DIR}/log_summary.json" \
     --reco-time "${RUN_DIR}/reco.time" \

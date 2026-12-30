@@ -44,10 +44,14 @@ PHASE_F_V2_ARMS: tuple[str, ...] = (
     "B7",
     "B8",
 )
+PHASE_F_V3_CORE_ARMS: tuple[str, ...] = PHASE_F_V2_ARMS
+PHASE_F_V3_MRD_ARMS: tuple[str, ...] = ("B8_def", "B8_tan", "B8_tancov", "B8_smooth")
+PHASE_F_V3_B1IFT_ARMS: tuple[str, ...] = ("B1_ift",)
 
 # Phase F-v2 Part 1: 16 single-factor MR B1 ablation arms (11 OFF LOI/LOO + 5 ON)
 # running from 1 overlay build (`b1_ablation`) via runtime Gaudi::Property switches.
 ABLATION_BUILD_SETUP = str(BUILDS_ROOT / "b1_ablation" / "install" / "setup.sh")
+ABLATION_EXPECTED_GIT_SHA = "bd4ed9cd2c98d9d1f95daeb75eccdb52c638f546"
 
 _ABLATION_MATRIX: tuple[tuple[str, bool, bool, bool, int, bool, str], ...] = (
     # (arm_id, rotated, F2_full_mat, F3_swap_covLoc, F4_transport_mode, F6_innov_chi2, color)
@@ -85,6 +89,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": False,
         "expect_merge_native": False,
+        "refit_counters_supported": False,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "none",
         "color": "#1f77b4",
     },
@@ -93,7 +99,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B0_prereq: MR B0 (review/prereq-cli-safety) OFF [Zero-Drift Gate]",
         "short_label": "B0_prereq MR-B0 OFF",
         "git_ref": "review/prereq-cli-safety",
-        "expected_git_sha": "5420395eda416a479b501732b580c88f1b5e9292",
+        "expected_git_sha": "432aae3481524a42a7e37c294d0bd63f048c676e",
         "setup_sh": str(BUILDS_ROOT / "mrb0_prereq" / "install" / "setup.sh"),
         "rotated": False,
         "flag_style": "none",
@@ -101,6 +107,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "none",
         "color": "#393b79",
     },
@@ -109,7 +117,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B1: Draft !529 (da076044) ON",
         "short_label": "B1 !529 ON",
         "git_ref": "da076044",
-        "expected_git_sha": "da076044",
+        "expected_git_sha": "da076044d19beab5d42c056c2e353efb0aeaf0a4",
         "setup_sh": str(BUILDS_ROOT / "b1_mr529_da076044" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -117,8 +125,28 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": True,
         "expect_merge_native": False,
+        "refit_counters_supported": False,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "acts_flag_true",
         "color": "#d62728",
+    },
+    "B1_ift": {
+        "arm_id": "B1_ift",
+        "label": "B1_ift: B0_v2 + Draft !529 (da076044) ON [4-st Merge Control]",
+        "short_label": "B1_ift !529+B0 ON",
+        "git_ref": "validation/b1-ift-control",
+        "expected_git_sha": "5d9e2b4dc6cb2abad310f406853f7fcb442cf8fc",
+        "setup_sh": str(BUILDS_ROOT / "b1_ift" / "install" / "setup.sh"),
+        "rotated": True,
+        "flag_style": "rotateACTS",
+        "reco_extra": ["--rotateACTS"],
+        "ntup_extra": [],
+        "b1_compat_ntup": True,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "acts_flag_true",
+        "color": "#ff9896",
     },
     "B2": {
         "arm_id": "B2",
@@ -133,6 +161,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": ["--no-geometryRotation"],
         "b1_compat_ntup": False,
         "expect_merge_native": False,
+        "refit_counters_supported": False,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "legacy_flag_false",
         "color": "#7f7f7f",
     },
@@ -149,6 +179,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": ["--geometryRotation"],
         "b1_compat_ntup": False,
         "expect_merge_native": False,
+        "refit_counters_supported": False,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "legacy_flag_true_tuned",
         "color": "#9467bd",
     },
@@ -157,7 +189,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B4: Final MR B0+A (BASE_A) OFF [Zero-Drift Gate]",
         "short_label": "B4 MR-A OFF",
         "git_ref": "integration/base-a",
-        "expected_git_sha": "0f6000ac9d7decde29997e96379c8ebba39de212",
+        "expected_git_sha": "3075acae165fe899497d54c7866caabb177d234d",
         "setup_sh": str(BUILDS_ROOT / "base_a" / "install" / "setup.sh"),
         "rotated": False,
         "flag_style": "rotateACTS",
@@ -165,6 +197,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "acts_flag_false",
         "color": "#17becf",
     },
@@ -173,7 +207,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B5: Final MR B0+A (BASE_A) ON [Zero-Tuning]",
         "short_label": "B5 MR-A ON",
         "git_ref": "integration/base-a",
-        "expected_git_sha": "0f6000ac9d7decde29997e96379c8ebba39de212",
+        "expected_git_sha": "3075acae165fe899497d54c7866caabb177d234d",
         "setup_sh": str(BUILDS_ROOT / "base_a" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -181,6 +215,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": ["--rotateACTS"],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "acts_flag_true",
         "color": "#ff7f0e",
     },
@@ -189,7 +225,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B6: Final MR A+B OFF",
         "short_label": "B6 MR-A+B OFF",
         "git_ref": "validation/mra-plus-mrb",
-        "expected_git_sha": "d7e13ccae6e0cef3eb55f1f1e95a97f146fbe3af",
+        "expected_git_sha": "1dfa6d01a5d3ca625b112b206c9ae41b7d078d30",
         "setup_sh": str(BUILDS_ROOT / "mra_plus_mrb_v2" / "install" / "setup.sh"),
         "rotated": False,
         "flag_style": "rotateACTS",
@@ -197,6 +233,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "acts_flag_false",
         "color": "#8c564b",
     },
@@ -205,7 +243,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B7: Final MR A+B ON [Target]",
         "short_label": "B7 MR-A+B ON",
         "git_ref": "validation/mra-plus-mrb",
-        "expected_git_sha": "d7e13ccae6e0cef3eb55f1f1e95a97f146fbe3af",
+        "expected_git_sha": "1dfa6d01a5d3ca625b112b206c9ae41b7d078d30",
         "setup_sh": str(BUILDS_ROOT / "mra_plus_mrb_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -213,6 +251,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": ["--rotateACTS"],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "acts_flag_true",
         "color": "#2ca02c",
     },
@@ -221,7 +261,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8: Actual MR D (D1+D2 Optional Features) ON",
         "short_label": "B8 MR-D ON",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "74a3e0300c9f463c00809af5cfb705f16e9e7780",
+        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -229,9 +269,108 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": ["--rotateACTS"],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
         "overlay_rot_arg": "acts_flag_true_mrd",
         "mrd_enabled": True,
+        "mrd_switches": {
+            "useLocalTangent": True,
+            "anisotropicRotatedCovPhi": True,
+            "IsolateCandidateSmoothing": True,
+        },
         "color": "#bcbd22",
+    },
+    "B8_def": {
+        "arm_id": "B8_def",
+        "label": "B8_def: MR D Binary ON, All 3 Optional Switches Default OFF [Zero-Drift vs B7]",
+        "short_label": "B8_def MR-D OFF",
+        "git_ref": "review/optional-features",
+        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
+        "rotated": True,
+        "flag_style": "rotateACTS",
+        "reco_extra": ["--rotateACTS"],
+        "ntup_extra": ["--rotateACTS"],
+        "b1_compat_ntup": False,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "acts_flag_true",
+        "mrd_enabled": False,
+        "mrd_switches": {},
+        "color": "#9edae5",
+    },
+    "B8_tan": {
+        "arm_id": "B8_tan",
+        "label": "B8_tan: MR D Decomposition (UseLocalTangent Only) ON",
+        "short_label": "B8_tan +Tan",
+        "git_ref": "review/optional-features",
+        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
+        "rotated": True,
+        "flag_style": "rotateACTS",
+        "reco_extra": ["--rotateACTS"],
+        "ntup_extra": ["--rotateACTS"],
+        "b1_compat_ntup": False,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "acts_flag_true",
+        "mrd_enabled": False,
+        "mrd_switches": {
+            "useLocalTangent": True,
+            "anisotropicRotatedCovPhi": False,
+            "IsolateCandidateSmoothing": False,
+        },
+        "color": "#dbdb8d",
+    },
+    "B8_tancov": {
+        "arm_id": "B8_tancov",
+        "label": "B8_tancov: MR D Decomposition (UseLocalTangent + anisotropicRotatedCovPhi) ON",
+        "short_label": "B8_tancov +TanCov",
+        "git_ref": "review/optional-features",
+        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
+        "rotated": True,
+        "flag_style": "rotateACTS",
+        "reco_extra": ["--rotateACTS"],
+        "ntup_extra": ["--rotateACTS"],
+        "b1_compat_ntup": False,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "acts_flag_true",
+        "mrd_enabled": False,
+        "mrd_switches": {
+            "useLocalTangent": True,
+            "anisotropicRotatedCovPhi": True,
+            "IsolateCandidateSmoothing": False,
+        },
+        "color": "#c7c7c7",
+    },
+    "B8_smooth": {
+        "arm_id": "B8_smooth",
+        "label": "B8_smooth: MR D Decomposition (IsolateCandidateSmoothing Only) ON",
+        "short_label": "B8_smooth +Smooth",
+        "git_ref": "review/optional-features",
+        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
+        "rotated": True,
+        "flag_style": "rotateACTS",
+        "reco_extra": ["--rotateACTS"],
+        "ntup_extra": ["--rotateACTS"],
+        "b1_compat_ntup": False,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "acts_flag_true",
+        "mrd_enabled": False,
+        "mrd_switches": {
+            "useLocalTangent": False,
+            "anisotropicRotatedCovPhi": False,
+            "IsolateCandidateSmoothing": True,
+        },
+        "color": "#f7b6d2",
     },
     "A1": {
         "arm_id": "A1",
@@ -246,6 +385,8 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "ntup_extra": [],
         "b1_compat_ntup": False,
         "expect_merge_native": False,
+        "refit_counters_supported": False,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "none",
         "color": "#e377c2",
     },
@@ -265,7 +406,7 @@ for _arm_id, _rot, _f2, _f3, _f4, _f6, _col in _ABLATION_MATRIX:
         "label": f"{_arm_id}: B1 Ablation ({'ON' if _rot else 'OFF'}, F2={int(_f2)}, F3={int(_f3)}, F4={_f4}, F6={int(_f6)})",
         "short_label": _arm_id,
         "git_ref": "ablation/b1-single-factor",
-        "expected_git_sha": None,
+        "expected_git_sha": ABLATION_EXPECTED_GIT_SHA,
         "setup_sh": ABLATION_BUILD_SETUP,
         "rotated": _rot,
         "flag_style": "rotateACTS",
@@ -273,12 +414,20 @@ for _arm_id, _rot, _f2, _f3, _f4, _f6, _col in _ABLATION_MATRIX:
         "ntup_extra": ["--rotateACTS"] if _rot else [],
         "b1_compat_ntup": False,
         "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": False,
         "overlay_rot_arg": "acts_flag_true" if _rot else "acts_flag_false",
         "ablation_switches": _switches,
         "color": _col,
     }
 
 ALL_ARMS: tuple[str, ...] = tuple(ARM_SPECS.keys())
+
+
+def is_rotatable_roundtrip_arm(arm: str) -> bool:
+    """Return True iff `arm` runs native bidirectional OFF<->ON cross-frame roundtrip checks."""
+    spec = ARM_SPECS.get(arm, {})
+    return spec.get("flag_style") == "rotateACTS" and not bool(spec.get("b1_compat_ntup", False))
 
 # ---------------------------------------------------------------------------
 # Frozen EOS Input Datasets (All Verified Present on EOS 2026-12-29)
@@ -580,8 +729,28 @@ def build_ablation_shards() -> list[dict[str, Any]]:
     return shards
 
 
+def build_b1_ift_shards() -> list[dict[str, Any]]:
+    """Build the 7 4-station merge control shards (`6` MC 4-st + Run 015849 4-st) for `B1_ift`."""
+    return [s for s in build_pilot_shards() if s.get("run_merge")]
+
+
+def build_suite_shards(suite: str) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+    """Return `(default_arms, shards)` for any registered Phase F suite preset."""
+    if suite == "v2_part1":
+        return PHASE_F_V2_PART1_ARMS, build_ablation_shards()
+    if suite == "v1_pilot":
+        return PHASE_F_V1_ARMS, build_pilot_shards()
+    if suite == "v3_mrd":
+        return PHASE_F_V3_MRD_ARMS, build_ablation_shards()
+    if suite == "v3_b1ift":
+        return PHASE_F_V3_B1IFT_ARMS, build_b1_ift_shards()
+    if suite in ("v2_part2", "v3_core"):
+        return PHASE_F_V3_CORE_ARMS, build_pilot_shards()
+    raise ValueError(f"Unknown suite preset: {suite}")
+
+
 # ---------------------------------------------------------------------------
-# Log & /usr/bin/time -v Parsers (Fail-Closed on Missing Logs!)
+# Log & /usr/bin/time -v Parsers (Fail-Closed on Missing or Empty Logs!)
 # ---------------------------------------------------------------------------
 
 def parse_time_v(path: Path) -> dict[str, float]:
@@ -618,8 +787,20 @@ _RE_PY_EXC = re.compile(
     r"TypeError:|ValueError:|KeyError:|Segmentation violation|Traceback \(most recent call last\))"
 )
 _RE_ALGO_PREFIX = re.compile(r"^\s*([A-Za-z0-9_.:-]+)\s+(?:INFO|WARNING|ERROR|FATAL|DEBUG)\s+")
+_RE_APP_TERMINATED = re.compile(r"ApplicationMgr\s+INFO\s+Application Manager Terminated successfully")
+_RE_REFIT_CLOSURE_MISMATCH = re.compile(r"refit\s+counter\s+closure\s+mismatch", re.IGNORECASE)
+_RE_REFIT_SUMMARY_LINE = re.compile(
+    r"(?:refit_)?not_attempted\s*[=:]\s*(\d+).*?"
+    r"(?:refit_)?succeeded\s*[=:]\s*(\d+).*?"
+    r"(?:refit_)?failed\s*[=:]\s*(\d+).*?"
+    r"(?:refit_)?fallback_ckf\s*[=:]\s*(\d+).*?"
+    r"(?:refit_)?no_output\s*[=:]\s*(\d+)"
+    r"(?:.*?\btotal\s*[=:]\s*(\d+))?"
+    r"(?:.*?\bselected\s*[=:]\s*(\d+))?",
+    re.IGNORECASE,
+)
 
-# Mutually exclusive CKF2 refit summary counter patterns (supports key=val or prose formats)
+# Mutually exclusive CKF2 refit summary counter patterns (fallback if printed across multiple lines)
 _CKF2_REFIT_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "refit_not_attempted": (
         re.compile(r"\brefit_not_attempted\s*[=:]\s*(\d+)", re.IGNORECASE),
@@ -654,12 +835,21 @@ _CKF2_REFIT_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
 def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
     """Parse an Athena/ACTS reco or ntuple log file.
 
-    FAIL-CLOSED: If `path` does not exist, returns `log_missing: True` with `None`
-    for ALL numeric counters — NEVER silently returns `0`!
+    FAIL-CLOSED:
+      - Missing file -> `log_missing: True`, `log_empty: False`, `terminal_ok: False`, `None` counts.
+      - Empty file (0 bytes or whitespace-only) -> `log_missing: False`, `log_empty: True`,
+        `terminal_ok: False`, `None` counts.
+      - Checks `ApplicationMgr INFO Application Manager Terminated successfully` -> `terminal_ok`.
+      - Enforces strict 4-bucket mutually exclusive CKF2 refit closure:
+        `failed == fallback_ckf + no_output` AND `not_attempted + succeeded + fallback_ckf + no_output == total == selected`.
+      - Any `refit counter closure mismatch` ERROR forces `refit_closure_ok = False` unconditionally.
     """
     if not path.is_file():
         return {
             "log_missing": True,
+            "log_empty": False,
+            "terminal_ok": False,
+            "n_lines": 0,
             "log_path": str(path),
             "n_errors": None,
             "n_fatals": None,
@@ -677,6 +867,39 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
             "refit_failed": None,
             "refit_fallback_ckf": None,
             "refit_no_output": None,
+            "n_refit_mismatch_errors": None,
+            "refit_closure_ok": None,
+            "ckf_by_algo": {},
+            "sample_errors": [],
+            "sample_warnings": [],
+        }
+
+    raw_text = path.read_text(errors="replace")
+    non_empty_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if path.stat().st_size == 0 or len(non_empty_lines) == 0:
+        return {
+            "log_missing": False,
+            "log_empty": True,
+            "terminal_ok": False,
+            "n_lines": 0,
+            "log_path": str(path),
+            "n_errors": None,
+            "n_fatals": None,
+            "n_warnings": None,
+            "n_python_exc": None,
+            "n_ckf_refit_warn": None,
+            "n_kf_too_few_meas": None,
+            "n_refit_fallback": None,
+            "n_layer_overlap": None,
+            "n_ckf_events": None,
+            "n_ckf_seeds": None,
+            "n_ckf_selected": None,
+            "refit_not_attempted": None,
+            "refit_succeeded": None,
+            "refit_failed": None,
+            "refit_fallback_ckf": None,
+            "refit_no_output": None,
+            "n_refit_mismatch_errors": None,
             "refit_closure_ok": None,
             "ckf_by_algo": {},
             "sample_errors": [],
@@ -685,6 +908,9 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
 
     counts: dict[str, Any] = {
         "log_missing": False,
+        "log_empty": False,
+        "terminal_ok": False,
+        "n_lines": len(non_empty_lines),
         "log_path": str(path),
         "n_errors": 0,
         "n_fatals": 0,
@@ -702,6 +928,7 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
         "refit_failed": None,
         "refit_fallback_ckf": None,
         "refit_no_output": None,
+        "n_refit_mismatch_errors": 0,
         "refit_closure_ok": None,
         "ckf_by_algo": {},
         "sample_errors": [],
@@ -710,11 +937,14 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
     seen_errors: set[str] = set()
     seen_warnings: set[str] = set()
     refit_sums: dict[str, int] = {}
+    refit_blocks: list[dict[str, Any]] = []
+    saw_ckf_selected_line = False
 
-    for raw_line in path.read_text(errors="replace").splitlines():
+    for raw_line in non_empty_lines:
         line = raw_line.strip()
-        if not line:
-            continue
+
+        if _RE_APP_TERMINATED.search(raw_line):
+            counts["terminal_ok"] = True
 
         if _RE_FATAL.search(raw_line):
             counts["n_fatals"] += 1
@@ -738,6 +968,9 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
                 seen_errors.add(line)
                 counts["sample_errors"].append(line[:240])
 
+        if _RE_REFIT_CLOSURE_MISMATCH.search(raw_line):
+            counts["n_refit_mismatch_errors"] += 1
+
         # Real Athena/ACTS log messages (verified against builds/mra_final/LastTest.log)
         if "Re-Fit either not performed or failed." in raw_line:
             counts["n_ckf_refit_warn"] += 1
@@ -746,17 +979,45 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
         if "Layers are overlapping at:" in raw_line:
             counts["n_layer_overlap"] += 1
 
-        # Mutually exclusive CKF2 refit counters (from MR B0+ CKF2::finalize)
-        if "refit" in raw_line.lower() or "fallback_ckf" in raw_line.lower() or "failed_kept_ckf" in raw_line.lower():
-            for rkey, pats in _CKF2_REFIT_PATTERNS.items():
-                for pat in pats:
-                    rm = pat.search(raw_line)
-                    if rm:
-                        refit_sums[rkey] = refit_sums.get(rkey, 0) + int(rm.group(1))
-                        break
-
         m_algo = _RE_ALGO_PREFIX.match(raw_line)
         algo_name = m_algo.group(1) if m_algo else "UNKNOWN"
+
+        # Mutually exclusive CKF2 refit counters (from MR B0+ CKF2::finalize)
+        if "refit" in raw_line.lower() or "fallback_ckf" in raw_line.lower() or "failed_kept_ckf" in raw_line.lower():
+            m_sum = _RE_REFIT_SUMMARY_LINE.search(raw_line)
+            if m_sum:
+                na = int(m_sum.group(1))
+                suc = int(m_sum.group(2))
+                fail = int(m_sum.group(3))
+                fb = int(m_sum.group(4))
+                no_out = int(m_sum.group(5))
+                tot = int(m_sum.group(6)) if m_sum.group(6) is not None else None
+                sel = int(m_sum.group(7)) if m_sum.group(7) is not None else None
+                s4 = na + suc + fb + no_out
+                block_ok = (
+                    (fail == fb + no_out)
+                    and (tot is None or s4 == tot)
+                    and (sel is None or s4 == sel)
+                )
+                refit_blocks.append({
+                    "algo": algo_name,
+                    "s4": s4,
+                    "total": tot,
+                    "selected": sel,
+                    "ok": block_ok,
+                })
+                refit_sums["refit_not_attempted"] = refit_sums.get("refit_not_attempted", 0) + na
+                refit_sums["refit_succeeded"] = refit_sums.get("refit_succeeded", 0) + suc
+                refit_sums["refit_failed"] = refit_sums.get("refit_failed", 0) + fail
+                refit_sums["refit_fallback_ckf"] = refit_sums.get("refit_fallback_ckf", 0) + fb
+                refit_sums["refit_no_output"] = refit_sums.get("refit_no_output", 0) + no_out
+            else:
+                for rkey, pats in _CKF2_REFIT_PATTERNS.items():
+                    for pat in pats:
+                        rm = pat.search(raw_line)
+                        if rm:
+                            refit_sums[rkey] = refit_sums.get(rkey, 0) + int(rm.group(1))
+                            break
 
         m = re.search(r"(\d+)\s+events processed\.", raw_line)
         if m:
@@ -771,6 +1032,7 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
         m = re.search(r"(\d+)\s+selected and re-fitted tracks\.", raw_line)
         if m:
             val = int(m.group(1))
+            saw_ckf_selected_line = True
             counts["n_ckf_selected"] += val
             counts["ckf_by_algo"].setdefault(algo_name, {"events": 0, "seeds": 0, "selected": 0})["selected"] += val
 
@@ -780,26 +1042,34 @@ def parse_reco_log(path: Path, max_samples: int = 20) -> dict[str, Any]:
     if refit_sums:
         for rkey in ("refit_not_attempted", "refit_succeeded", "refit_failed", "refit_fallback_ckf", "refit_no_output"):
             counts[rkey] = refit_sums.get(rkey, 0)
-        # Check mutual-exclusivity closure against n_ckf_selected when available
+
+    # Strict 4-bucket mutually exclusive closure (NO double-counting s5 fallback!):
+    #   failed == fallback_ckf + no_output (derived)
+    #   not_attempted + succeeded + fallback_ckf + no_output == total == selected
+    # Any explicit "refit counter closure mismatch" ERROR forces refit_closure_ok = False unconditionally.
+    if counts["n_refit_mismatch_errors"] > 0:
+        counts["refit_closure_ok"] = False
+    elif refit_sums:
         s4 = (
             counts["refit_not_attempted"]
             + counts["refit_succeeded"]
             + counts["refit_fallback_ckf"]
             + counts["refit_no_output"]
         )
-        s5 = s4 + counts["refit_failed"]
-        if counts["n_ckf_selected"] > 0:
-            # Supports both 4-bucket (failed == fallback_ckf + no_output) and 5-bucket exclusive layouts
-            four_bucket_ok = (
-                s4 == counts["n_ckf_selected"]
-                and counts["refit_failed"] in (0, counts["refit_fallback_ckf"] + counts["refit_no_output"])
-            )
-            five_bucket_ok = s5 == counts["n_ckf_selected"]
-            counts["refit_closure_ok"] = bool(four_bucket_ok or five_bucket_ok)
+        derived_ok = counts["refit_failed"] == (counts["refit_fallback_ckf"] + counts["refit_no_output"])
+        blocks_ok = all(b["ok"] for b in refit_blocks)
+        if saw_ckf_selected_line:
+            sel_ok = s4 == counts["n_ckf_selected"]
+        elif refit_blocks and all(b["selected"] is not None for b in refit_blocks):
+            sel_ok = s4 == sum(int(b["selected"]) for b in refit_blocks)
         else:
-            counts["refit_closure_ok"] = bool(s4 == 0 and counts["refit_failed"] == 0)
+            sel_ok = s4 == 0 and counts["refit_failed"] == 0
+        counts["refit_closure_ok"] = bool(derived_ok and blocks_ok and sel_ok)
 
     return counts
+
+
+parse_log_file = parse_reco_log
 
 
 def _sanitize_json_value(obj: Any) -> Any:
@@ -821,6 +1091,22 @@ def _sanitize_json_value(obj: Any) -> Any:
     if hasattr(obj, "item") and callable(obj.item):
         return _sanitize_json_value(obj.item())
     return obj
+
+
+_RE_GIT_SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def sha_matches(obs_sha: str | None, exp_sha: str | None) -> bool:
+    """Strict git SHA matcher requiring >=7 (and <=40) valid hex characters on BOTH sides."""
+    if not isinstance(obs_sha, str) or not isinstance(exp_sha, str):
+        return False
+    obs = obs_sha.strip()
+    exp = exp_sha.strip()
+    if not _RE_GIT_SHA.fullmatch(obs) or not _RE_GIT_SHA.fullmatch(exp):
+        return False
+    obs_l = obs.lower()
+    exp_l = exp.lower()
+    return obs_l.startswith(exp_l) or exp_l.startswith(obs_l)
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:

@@ -1,19 +1,27 @@
-From f7b2d67e0936f1ed934047764471ba8fee0d4a7a Mon Sep 17 00:00:00 2001
+From 3d562309137d8a9a1977a68e6102609d3d2743c2 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
-Date: Tue, 29 Dec 2026 19:57:38 +0100
+Date: Wed, 30 Dec 2026 14:58:33 +0100
 Subject: [PATCH] fix(FaserActsGeometry): eliminate passive overlaps, preserve
  St0 material plane, and fix approach ownership
 
+Rebased cleanly onto BASE_A_v2 (4967559c) preserving all R4 material
+hardening and R5 loop-protection tests alongside MR C2:
+- Preserve 4-approach-surface Station 0 nominal material plane z_F
+  (-1883.11 / -1851.61 / -1820.11 mm) under +/-7 mm IFT alignment envelope
+  (OFLCOND-FASER-06) with 0 LayerArrayCreator overlaps.
+- Use shared_ptr ownership for CuboidVolumeBuilder approachSurfaces.
+- Keep R4 negative-material checks and R5 loop-protection checks intact
+  in FaserActsGeometryBoundary_test.py and FaserActsFrameTransforms_test.cxx.
 ---
  .../FaserActsGeometry/CuboidVolumeBuilder.h   |  14 +-
  .../FaserActsGeometry/FaserActsLayerBuilder.h |   2 +
  .../src/CuboidVolumeBuilder.cxx               |  66 ++++--
  .../src/FaserActsLayerBuilder.cxx             | 222 ++++++++++++++----
- .../src/FaserActsTrackingGeometrySvc.cxx      |  21 ++
+ .../src/FaserActsTrackingGeometrySvc.cxx      |  19 ++
  .../src/FaserActsTrackingGeometrySvc.h        |   6 +
- .../test/FaserActsFrameTransforms_test.cxx    | 135 +++++++++++
+ .../test/FaserActsFrameTransforms_test.cxx    | 134 +++++++++++
  .../test/FaserActsGeometryBoundary_test.py    |  37 ++-
- 8 files changed, 425 insertions(+), 78 deletions(-)
+ 8 files changed, 422 insertions(+), 78 deletions(-)
 
 diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h
 index 87cd8e0a..3cc2c80b 100644
@@ -542,19 +550,10 @@ index 64dc445f..b24534f4 100644
    layerConfigs.push_back(layercfg);
    volumeConfig.position = trafo * Acts::Vector3(0, 0, zpos);
 diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
-index 88b9db49..61f38c40 100644
+index d2048c55..743fbd9a 100644
 --- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
 +++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
-@@ -43,6 +43,8 @@
- #include "ActsInterop/IdentityHelper.h"
- #include "ActsInterop/Logger.h"
- 
-+#include <cmath>
-+
- using namespace Acts::UnitLiterals;
- 
- FaserActsTrackingGeometrySvc::FaserActsTrackingGeometrySvc(const std::string& name, ISvcLocator* svc)
-@@ -62,6 +64,23 @@ FaserActsTrackingGeometrySvc::initialize()
+@@ -66,6 +66,23 @@ FaserActsTrackingGeometrySvc::initialize()
                                      << Acts::VersionPatch
                                      << " [" << Acts::CommitHash << "]");
  
@@ -578,7 +577,7 @@ index 88b9db49..61f38c40 100644
    ATH_CHECK ( m_detStore->retrieve(p_SCTManager, "SCT") );
  
    //get all the subdetectors
-@@ -265,6 +284,8 @@ FaserActsTrackingGeometrySvc::makeVolumeBuilder(const Acts::GeometryContext& gct
+@@ -328,6 +345,8 @@ FaserActsTrackingGeometrySvc::makeVolumeBuilder(const Acts::GeometryContext& gct
    cfg.identifierMap = m_identifierMap;
    std::vector<size_t> matBins(m_MaterialBins);
    cfg.MaterialBins = { matBins.at(0), matBins.at(1) };
@@ -605,10 +604,10 @@ index 244f97a3..4c02763f 100644
  
  
 diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
-index ea3361fc..7ff7b0bf 100644
+index a8cafeef..e2e2f880 100644
 --- a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
 +++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
-@@ -3,16 +3,23 @@
+@@ -3,6 +3,7 @@
  */
  
  #include "ActsInterop/CurvilinearCovarianceTransforms.h"
@@ -616,24 +615,24 @@ index ea3361fc..7ff7b0bf 100644
  #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
  #include "FaserActsGeometry/FaserActsGeometryContext.h"
  #include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
- 
+@@ -10,10 +11,15 @@
  #include "Acts/Definitions/Units.hpp"
+ #include "Acts/EventData/ParticleHypothesis.hpp"
+ #include "Acts/EventData/TrackParameters.hpp"
 +#include "Acts/Geometry/ApproachDescriptor.hpp"
+ #include "Acts/Geometry/DetectorElementBase.hpp"
 +#include "Acts/Geometry/Layer.hpp"
 +#include "Acts/Geometry/ProtoLayer.hpp"
 +#include "Acts/Geometry/TrackingVolume.hpp"
+ #include "Acts/MagneticField/ConstantBField.hpp"
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
  #include "Acts/Material/BinnedSurfaceMaterial.hpp"
 +#include "Acts/Material/HomogeneousSurfaceMaterial.hpp"
  #include "Acts/Material/HomogeneousVolumeMaterial.hpp"
  #include "Acts/Material/Material.hpp"
  #include "Acts/Material/MaterialSlab.hpp"
- #include "Acts/Surfaces/PlaneSurface.hpp"
-+#include "Acts/Surfaces/RectangleBounds.hpp"
- #include "Acts/Utilities/BinUtility.hpp"
- #include "Acts/Utilities/Helpers.hpp"
- #include "CLHEP/Units/SystemOfUnits.h"
-@@ -575,12 +582,140 @@ void testTransformingJsonMaterialDecorator() {
-          "Case J off-axis approach==1 plane does not use silicon z-fallback");
+@@ -771,6 +777,133 @@ void testLoopProtection() {
+   }
  }
  
 +void testCuboidVolumeBuilderOwnershipAndApproach() {
@@ -766,15 +765,16 @@ index ea3361fc..7ff7b0bf 100644
  }  // namespace
  
  int main() {
-   testContextAndMagneticField();
+@@ -778,6 +911,7 @@ int main() {
    testCurvilinearCovarianceTransforms();
    testTransformingJsonMaterialDecorator();
+   testLoopProtection();
 +  testCuboidVolumeBuilderOwnershipAndApproach();
    if (g_failures > 0) {
      std::cerr << "FaserActsFrameTransforms_test FAILED with " << g_failures << " error(s).\n";
      return 1;
 diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
-index 416aff57..d7a33fb6 100644
+index d692827c..1163d262 100644
 --- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
 +++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
 @@ -7,16 +7,22 @@ DEFAULT_MATERIAL_MAP = (
@@ -805,7 +805,7 @@ index 416aff57..d7a33fb6 100644
  
  def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestAlg", **kwargs):
  
-@@ -109,6 +115,14 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+@@ -225,6 +231,14 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
                  print(proc.stdout[-2000:])
                  print(proc.stderr[-2000:])
                  return 1
@@ -820,7 +820,7 @@ index 416aff57..d7a33fb6 100644
              found = {}
              for line in proc.stdout.splitlines():
                  m = audit_re.search(line)
-@@ -121,6 +135,19 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+@@ -237,6 +251,19 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
                      f"(expected {expected_planes})"
                  )
                  return 1

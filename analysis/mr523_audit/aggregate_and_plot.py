@@ -49,13 +49,19 @@ from phase_f_config import (  # noqa: E402
     PHASE_F_V1_ARMS,
     PHASE_F_V2_ARMS,
     PHASE_F_V2_PART1_ARMS,
+    PHASE_F_V3_B1IFT_ARMS,
+    PHASE_F_V3_CORE_ARMS,
+    PHASE_F_V3_MRD_ARMS,
     VAL_RUNS_ROOT,
     atomic_write_json,
     build_ablation_shards,
+    build_b1_ift_shards,
     build_pilot_shards,
+    build_suite_shards,
+    is_rotatable_roundtrip_arm,
 )
 
-_ALL_KNOWN_SHARDS = build_pilot_shards() + build_ablation_shards()
+_ALL_KNOWN_SHARDS = build_pilot_shards() + build_ablation_shards() + build_b1_ift_shards()
 SHARD_GROUP_BY_TAG: dict[str, str] = {s["shard_tag"]: s["group"] for s in _ALL_KNOWN_SHARDS}
 SHARD_INPUT_FILE_BY_TAG: dict[str, str] = {s["shard_tag"]: s["input_file"] for s in _ALL_KNOWN_SHARDS}
 
@@ -88,7 +94,12 @@ THETA_LABELS = ("[0,1)", "[1,3)", "[3,6)", ">=6")
 TRK_KEY_DTYPE = np.dtype([("file_id", "<i8"), ("entry", "<i8"), ("barcode", "<i8")])
 EVT_KEY_DTYPE = np.dtype([("file_id", "<i8"), ("entry", "<i8")])
 
-ZERO_DRIFT_PAIRS: frozenset[str] = frozenset({"B4_vs_B0", "B0_prereq_vs_B0", "B4_vs_B0_prereq"})
+ZERO_DRIFT_PAIRS: frozenset[str] = frozenset({
+    "B4_vs_B0",
+    "B0_prereq_vs_B0",
+    "B4_vs_B0_prereq",
+    "B8_def_vs_B7",
+})
 
 # Explicitly documented, verified bugfix deltas that are NOT unintentional drift.
 # Every single exempted (pair, group) is STILL computed, reported in JSON/CSV, and recorded
@@ -99,23 +110,98 @@ INTENTIONAL_BUGFIX_EXEMPTIONS: dict[tuple[str, str], str] = {
     ("B0_prereq_vs_B0", "mc_4st_muons_merge"): "MR B0 bugfix C-1: fixes broken faser_ntuple_maker.py:372-383 4-st merge CLI (master passed wrong container)",
     ("B0_prereq_vs_B0", "real_data"): "MR B0 bugfix C-1 on Run 015849 merge (fwd strictly gated via real_data_fasernu04_fwd & real_data_fasernu05)",
     ("B0_prereq_vs_B0", "real_data_fasernu04"): "MR B0 bugfix C-1 on Run 015849 merge (fwd strictly gated via real_data_fasernu04_fwd)",
-    ("B4_vs_B0_prereq", "real_data"): "MR A Option 2B-Slim restores FASERNU-05 silicon material 3/12 -> 12/12 (FASERNU-04 fwd+merge strictly gated via real_data_fasernu04)",
+    ("B4_vs_B0_prereq", "real_data"): "MR A Option 2B-Slim restores FASERNU-05 silicon material 3/12 -> 12/12 (FASERNU-04 fwd+merge bounded-gated via real_data_fasernu04)",
     ("B4_vs_B0_prereq", "real_data_fasernu05"): "MR A Option 2B-Slim restores FASERNU-05 silicon material 3/12 -> 12/12",
-    ("B4_vs_B0", "mc_4st_muons_merge"): "Inherited MR B0 bugfix C-1 (pure MR A delta strictly 0.0-gated via B4_vs_B0_prereq:mc_4st_muons_merge)",
-    ("B4_vs_B0", "real_data"): "Inherited MR B0 C-1 + MR A FASERNU-05 3/12->12/12 fix (FASERNU-04 fwd gated via real_data_fasernu04_fwd; merge via B4_vs_B0_prereq:real_data_fasernu04)",
-    ("B4_vs_B0", "real_data_fasernu04"): "Inherited MR B0 C-1 on Run 015849 merge (fwd strictly gated via real_data_fasernu04_fwd; merge via B4_vs_B0_prereq:real_data_fasernu04)",
+    ("B4_vs_B0", "mc_4st_muons_merge"): "Inherited MR B0 bugfix C-1 (pure MR A 4-st merge bounded-gated via B4_vs_B0_prereq:mc_4st_muons_merge)",
+    ("B4_vs_B0", "real_data"): "Inherited MR B0 C-1 + MR A FASERNU-05 3/12->12/12 fix (FASERNU-04 bounded-gated via B4_vs_B0_prereq:real_data_fasernu04 & B4_vs_B0:real_data_fasernu04_fwd)",
+    ("B4_vs_B0", "real_data_fasernu04"): "Inherited MR B0 C-1 on Run 015849 merge (FASERNU-04 fwd bounded-gated via real_data_fasernu04_fwd; merge via B4_vs_B0_prereq:real_data_fasernu04)",
     ("B4_vs_B0", "real_data_fasernu05"): "MR A Option 2B-Slim restores FASERNU-05 silicon material 3/12 -> 12/12",
+}
+
+# Quantitative bounded gates (NEVER blind exemptions!) for the 8 FASERNU-04 4-station
+# (pair, group) entries affected by MR A C7 R4's passive-surface mismatch guard rejecting
+# 4 mislocated all-zero passive maps (vol=4 dz=-21 mm, vol=7 dz=-169 mm, vol=8 dz=-193 mm,
+# vol=10 dz=-1604 mm) between IFT and Dipole 1. Removing those 4 bogus Navigator stops yields
+# RK4 step perturbations of median |dp/p| ~ 1e-7 on st0>0 tracks, while ALL 3-station MC,
+# overlay (110,875), and st0==0 4-station tracks remain 100% strictly 0.0-gated!
+_R4_PASSIVE_GUARD_REASON = (
+    "MR A C7 R4 passive-surface mismatch guard intentionally rejects 4 mislocated all-zero "
+    "passive maps on FASERNU-04 (vol=4 dz=-21 mm, vol=7 dz=-169 mm, vol=8 dz=-193 mm, "
+    "vol=10 dz=-1604 mm), removing 4 bogus Navigator stops for st0>0 tracks while all 3-st MC, "
+    "overlay, and st0==0 tracks remain bit-exact 0.0"
+)
+BOUNDED_R4_PASSIVE_GUARD_GATES: dict[tuple[str, str], dict[str, Any]] = {
+    ("B4_vs_B0_prereq", "mc_4st_muons"): {
+        "kind": "mc_4st",
+        "max_median_rel_dp": 1e-5,
+        "max_abs_net_delta": 2,
+        "max_poca_drifted": 5,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0_prereq", "mc_4st_muons_bwd"): {
+        "kind": "mc_4st",
+        "max_median_rel_dp": 1e-5,
+        "max_abs_net_delta": 2,
+        "max_poca_drifted": 5,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0_prereq", "mc_4st_muons_merge"): {
+        "kind": "mc_4st",
+        "max_median_rel_dp": 1e-5,
+        "max_abs_net_delta": 2,
+        "max_poca_drifted": 5,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0_prereq", "real_data_fasernu04"): {
+        "kind": "rd_4st",
+        "max_median_rel_dp": 1e-4,
+        "max_abs_rel_dp": 0.05,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0_prereq", "real_data_fasernu04_fwd"): {
+        "kind": "rd_4st",
+        "max_median_rel_dp": 1e-4,
+        "max_abs_rel_dp": 0.05,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0", "mc_4st_muons"): {
+        "kind": "mc_4st",
+        "max_median_rel_dp": 1e-5,
+        "max_abs_net_delta": 2,
+        "max_poca_drifted": 5,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0", "mc_4st_muons_bwd"): {
+        "kind": "mc_4st",
+        "max_median_rel_dp": 1e-5,
+        "max_abs_net_delta": 2,
+        "max_poca_drifted": 5,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
+    ("B4_vs_B0", "real_data_fasernu04_fwd"): {
+        "kind": "rd_4st",
+        "max_median_rel_dp": 1e-4,
+        "max_abs_rel_dp": 0.05,
+        "reason": _R4_PASSIVE_GUARD_REASON,
+    },
 }
 
 PART2_COMPARISON_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("B0_prereq", "B0", "Zero-Drift Gate: MR B0 Prereq vs Master"),
     ("B4", "B0_prereq", "Zero-Drift Gate: Pure MR A OFF (BASE_A) vs MR B0 Prereq"),
     ("B4", "B0", "Zero-Drift Gate: MR A OFF (BASE_A) vs Master"),
+    ("B5", "B4", "MR A ON vs MR A OFF (Rotation + Equatorial covPhi, Same IFT Merge Rule)"),
     ("B5", "B1", "MR A ON vs Draft !529 ON"),
+    ("B5", "B1_ift", "MR A ON vs B0_v2+!529 ON (Same IFT Merge Rule)"),
     ("B6", "B0", "MR A+B OFF vs Master"),
     ("B7", "B6", "MR A+B ON vs OFF (Rotation + Equatorial covPhi)"),
     ("B7", "B5", "MR B Impact in Rotated Frame: MR A+B ON vs MR A ON"),
     ("B8", "B7", "MR D (Optional Features) ON vs MR A+B ON"),
+    ("B8_def", "B7", "Zero-Drift Gate: MR D Default-OFF vs MR A+B ON"),
+    ("B8_tan", "B7", "MR D Decomposition: +UseLocalTangent vs MR A+B ON"),
+    ("B8_tancov", "B7", "MR D Decomposition: +UseLocalTangent+anisotropicRotatedCovPhi vs MR A+B ON"),
+    ("B8_tancov", "B8_tan", "MR D Marginal: +anisotropicRotatedCovPhi vs +UseLocalTangent"),
+    ("B8_smooth", "B7", "MR D Decomposition: +IsolateCandidateSmoothing vs MR A+B ON"),
     ("B3", "B7", "Legacy !523 (92edaf0d) ON tuned vs MR A+B ON (Cross-Branch Ref)"),
     ("A1", "B0", "Ablation: MR B1 (Fitter+covLoc) OFF vs Master"),
 )
@@ -141,6 +227,18 @@ PART1_COMPARISON_PAIRS: tuple[tuple[str, str, str], ...] = (
 )
 
 COMPARISON_PAIRS: tuple[tuple[str, str, str], ...] = PART2_COMPARISON_PAIRS + PART1_COMPARISON_PAIRS
+
+MC_PAIRWISE_KEYS: tuple[str, ...] = (
+    "mc_3st_muons",
+    "mc_3st_muons_bwd",
+    "mc_4st_muons",
+    "mc_4st_muons_bwd",
+    "mc_4st_muons_merge",
+    "mc_3st_dark_photon",
+    "mc_3st_dark_photon_bwd",
+    "mc_3st_hadronic_p5",
+    "mc_3st_hadronic_p5_bwd",
+)
 
 
 def _to_float(val: Any, default: float = math.nan) -> float:
@@ -315,6 +413,14 @@ def _scan_arm_shards(
         if meta.get("status") != "ok":
             bad_shards.append({"shard_tag": sub.name, "reason": f"status={meta.get('status')}"})
             continue
+        meta_arm = meta.get("arm")
+        if meta_arm != arm:
+            bad_shards.append({"shard_tag": sub.name, "reason": f"arm_mismatch(meta={meta_arm},dir={arm})"})
+            continue
+        meta_tag = meta.get("shard_tag")
+        if meta_tag != sub.name:
+            bad_shards.append({"shard_tag": sub.name, "reason": f"shard_tag_mismatch(meta={meta_tag},dir={sub.name})"})
+            continue
         if not npz_path.is_file() or npz_path.stat().st_size == 0:
             bad_shards.append({"shard_tag": sub.name, "reason": "missing_shard_npz"})
             continue
@@ -331,6 +437,24 @@ def _scan_arm_shards(
             meta["_log_summary_missing"] = True
         records.append({"meta": meta, "npz_path": npz_path})
     return records, bad_shards, missing_log_summary_tags
+
+
+def _inspect_shard_npz_directions(npz_path: Path) -> dict[str, bool]:
+    """Check whether `fwd_`, `bwd_`, and `merge_` direction arrays exist and are non-empty."""
+    flags = {"fwd": False, "bwd": False, "merge": False}
+    try:
+        with np.load(npz_path) as z:
+            files = set(z.files)
+            for pref in ("fwd", "bwd", "merge"):
+                if f"{pref}_trk_p0" not in files:
+                    continue
+                if f"{pref}_evt_source_entry" in files and int(z[f"{pref}_evt_source_entry"].size) > 0:
+                    flags[pref] = True
+                elif f"{pref}_evt_event_id" in files and int(z[f"{pref}_evt_event_id"].size) > 0:
+                    flags[pref] = True
+    except Exception:
+        pass
+    return flags
 
 
 def _load_arm_shards(run_dir: Path, arm: str) -> list[dict[str, Any]]:
@@ -1050,13 +1174,30 @@ def compare_overlay_arms(
     }
 
 
-def _rd_event_keys(z: Any, prefix: str) -> np.ndarray:
+def _has_rd_5tuple(z: Any, prefix: str) -> bool:
+    return (
+        f"{prefix}evt_event_time" in z
+        and f"{prefix}evt_event_time_ns" in z
+        and f"{prefix}evt_bcid" in z
+    )
+
+
+def _rd_event_keys(z: Any, prefix: str, *, use_5tuple: bool = False) -> np.ndarray:
     ev = z[f"{prefix}evt_event_id"].astype(np.int64)
     rn = (
         z[f"{prefix}evt_run_number"].astype(np.int64)
         if f"{prefix}evt_run_number" in z
         else np.zeros(ev.size, dtype=np.int64)
     )
+    if use_5tuple:
+        dt = np.dtype([("r", "<i8"), ("e", "<i8"), ("t", "<i8"), ("tns", "<i8"), ("b", "<i8")])
+        k = np.empty(ev.size, dtype=dt)
+        k["r"] = rn
+        k["e"] = ev
+        k["t"] = z[f"{prefix}evt_event_time"].astype(np.int64)
+        k["tns"] = z[f"{prefix}evt_event_time_ns"].astype(np.int64)
+        k["b"] = z[f"{prefix}evt_bcid"].astype(np.int64)
+        return k
     dt = np.dtype([("r", "<i8"), ("e", "<i8")])
     k = np.empty(ev.size, dtype=dt)
     k["r"] = rn
@@ -1064,9 +1205,13 @@ def _rd_event_keys(z: Any, prefix: str) -> np.ndarray:
     return k
 
 
-def _rd_track_keys(z: Any, prefix: str) -> np.ndarray:
+def _rd_track_keys(z: Any, prefix: str, *, use_5tuple: bool = False) -> np.ndarray:
     n_t = int(z[f"{prefix}trk_p0"].size)
-    dt = np.dtype([("r", "<i8"), ("e", "<i8"), ("c", "<i8")])
+    dt = (
+        np.dtype([("r", "<i8"), ("e", "<i8"), ("t", "<i8"), ("tns", "<i8"), ("b", "<i8"), ("c", "<i8")])
+        if use_5tuple
+        else np.dtype([("r", "<i8"), ("e", "<i8"), ("c", "<i8")])
+    )
     k = np.empty(n_t, dtype=dt)
     if n_t == 0:
         return k
@@ -1112,6 +1257,19 @@ def _rd_track_keys(z: Any, prefix: str) -> np.ndarray:
     k["r"] = tr
     k["e"] = te
     k["c"] = tc
+    if use_5tuple:
+        if f"{prefix}trk_event_time" in z:
+            k["t"] = z[f"{prefix}trk_event_time"].astype(np.int64)
+            k["tns"] = z[f"{prefix}trk_event_time_ns"].astype(np.int64)
+            k["b"] = z[f"{prefix}trk_bcid"].astype(np.int64)
+        elif eidx is not None and ev_ids.size > 0:
+            k["t"] = z[f"{prefix}evt_event_time"].astype(np.int64)[eidx]
+            k["tns"] = z[f"{prefix}evt_event_time_ns"].astype(np.int64)[eidx]
+            k["b"] = z[f"{prefix}evt_bcid"].astype(np.int64)[eidx]
+        else:
+            k["t"] = np.zeros(n_t, dtype=np.int64)
+            k["tns"] = np.zeros(n_t, dtype=np.int64)
+            k["b"] = np.zeros(n_t, dtype=np.int64)
     return k
 
 
@@ -1122,13 +1280,15 @@ def _compare_rd_prefix(
     prefix: str,
     shard_tags_match: bool,
 ) -> dict[str, Any]:
-    """Compare one real-data prefix (`fwd_` or `merge_`) aligned strictly by `(run, eventID)`
-    and `(run, eventID, cand_idx)` — NEVER silently skipping track checks on order differences."""
+    """Compare one real-data prefix (`fwd_` or `merge_`) aligned strictly by 5-tuple
+    `(run, eventID, eventTime, eventTimeNSOffset, BCID)` when present (falling back cleanly
+    to `(run, eventID)` on legacy archived NPZs) and per-event `cand_idx`."""
     n_common_ev = 0
     n_ev_only_t = 0
     n_ev_only_r = 0
     n_trk_cnt_diff = 0
     max_dp_rel = math.nan
+    drel_chunks: list[np.ndarray] = []
     max_dpos = math.nan
     max_poca_diff = math.nan
     n_poca_common = 0
@@ -1139,6 +1299,7 @@ def _compare_rd_prefix(
     track_alignment_ok = True
     presence_mismatch = False
     n_shards_with_prefix = 0
+    n_shards_5tuple = 0
 
     for tag in common_tags:
         with np.load(by_tag_t[tag]["npz_path"]) as zt, np.load(by_tag_r[tag]["npz_path"]) as zr:
@@ -1151,8 +1312,12 @@ def _compare_rd_prefix(
                 continue
             n_shards_with_prefix += 1
 
-            ekt = _rd_event_keys(zt, prefix)
-            ekr = _rd_event_keys(zr, prefix)
+            use_5tuple = _has_rd_5tuple(zt, prefix) and _has_rd_5tuple(zr, prefix)
+            if use_5tuple:
+                n_shards_5tuple += 1
+
+            ekt = _rd_event_keys(zt, prefix, use_5tuple=use_5tuple)
+            ekr = _rd_event_keys(zr, prefix, use_5tuple=use_5tuple)
             ut, it_u = np.unique(ekt, return_index=True)
             ur, ir_u = np.unique(ekr, return_index=True)
             if ut.size != ekt.size or ur.size != ekr.size:
@@ -1192,9 +1357,9 @@ def _compare_rd_prefix(
                         else:
                             n_poca_mismatch += 1
 
-            # Strict track alignment & kinematics check on (run, eventID, cand_idx)
-            tkt = _rd_track_keys(zt, prefix)
-            tkr = _rd_track_keys(zr, prefix)
+            # Strict track alignment & kinematics check on event key + cand_idx
+            tkt = _rd_track_keys(zt, prefix, use_5tuple=use_5tuple)
+            tkr = _rd_track_keys(zr, prefix, use_5tuple=use_5tuple)
             if tkt.size == 0 and tkr.size == 0:
                 continue
             ord_t = np.argsort(tkt, kind="mergesort")
@@ -1220,6 +1385,7 @@ def _compare_rd_prefix(
                 max_dp_rel = math.nan
             else:
                 drel = np.abs(pt - pr) / np.maximum(np.abs(pr), 1e-9)
+                drel_chunks.append(drel)
                 dmax_p = float(np.max(drel))
                 if track_alignment_ok:
                     max_dp_rel = dmax_p if not math.isfinite(max_dp_rel) else max(max_dp_rel, dmax_p)
@@ -1250,8 +1416,21 @@ def _compare_rd_prefix(
         and math.isfinite(max_dpos)
         and max_dpos < 1e-6
     )
+    event_key_fields = (
+        ["run", "eventID", "eventTime", "eventTimeNSOffset", "BCID"]
+        if (n_shards_with_prefix > 0 and n_shards_5tuple == n_shards_with_prefix)
+        else ["run", "eventID"]
+    )
+    if track_alignment_ok and drel_chunks:
+        all_drel = np.concatenate(drel_chunks)
+        median_dp_rel = float(np.median(all_drel))
+        p95_dp_rel = float(np.percentile(all_drel, 95))
+    else:
+        median_dp_rel = math.nan
+        p95_dp_rel = math.nan
     return {
         "n_shards_compared": n_shards_with_prefix,
+        "event_key_fields": event_key_fields,
         "presence_mismatch": presence_mismatch,
         "event_alignment_ok": event_alignment_ok,
         "track_alignment_ok": track_alignment_ok,
@@ -1261,6 +1440,8 @@ def _compare_rd_prefix(
         "n_events_only_ref": n_ev_only_r,
         "n_track_count_diffs": n_trk_cnt_diff,
         "max_abs_rel_dp": max_dp_rel,
+        "median_abs_rel_dp": median_dp_rel,
+        "p95_abs_rel_dp": p95_dp_rel,
         "max_abs_dpos_mm": max_dpos,
         "n_poca_common": n_poca_common,
         "n_poca_mismatches": n_poca_mismatch,
@@ -1301,14 +1482,117 @@ def compare_real_data_arms(
     return out
 
 
+def _classify_roundtrip_category(rt_entry: dict[str, Any]) -> str:
+    rt = rt_entry.get("roundtrip") or {}
+    cat = rt.get("roundtrip_category")
+    if cat in ("mc_poca", "real_data_extrap_only", "mc_extrap_only"):
+        return str(cat)
+    if rt.get("expect_poca") or rt.get("poca_applicable"):
+        return "mc_poca"
+    mode = str(rt_entry.get("mode", ""))
+    if mode.startswith("mc_"):
+        return "mc_extrap_only"
+    return "real_data_extrap_only"
+
+
+def _summarize_roundtrips(rt_entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize roundtrip checks separating MC POCA (`mc_poca`) from real-data extrap-only
+    (`real_data_extrap_only`) and reporting explicit covariance status without substring false positives."""
+    n_total = 0
+    n_passed = 0
+    n_mc_poca = 0
+    n_mc_poca_passed = 0
+    n_real_data_extrap_only = 0
+    n_real_data_extrap_only_passed = 0
+    n_other = 0
+    n_other_passed = 0
+    max_real_cov_branches = 0
+    total_compared_cov = 0
+    saw_explicit_cov_status = False
+
+    for entry in rt_entries:
+        rt = entry.get("roundtrip")
+        if not isinstance(rt, dict):
+            continue
+        n_total += 1
+        passed = bool(rt.get("roundtrip_pass", False))
+        if passed:
+            n_passed += 1
+        cat = _classify_roundtrip_category(entry)
+        if cat == "mc_poca":
+            n_mc_poca += 1
+            if passed:
+                n_mc_poca_passed += 1
+        elif cat == "real_data_extrap_only":
+            n_real_data_extrap_only += 1
+            if passed:
+                n_real_data_extrap_only_passed += 1
+        else:
+            n_other += 1
+            if passed:
+                n_other_passed += 1
+
+        if "cov_status" in rt or "n_real_cov_branches" in rt:
+            saw_explicit_cov_status = True
+            n_rb = int(rt.get("n_real_cov_branches") or 0)
+            max_real_cov_branches = max(max_real_cov_branches, n_rb)
+            if n_rb > 0:
+                total_compared_cov += int(rt.get("n_compared_cov") or 0)
+
+    if max_real_cov_branches > 0:
+        cov_status = "measured"
+    elif saw_explicit_cov_status or n_total == 0:
+        cov_status = "not_in_ntuple"
+    else:
+        cov_status = "not_in_ntuple"
+
+    return {
+        "n_total": n_total,
+        "n_passed": n_passed,
+        "n_mc_poca": n_mc_poca,
+        "n_mc_poca_passed": n_mc_poca_passed,
+        "n_real_data_extrap_only": n_real_data_extrap_only,
+        "n_real_data_extrap_only_passed": n_real_data_extrap_only_passed,
+        "n_other": n_other,
+        "n_other_passed": n_other_passed,
+        "n_real_cov_branches": max_real_cov_branches,
+        "n_compared_cov": total_compared_cov,
+        "cov_status": cov_status,
+    }
+
+
+def _resolve_expected_shards_for_gates(
+    summary: dict[str, Any],
+    *,
+    expected_shards: list[dict[str, Any]] | None = None,
+    expected_shards_per_arm: int | None = None,
+) -> list[dict[str, Any]] | None:
+    if expected_shards is not None:
+        return list(expected_shards)
+    if isinstance(summary.get("expected_shards"), list) and summary["expected_shards"]:
+        return list(summary["expected_shards"])
+    suite = summary.get("suite")
+    if isinstance(suite, str) and suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+        _, suite_shards = build_suite_shards(suite)
+        exp_n = expected_shards_per_arm if expected_shards_per_arm is not None else summary.get("expected_shards_per_arm")
+        if exp_n is None or int(exp_n) == len(suite_shards):
+            return suite_shards
+    return None
+
+
 def evaluate_strict_gates(
     summary: dict[str, Any],
     *,
     expected_arms: list[str] | None = None,
     expected_shards_per_arm: int | None = None,
+    expected_shards: list[dict[str, Any]] | None = None,
     check_branch_mismatches: bool = False,
 ) -> list[str]:
-    """Evaluate all fail-closed validation gates and return a list of violation messages.
+    """Evaluate all fail-closed validation gates deriving exact required sets from the
+    frozen suite/manifest (arms, shard tags, input files, skip/nevents, directions
+    `fwd_`/`bwd_`/`merge_`, required roundtrips per rotatable arm, required pairwise
+    comparisons, empty/missing logs, terminal completion, refit counter closure/presence,
+    and zero-drift gates).
 
     Any non-empty list causes `--strict-gates` to exit with a non-zero code!
     """
@@ -1321,34 +1605,240 @@ def evaluate_strict_gates(
     for bad_arm, bad_info in (summary.get("failed_only_arms") or {}).items():
         violations.append(f"failed_only_arm:{bad_arm}({bad_info})")
 
-    if expected_arms:
-        for a in expected_arms:
+    eff_expected_arms: list[str] | None = (
+        list(expected_arms)
+        if expected_arms is not None
+        else (
+            list(summary["expected_arms"])
+            if isinstance(summary.get("expected_arms"), list) and summary["expected_arms"]
+            else None
+        )
+    )
+    if eff_expected_arms is None and isinstance(summary.get("suite"), str):
+        try:
+            eff_expected_arms = list(build_suite_shards(summary["suite"])[0])
+        except ValueError:
+            eff_expected_arms = None
+
+    eff_expected_shards_n = (
+        int(expected_shards_per_arm)
+        if expected_shards_per_arm is not None
+        else (
+            int(summary["expected_shards_per_arm"])
+            if summary.get("expected_shards_per_arm") is not None
+            else None
+        )
+    )
+    eff_expected_shards = _resolve_expected_shards_for_gates(
+        summary,
+        expected_shards=expected_shards,
+        expected_shards_per_arm=eff_expected_shards_n,
+    )
+    if eff_expected_shards_n is None and eff_expected_shards is not None:
+        eff_expected_shards_n = len(eff_expected_shards)
+
+    if eff_expected_arms:
+        for a in eff_expected_arms:
             if a not in arms_dict:
                 violations.append(f"missing_arm:{a}")
 
+    exp_shard_by_tag = (
+        {str(s["shard_tag"]): s for s in eff_expected_shards}
+        if eff_expected_shards is not None
+        else {}
+    )
+    req_rt_shards = (
+        {str(s["shard_tag"]): s for s in eff_expected_shards if s.get("run_roundtrip")}
+        if eff_expected_shards is not None
+        else {}
+    )
+
     for arm, a_data in arms_dict.items():
-        if expected_shards_per_arm is not None and a_data.get("n_shards_ok", 0) < expected_shards_per_arm:
-            violations.append(
-                f"missing_shards:{arm}({a_data.get('n_shards_ok', 0)}/{expected_shards_per_arm})"
-            )
+        if eff_expected_shards_n is not None:
+            n_ok = int(a_data.get("n_shards_ok", 0) or 0)
+            if n_ok < eff_expected_shards_n:
+                violations.append(f"missing_shards:{arm}({n_ok}/{eff_expected_shards_n})")
+            elif n_ok > eff_expected_shards_n:
+                violations.append(f"extra_shards:{arm}({n_ok}/{eff_expected_shards_n})")
         if a_data.get("n_failed_or_incomplete_shards", 0) > 0:
             violations.append(
                 f"incomplete_or_failed_shards:{arm}({a_data['n_failed_or_incomplete_shards']})"
             )
+            for bad_item in a_data.get("failed_or_incomplete_shards") or []:
+                if isinstance(bad_item, dict):
+                    rsn = str(bad_item.get("reason", ""))
+                    if rsn.startswith("arm_mismatch") or rsn.startswith("shard_tag_mismatch"):
+                        violations.append(
+                            f"shard_identity_mismatch:{arm}:{bad_item.get('shard_tag')}:{rsn}"
+                        )
         if a_data.get("n_missing_log_summary", 0) > 0:
             violations.append(
                 f"missing_log_summary:{arm}({a_data['n_missing_log_summary']})"
             )
         if a_data.get("n_missing_logs", 0) > 0:
             violations.append(f"missing_logs:{arm}({a_data['n_missing_logs']})")
+        if a_data.get("n_empty_logs", 0) > 0:
+            violations.append(f"empty_logs:{arm}({a_data['n_empty_logs']})")
+        if a_data.get("n_terminal_failures", 0) > 0:
+            violations.append(f"terminal_not_ok:{arm}({a_data['n_terminal_failures']})")
         if a_data.get("n_refit_closure_failures", 0) > 0:
             violations.append(
                 f"refit_closure_fail:{arm}({a_data['n_refit_closure_failures']})"
             )
-        if check_branch_mismatches and a_data.get("total_branch_length_mismatches", 0) > 0:
+        if (
+            ARM_SPECS.get(arm, {}).get("refit_counters_supported", False)
+            and a_data.get("n_refit_closure_missing", 0) > 0
+        ):
+            violations.append(
+                f"missing_refit_counters:{arm}({a_data['n_refit_closure_missing']})"
+            )
+        arm_branch_sync_supported = (
+            bool(ARM_SPECS[arm].get("branch_sync_supported", False))
+            if arm in ARM_SPECS
+            else bool(a_data.get("branch_sync_supported", False))
+        )
+        if (
+            check_branch_mismatches
+            and arm_branch_sync_supported
+            and a_data.get("total_branch_length_mismatches", 0) > 0
+        ):
             violations.append(
                 f"branch_length_mismatches:{arm}({a_data['total_branch_length_mismatches']})"
             )
+
+        # Always verify shard identity on shard_specs_observed when present (even without frozen suite)
+        obs_specs = a_data.get("shard_specs_observed")
+        if isinstance(obs_specs, dict):
+            for ob_tag, ob in sorted(obs_specs.items()):
+                if not isinstance(ob, dict):
+                    continue
+                if "arm" in ob and ob["arm"] != arm:
+                    violations.append(
+                        f"shard_identity_mismatch:{arm}:{ob_tag}:arm(meta={ob['arm']},dir={arm})"
+                    )
+                if "shard_tag" in ob and ob["shard_tag"] != ob_tag:
+                    violations.append(
+                        f"shard_identity_mismatch:{arm}:{ob_tag}:shard_tag(meta={ob['shard_tag']},dir={ob_tag})"
+                    )
+
+        # Exact expected shard tags, input_file, skip, nevents, and per-shard directions when suite/manifest frozen
+        if exp_shard_by_tag:
+            obs_tags_list = a_data.get("loaded_shard_tags")
+            obs_tags: set[str] | None = None
+            if not isinstance(obs_tags_list, list):
+                violations.append(f"missing_loaded_shard_tags:{arm}")
+            else:
+                obs_tags = set(obs_tags_list)
+                exp_tags = set(exp_shard_by_tag)
+                if len(obs_tags_list) != len(obs_tags):
+                    violations.append(f"duplicate_shard_tags:{arm}")
+                for miss_tag in sorted(exp_tags - obs_tags):
+                    violations.append(f"missing_shard_tag:{arm}:{miss_tag}")
+                for extra_tag in sorted(obs_tags - exp_tags):
+                    violations.append(f"extra_unexpected_shard:{arm}:{extra_tag}")
+
+            expect_merge_native = bool(ARM_SPECS.get(arm, {}).get("expect_merge_native", False))
+            is_legacy_v1 = (summary.get("suite") == "v1_pilot")
+            if not isinstance(obs_specs, dict):
+                violations.append(f"missing_shard_specs_observed:{arm}")
+            else:
+                for extra_spec_tag in sorted(set(obs_specs) - set(exp_shard_by_tag)):
+                    if obs_tags is None or extra_spec_tag not in obs_tags:
+                        violations.append(f"extra_unexpected_shard:{arm}:{extra_spec_tag}")
+                for tag, exp_s in sorted(exp_shard_by_tag.items()):
+                    if tag not in obs_specs:
+                        if obs_tags is None or tag in obs_tags:
+                            violations.append(f"missing_shard_spec:{arm}:{tag}")
+                        continue
+                    ob = obs_specs[tag]
+                    if not isinstance(ob, dict):
+                        violations.append(f"invalid_shard_spec:{arm}:{tag}")
+                        continue
+                    if exp_s.get("input_file"):
+                        obs_inp = ob.get("input_file")
+                        if not isinstance(obs_inp, str) or not obs_inp.strip():
+                            if not is_legacy_v1:
+                                violations.append(f"shard_spec_missing:{arm}:{tag}:input_file")
+                        elif obs_inp != exp_s["input_file"]:
+                            violations.append(f"shard_spec_mismatch:{arm}:{tag}:input_file")
+                    if exp_s.get("skip") is not None:
+                        obs_skip = ob.get("skip")
+                        if obs_skip is None:
+                            if not is_legacy_v1:
+                                violations.append(f"shard_spec_missing:{arm}:{tag}:skip")
+                        elif int(obs_skip) != int(exp_s["skip"]):
+                            violations.append(f"shard_spec_mismatch:{arm}:{tag}:skip")
+                    if exp_s.get("nevents") is not None:
+                        obs_nev = ob.get("nevents_requested", ob.get("nevents"))
+                        if obs_nev is None:
+                            if not is_legacy_v1:
+                                violations.append(f"shard_spec_missing:{arm}:{tag}:nevents")
+                        elif int(obs_nev) != int(exp_s["nevents"]):
+                            violations.append(f"shard_spec_mismatch:{arm}:{tag}:nevents")
+
+                    # Per-shard direction completeness for EVERY expected MC & merge real-data shard!
+                    if exp_s.get("mode") in ("mc_3st", "mc_4st"):
+                        if ob.get("has_fwd") is False:
+                            violations.append(f"missing_shard_direction:{arm}:{tag}:fwd")
+                        if exp_s.get("run_bwd", True) and ob.get("has_bwd") is not True:
+                            violations.append(f"missing_shard_direction:{arm}:{tag}:bwd")
+                        if (
+                            expect_merge_native
+                            and exp_s.get("run_merge", exp_s.get("mode") == "mc_4st")
+                            and ob.get("has_merge") is not True
+                        ):
+                            violations.append(f"missing_shard_direction:{arm}:{tag}:merge")
+                    elif exp_s.get("mode") == "real_data":
+                        if expect_merge_native and exp_s.get("run_merge") and ob.get("has_merge") is not True:
+                            violations.append(f"missing_shard_direction:{arm}:{tag}:merge")
+
+            # Required directions (fwd_, bwd_, merge_) per frozen shard spec
+            has_mu3 = [s for s in eff_expected_shards if s["mode"] == "mc_3st" and s["group"] in ("P1", "P2")]
+            has_mu4 = [s for s in eff_expected_shards if s["mode"] == "mc_4st" and s["group"] in ("P1", "P2")]
+            has_dp = [s for s in eff_expected_shards if s["group"] == "P3"]
+            has_had = [s for s in eff_expected_shards if s["mode"] == "mc_3st" and s["group"] == "P5"]
+            has_ov = [s for s in eff_expected_shards if s["mode"] == "overlay"]
+            has_rd = [s for s in eff_expected_shards if s["mode"] == "real_data"]
+
+            req_dir_keys: list[str] = []
+            if has_mu3:
+                req_dir_keys.append("mc_3st_muons")
+                if any(s.get("run_bwd", True) for s in has_mu3):
+                    req_dir_keys.append("mc_3st_muons_bwd")
+            if has_mu4:
+                req_dir_keys.append("mc_4st_muons")
+                if any(s.get("run_bwd", True) for s in has_mu4):
+                    req_dir_keys.append("mc_4st_muons_bwd")
+                if expect_merge_native and any(s.get("run_merge", True) for s in has_mu4):
+                    req_dir_keys.append("mc_4st_muons_merge")
+            if has_dp:
+                req_dir_keys.append("mc_3st_dark_photon")
+                if any(s.get("run_bwd", True) for s in has_dp):
+                    req_dir_keys.append("mc_3st_dark_photon_bwd")
+            if has_had:
+                req_dir_keys.append("mc_3st_hadronic_p5")
+                if any(s.get("run_bwd", True) for s in has_had):
+                    req_dir_keys.append("mc_3st_hadronic_p5_bwd")
+            for dk in req_dir_keys:
+                g_dir = a_data.get(dk)
+                if not isinstance(g_dir, dict) or g_dir.get("n_events", 0) <= 0:
+                    violations.append(f"missing_direction:{arm}:{dk}")
+            if has_ov:
+                ov_d = a_data.get("overlay")
+                if not isinstance(ov_d, dict) or ov_d.get("n_events", 0) <= 0:
+                    violations.append(f"missing_direction:{arm}:overlay")
+            if has_rd:
+                rd_list = a_data.get("real_data")
+                if not isinstance(rd_list, list) or len(rd_list) < len(has_rd):
+                    violations.append(f"missing_direction:{arm}:real_data")
+                elif expect_merge_native:
+                    rd_by_tag = {str(x.get("shard_tag")): x for x in rd_list}
+                    for s in has_rd:
+                        if s.get("run_merge"):
+                            rd_item = rd_by_tag.get(s["shard_tag"])
+                            if rd_item is None or rd_item.get("n_tracks_merge") is None:
+                                violations.append(f"missing_direction:{arm}:real_data_merge:{s['shard_tag']}")
+
         # Check for NaN headline metrics in present MC groups
         for grp_k in ("mc_3st_muons", "mc_4st_muons", "mc_3st_dark_photon", "mc_3st_hadronic_p5"):
             g = a_data.get(grp_k)
@@ -1360,38 +1850,255 @@ def evaluate_strict_gates(
                     if val is None or (isinstance(val, float) and math.isnan(val)):
                         if not (mk == "qmis_pct" and g.get("qmis_n", 0) == 0):
                             violations.append(f"nan_metric:{arm}:{grp_k}:{mk}")
-        # Check all cross-frame roundtrip verdicts (P3 + P5 real data)
-        for rt_entry in a_data.get("roundtrip_checks", []):
+
+        # Check all cross-frame roundtrip verdicts AND exact required roundtrip shard tags per rotatable arm
+        rt_entries = a_data.get("roundtrip_checks", [])
+        rt_by_tag: dict[str, dict[str, Any]] = {}
+        for rt_entry in rt_entries:
+            tag = str(rt_entry.get("shard_tag", ""))
             rt = rt_entry.get("roundtrip")
-            if rt is not None and not rt.get("roundtrip_pass", False):
-                violations.append(
-                    f"roundtrip_fail:{arm}:{rt_entry.get('shard_tag')}:{rt.get('failure_reasons')}"
-                )
+            if rt is not None:
+                rt_by_tag[tag] = rt
+                if not rt.get("roundtrip_pass", False):
+                    violations.append(
+                        f"roundtrip_fail:{arm}:{tag}:{rt.get('failure_reasons')}"
+                    )
+        if req_rt_shards and is_rotatable_roundtrip_arm(arm):
+            for tag, s_spec in sorted(req_rt_shards.items()):
+                if tag not in rt_by_tag:
+                    violations.append(f"missing_roundtrip:{arm}:{tag}")
+                elif s_spec.get("expect_poca_roundtrip") and int(rt_by_tag[tag].get("n_valid_poca_common") or 0) < 1:
+                    violations.append(f"roundtrip_missing_poca:{arm}:{tag}")
+
+    # Exact required pairwise comparison keys AND expected shared sub-groups for all expected/present arm pairs!
+    pw = summary.get("pairwise_comparisons")
+    arm_set = set(eff_expected_arms) if eff_expected_arms else set(arms_dict.keys())
+    required_pair_tuples = [
+        (t_arm, r_arm, f"{t_arm}_vs_{r_arm}")
+        for t_arm, r_arm, _ in COMPARISON_PAIRS
+        if t_arm in arm_set and r_arm in arm_set
+    ]
+    if required_pair_tuples:
+        if not isinstance(pw, dict) or len(pw) == 0:
+            violations.append("missing_pairwise_comparisons")
+        for t_arm, r_arm, pk in required_pair_tuples:
+            if not isinstance(pw, dict) or pk not in pw or not isinstance(pw[pk], dict) or len(pw[pk]) <= 1:
+                violations.append(f"missing_pairwise_comparison:{pk}")
+                continue
+            exp_subgroups: set[str] = set()
+            if eff_expected_shards is not None:
+                s_mu3 = [s for s in eff_expected_shards if s["mode"] == "mc_3st" and s["group"] in ("P1", "P2")]
+                s_mu4 = [s for s in eff_expected_shards if s["mode"] == "mc_4st" and s["group"] in ("P1", "P2")]
+                s_dp = [s for s in eff_expected_shards if s["group"] == "P3"]
+                s_had = [s for s in eff_expected_shards if s["mode"] == "mc_3st" and s["group"] == "P5"]
+                s_ov = [s for s in eff_expected_shards if s["mode"] == "overlay"]
+                s_rd = [s for s in eff_expected_shards if s["mode"] == "real_data"]
+                if s_mu3:
+                    exp_subgroups.add("mc_3st_muons")
+                    if any(s.get("run_bwd", True) for s in s_mu3):
+                        exp_subgroups.add("mc_3st_muons_bwd")
+                if s_mu4:
+                    exp_subgroups.add("mc_4st_muons")
+                    if any(s.get("run_bwd", True) for s in s_mu4):
+                        exp_subgroups.add("mc_4st_muons_bwd")
+                    both_merge_native = (
+                        bool(ARM_SPECS.get(t_arm, {}).get("expect_merge_native", False))
+                        and bool(ARM_SPECS.get(r_arm, {}).get("expect_merge_native", False))
+                    )
+                    if both_merge_native and any(s.get("run_merge", True) for s in s_mu4):
+                        exp_subgroups.add("mc_4st_muons_merge")
+                if s_dp:
+                    exp_subgroups.add("mc_3st_dark_photon")
+                    if any(s.get("run_bwd", True) for s in s_dp):
+                        exp_subgroups.add("mc_3st_dark_photon_bwd")
+                if s_had:
+                    exp_subgroups.add("mc_3st_hadronic_p5")
+                    if any(s.get("run_bwd", True) for s in s_had):
+                        exp_subgroups.add("mc_3st_hadronic_p5_bwd")
+                if s_ov:
+                    exp_subgroups.add("overlay")
+                if s_rd:
+                    exp_subgroups.add("real_data")
+                    if any("fasernu05" not in str(s.get("shard_tag", "")) for s in s_rd):
+                        exp_subgroups.add("real_data_fasernu04")
+                        exp_subgroups.add("real_data_fasernu04_fwd")
+                    if any("fasernu05" in str(s.get("shard_tag", "")) for s in s_rd):
+                        exp_subgroups.add("real_data_fasernu05")
+
+            # Union with actual shared groups present on both arms in arms_dict
+            ta = arms_dict.get(t_arm)
+            ra = arms_dict.get(r_arm)
+            if isinstance(ta, dict) and isinstance(ra, dict):
+                for gk in MC_PAIRWISE_KEYS:
+                    if (
+                        isinstance(ta.get(gk), dict)
+                        and ta[gk].get("n_events", 0) > 0
+                        and isinstance(ra.get(gk), dict)
+                        and ra[gk].get("n_events", 0) > 0
+                    ):
+                        exp_subgroups.add(gk)
+                if (
+                    isinstance(ta.get("overlay"), dict)
+                    and ta["overlay"].get("n_events", 0) > 0
+                    and isinstance(ra.get("overlay"), dict)
+                    and ra["overlay"].get("n_events", 0) > 0
+                ):
+                    exp_subgroups.add("overlay")
+                rd_t = ta.get("real_data")
+                rd_r = ra.get("real_data")
+                if isinstance(rd_t, list) and rd_t and isinstance(rd_r, list) and rd_r:
+                    exp_subgroups.add("real_data")
+                    if (
+                        any("fasernu05" not in str(x.get("shard_tag", "")) for x in rd_t)
+                        and any("fasernu05" not in str(x.get("shard_tag", "")) for x in rd_r)
+                    ):
+                        exp_subgroups.add("real_data_fasernu04")
+                        exp_subgroups.add("real_data_fasernu04_fwd")
+                    if (
+                        any("fasernu05" in str(x.get("shard_tag", "")) for x in rd_t)
+                        and any("fasernu05" in str(x.get("shard_tag", "")) for x in rd_r)
+                    ):
+                        exp_subgroups.add("real_data_fasernu05")
+
+            for sub_k in sorted(exp_subgroups):
+                if not isinstance(pw[pk].get(sub_k), dict):
+                    violations.append(f"missing_pairwise_subgroup:{pk}:{sub_k}")
 
     # Check ALL zero-drift pairwise gates across ALL directions & ALL groups (incl. POCA!)
-    pw = summary.get("pairwise_comparisons", {})
-    for pair_key, pv in pw.items():
-        if pair_key not in ZERO_DRIFT_PAIRS:
-            continue
-        for grp_key, g_val in pv.items():
-            if grp_key == "description" or not isinstance(g_val, dict):
+    if isinstance(pw, dict):
+        for pair_key, pv in pw.items():
+            if pair_key not in ZERO_DRIFT_PAIRS:
                 continue
-            if (pair_key, grp_key) in INTENTIONAL_BUGFIX_EXEMPTIONS:
+            if not isinstance(pv, dict):
                 continue
-            if not g_val.get("zero_drift_pass", False):
-                violations.append(
-                    f"zero_drift_fail:{pair_key}:{grp_key}"
-                    f"(max_rel_dp={g_val.get('common_max_abs_rel_dp', g_val.get('max_abs_rel_dp'))},"
-                    f"poca_drifted={g_val.get('poca', {}).get('n_drifted')},"
-                    f"gained={g_val.get('n_gained', g_val.get('improved'))},"
-                    f"lost={g_val.get('n_lost', g_val.get('degraded'))})"
-                )
+            for grp_key, g_val in pv.items():
+                if grp_key == "description" or not isinstance(g_val, dict):
+                    continue
+                if (pair_key, grp_key) in INTENTIONAL_BUGFIX_EXEMPTIONS:
+                    continue
+                if (pair_key, grp_key) in BOUNDED_R4_PASSIVE_GUARD_GATES:
+                    ok_r4, r4_detail = _evaluate_bounded_r4_gate(pair_key, grp_key, g_val)
+                    if not ok_r4:
+                        violations.append(
+                            f"zero_drift_fail:{pair_key}:{grp_key}"
+                            f"({r4_detail},"
+                            f"med_rel_dp={g_val.get('common_median_abs_rel_dp', g_val.get('median_abs_rel_dp'))},"
+                            f"max_rel_dp={g_val.get('common_max_abs_rel_dp', g_val.get('max_abs_rel_dp'))},"
+                            f"poca_drifted={g_val.get('poca', {}).get('n_drifted')},"
+                            f"gained={g_val.get('n_gained', g_val.get('improved'))},"
+                            f"lost={g_val.get('n_lost', g_val.get('degraded'))})"
+                        )
+                    continue
+                if not g_val.get("zero_drift_pass", False):
+                    violations.append(
+                        f"zero_drift_fail:{pair_key}:{grp_key}"
+                        f"(max_rel_dp={g_val.get('common_max_abs_rel_dp', g_val.get('max_abs_rel_dp'))},"
+                        f"poca_drifted={g_val.get('poca', {}).get('n_drifted')},"
+                        f"gained={g_val.get('n_gained', g_val.get('improved'))},"
+                        f"lost={g_val.get('n_lost', g_val.get('degraded'))})"
+                    )
 
     return violations
 
 
+def _evaluate_bounded_r4_gate(
+    pair_key: str, grp_key: str, g_val: dict[str, Any]
+) -> tuple[bool, str]:
+    """Evaluate a quantitative bounded gate for FASERNU-04 4-station entries affected by
+    MR A C7 R4's passive-surface mismatch guard. Never blindly exempts: fails closed if
+    median |dp/p|, net track delta, POCA drift, or real-data event/track closure exceeds bounds."""
+    spec = BOUNDED_R4_PASSIVE_GUARD_GATES[(pair_key, grp_key)]
+    if g_val.get("zero_drift_pass", False):
+        return True, "zero_drift_exact"
+
+    kind = spec["kind"]
+    if kind == "mc_4st":
+        med_dp = _to_float(g_val.get("common_median_abs_rel_dp"))
+        gained = g_val.get("n_gained")
+        lost = g_val.get("n_lost")
+        poca_dr = (g_val.get("poca") or {}).get("n_drifted", 0)
+        nan_mis = int(g_val.get("n_nan_mismatches_kin") or 0)
+        tp_mis = int(g_val.get("n_truth_p_mismatches") or 0)
+        if gained is None or lost is None:
+            return False, "bounded_r4_missing_gained_lost"
+        net_abs = abs(int(gained) - int(lost))
+        poca_dr_i = int(poca_dr) if poca_dr is not None else 0
+        reasons: list[str] = []
+        if not math.isfinite(med_dp) or med_dp > float(spec["max_median_rel_dp"]):
+            reasons.append(f"med_dp={med_dp}>{spec['max_median_rel_dp']}")
+        if net_abs > int(spec["max_abs_net_delta"]):
+            reasons.append(f"abs_net={net_abs}>{spec['max_abs_net_delta']}")
+        if poca_dr_i > int(spec["max_poca_drifted"]):
+            reasons.append(f"poca_dr={poca_dr_i}>{spec['max_poca_drifted']}")
+        if nan_mis > 0:
+            reasons.append(f"nan_mis={nan_mis}")
+        if tp_mis > 0:
+            reasons.append(f"truth_p_mis={tp_mis}")
+        if reasons:
+            return False, "bounded_r4_exceeded:" + ";".join(reasons)
+        return True, "bounded_r4_pass"
+
+    if kind == "rd_4st":
+        def _check_rd_block(blk: dict[str, Any], tag: str) -> list[str]:
+            errs: list[str] = []
+            if blk.get("shard_tags_match") is False:
+                errs.append(f"{tag}:shard_tags_mismatch")
+            if blk.get("presence_mismatch") is True:
+                errs.append(f"{tag}:presence_mismatch")
+            if blk.get("event_alignment_ok") is False:
+                errs.append(f"{tag}:event_align_fail")
+            if blk.get("track_alignment_ok") is False:
+                errs.append(f"{tag}:track_align_fail")
+            if int(blk.get("n_common_events") or 0) <= 0:
+                errs.append(f"{tag}:no_common_events")
+            if int(blk.get("n_events_only_test") or 0) != 0:
+                errs.append(f"{tag}:n_only_test={blk.get('n_events_only_test')}")
+            if int(blk.get("n_events_only_ref") or 0) != 0:
+                errs.append(f"{tag}:n_only_ref={blk.get('n_events_only_ref')}")
+            if int(blk.get("n_track_count_diffs") or 0) != 0:
+                errs.append(f"{tag}:trk_cnt_diff={blk.get('n_track_count_diffs')}")
+            med_dp = _to_float(blk.get("median_abs_rel_dp"))
+            max_dp = _to_float(blk.get("max_abs_rel_dp"))
+            if not math.isfinite(med_dp) or med_dp > float(spec["max_median_rel_dp"]):
+                errs.append(f"{tag}:med_dp={med_dp}>{spec['max_median_rel_dp']}")
+            if not math.isfinite(max_dp) or max_dp > float(spec["max_abs_rel_dp"]):
+                errs.append(f"{tag}:max_dp={max_dp}>{spec['max_abs_rel_dp']}")
+            return errs
+
+        errs = _check_rd_block(g_val, "fwd")
+        if isinstance(g_val.get("merge"), dict):
+            errs.extend(_check_rd_block(g_val["merge"], "merge"))
+        if errs:
+            return False, "bounded_r4_exceeded:" + ";".join(errs)
+        return True, "bounded_r4_pass"
+
+    return False, f"bounded_r4_unknown_kind:{kind}"
+
+
+def collect_legacy_branch_mismatches(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Transparently report branch_length_mismatches on pre-R1 legacy arms (branch_sync_supported=False)."""
+    out: list[dict[str, Any]] = []
+    for arm, a_data in (summary.get("arms") or {}).items():
+        if not isinstance(a_data, dict):
+            continue
+        supported = (
+            bool(ARM_SPECS[arm].get("branch_sync_supported", False))
+            if arm in ARM_SPECS
+            else bool(a_data.get("branch_sync_supported", False))
+        )
+        cnt = int(a_data.get("total_branch_length_mismatches", 0) or 0)
+        if not supported and cnt > 0:
+            out.append({
+                "arm": arm,
+                "branch_sync_supported": False,
+                "total_branch_length_mismatches": cnt,
+            })
+    return out
+
+
 def collect_documented_intentional_deltas(summary: dict[str, Any]) -> list[dict[str, Any]]:
-    """Record every observed delta on explicitly documented bugfix-exempted pairs/groups."""
+    """Record every observed delta on explicitly documented bugfix-exempted AND quantitatively
+    bounded R4 passive-guard pairs/groups with exact measured statistics."""
     out: list[dict[str, Any]] = []
     pw = summary.get("pairwise_comparisons", {})
     for (pair_key, grp_key), reason in INTENTIONAL_BUGFIX_EXEMPTIONS.items():
@@ -1401,12 +2108,38 @@ def collect_documented_intentional_deltas(summary: dict[str, Any]) -> list[dict[
         out.append({
             "pair": pair_key,
             "group": grp_key,
+            "gate_type": "intentional_bugfix_exemption",
             "zero_drift_pass": bool(g_val.get("zero_drift_pass", False)),
             "reason": reason,
             "n_common": g_val.get("n_common_matched", g_val.get("n_common_events")),
             "n_gained_or_only_test": g_val.get("n_gained", g_val.get("n_events_only_test")),
             "n_lost_or_only_ref": g_val.get("n_lost", g_val.get("n_events_only_ref")),
         })
+    for (pair_key, grp_key), spec in BOUNDED_R4_PASSIVE_GUARD_GATES.items():
+        g_val = (pw.get(pair_key) or {}).get(grp_key)
+        if not isinstance(g_val, dict):
+            continue
+        ok_r4, detail = _evaluate_bounded_r4_gate(pair_key, grp_key, g_val)
+        entry: dict[str, Any] = {
+            "pair": pair_key,
+            "group": grp_key,
+            "gate_type": "bounded_r4_passive_guard",
+            "bounded_gate_pass": ok_r4,
+            "bounded_gate_detail": detail,
+            "zero_drift_pass": bool(g_val.get("zero_drift_pass", False)),
+            "reason": spec["reason"],
+            "n_common": g_val.get("n_common_matched", g_val.get("n_common_events")),
+            "median_rel_dp": g_val.get("common_median_abs_rel_dp", g_val.get("median_abs_rel_dp")),
+            "max_rel_dp": g_val.get("common_max_abs_rel_dp", g_val.get("max_abs_rel_dp")),
+            "gained": g_val.get("n_gained", g_val.get("n_events_only_test")),
+            "lost": g_val.get("n_lost", g_val.get("n_events_only_ref")),
+            "poca_drifted": (g_val.get("poca") or {}).get("n_drifted"),
+        }
+        if isinstance(g_val.get("merge"), dict):
+            entry["merge_n_common"] = g_val["merge"].get("n_common_events")
+            entry["merge_median_rel_dp"] = g_val["merge"].get("median_abs_rel_dp")
+            entry["merge_max_rel_dp"] = g_val["merge"].get("max_abs_rel_dp")
+        out.append(entry)
     return out
 
 
@@ -1420,11 +2153,37 @@ def check_pairwise_csv_strict(csv_path: Path) -> list[str]:
             pair = row.get("pair", "")
             grp = row.get("group", "")
             zdp = str(row.get("zero_drift_pass", "")).strip().lower()
-            if pair in ZERO_DRIFT_PAIRS and (pair, grp) not in INTENTIONAL_BUGFIX_EXEMPTIONS and zdp != "true":
-                violations.append(
-                    f"csv_zero_drift_fail:{pair}:{grp}(max_rel_dp={row.get('common_max_abs_rel_dp')},"
-                    f"max_dx={row.get('common_max_abs_dx_mm')},zero_drift_pass={row.get('zero_drift_pass')})"
-                )
+            if pair not in ZERO_DRIFT_PAIRS or (pair, grp) in INTENTIONAL_BUGFIX_EXEMPTIONS or zdp == "true":
+                continue
+            if (pair, grp) in BOUNDED_R4_PASSIVE_GUARD_GATES:
+                spec = BOUNDED_R4_PASSIVE_GUARD_GATES[(pair, grp)]
+                med_dp = _to_float(row.get("common_median_abs_rel_dp"))
+                max_dp = _to_float(row.get("common_max_abs_rel_dp"))
+                if spec["kind"] == "mc_4st":
+                    g_i = int(float(row["n_gained"])) if row.get("n_gained") not in (None, "", "None") else None
+                    l_i = int(float(row["n_lost"])) if row.get("n_lost") not in (None, "", "None") else None
+                    p_dr = int(float(row["poca_drifted"])) if row.get("poca_drifted") not in (None, "", "None") else 0
+                    if (
+                        math.isfinite(med_dp)
+                        and med_dp <= float(spec["max_median_rel_dp"])
+                        and g_i is not None
+                        and l_i is not None
+                        and abs(g_i - l_i) <= int(spec["max_abs_net_delta"])
+                        and p_dr <= int(spec["max_poca_drifted"])
+                    ):
+                        continue
+                elif spec["kind"] == "rd_4st":
+                    if (
+                        math.isfinite(med_dp)
+                        and med_dp <= float(spec["max_median_rel_dp"])
+                        and math.isfinite(max_dp)
+                        and max_dp <= float(spec["max_abs_rel_dp"])
+                    ):
+                        continue
+            violations.append(
+                f"csv_zero_drift_fail:{pair}:{grp}(max_rel_dp={row.get('common_max_abs_rel_dp')},"
+                f"max_dx={row.get('common_max_abs_dx_mm')},zero_drift_pass={row.get('zero_drift_pass')})"
+            )
     return violations
 
 
@@ -1788,26 +2547,22 @@ def _make_plots(summary: dict[str, Any], fig_dir: Path) -> list[str]:
                     ax1.bar(xpos, lost, width=w, color=col, alpha=0.35, hatch="///", edgecolor=col, linewidth=0.5)
                     ax1.scatter(xpos, net, color="black", marker="_", s=55, linewidths=1.8, zorder=5)
 
-                # Dynamically summarize B4_vs_B0 / B4_vs_B0_prereq gate status (NEVER hardcode "0/0/0"!)
-                b4_b0 = pw.get("B4_vs_B0", {})
-                if b4_b0:
-                    all_pass = all(
-                        v.get("zero_drift_pass", False)
-                        for gk, v in b4_b0.items()
-                        if gk != "description"
-                        and isinstance(v, dict)
-                        and ("B4_vs_B0", gk) not in INTENTIONAL_BUGFIX_EXEMPTIONS
-                    )
-                    b4_p = pw.get("B4_vs_B0_prereq", {})
-                    if b4_p:
-                        all_pass = all_pass and all(
-                            v.get("zero_drift_pass", False)
-                            for gk, v in b4_p.items()
-                            if gk != "description"
-                            and isinstance(v, dict)
-                            and ("B4_vs_B0_prereq", gk) not in INTENTIONAL_BUGFIX_EXEMPTIONS
+                # Dynamically reflect strict_gates["passed"] accurately (zero hardcoding!)
+                sg = summary.get("strict_gates")
+                has_b4 = ("B4_vs_B0_prereq" in pw) or ("B4_vs_B0" in pw)
+                if isinstance(sg, dict) and "passed" in sg:
+                    if sg["passed"]:
+                        has_r4_bounded = any(
+                            d.get("gate_type") == "bounded_r4_passive_guard"
+                            for d in (sg.get("documented_intentional_deltas") or [])
+                            if isinstance(d, dict)
                         )
-                    b4_status = "B4 OFF Gate: PASS" if all_pass else "B4 OFF Gate: FAIL"
+                        if has_b4 and has_r4_bounded:
+                            b4_status = "Strict Gates: PASS; 3-st/Ovl 0.0, 4-st R4-guard bounded"
+                        else:
+                            b4_status = "Strict Gates: PASS"
+                    else:
+                        b4_status = f"Strict Gates: FAIL ({sg.get('n_violations', '?')} violations)"
                 else:
                     b4_status = "Paired Track Churn (+Gained / -Lost, Bar=Net)"
                 ax1.axhline(0, color="black", linewidth=0.8)
@@ -1841,11 +2596,18 @@ def _make_plots(summary: dict[str, Any], fig_dir: Path) -> list[str]:
                 rt_vals: list[float] = []
                 rt_all_pass = True
                 rt_count = 0
+                rt_mc_poca = 0
+                rt_rd_extrap = 0
                 for a in arms_present:
                     for rt_item in summary["arms"][a].get("roundtrip_checks", []):
                         rt = rt_item.get("roundtrip")
                         if rt is not None:
                             rt_count += 1
+                            cat = _classify_roundtrip_category(rt_item)
+                            if cat == "mc_poca":
+                                rt_mc_poca += 1
+                            elif cat == "real_data_extrap_only":
+                                rt_rd_extrap += 1
                             if not rt.get("roundtrip_pass", False):
                                 rt_all_pass = False
                             ex = rt.get("max_abs_extrap_mm")
@@ -1853,7 +2615,10 @@ def _make_plots(summary: dict[str, Any], fig_dir: Path) -> list[str]:
                                 rt_vals.append(float(ex))
                 if rt_count > 0 and rt_vals:
                     rt_tag = "PASS" if rt_all_pass else "FAIL"
-                    rt_line = f"Cross-Frame Roundtrip ({rt_count} checks, {rt_tag}): max|dExtrap| = {max(rt_vals):.2e} mm"
+                    rt_line = (
+                        f"Cross-Frame Roundtrip ({rt_mc_poca} MC POCA + {rt_rd_extrap} Data Extrap, {rt_tag}): "
+                        f"max|dExtrap| = {max(rt_vals):.2e} mm"
+                    )
                 elif rt_count > 0:
                     rt_line = f"Cross-Frame Roundtrip ({rt_count} checks, FAIL: no finite extrap)"
                 else:
@@ -1898,15 +2663,21 @@ def _make_plots(summary: dict[str, Any], fig_dir: Path) -> list[str]:
     return generated
 
 
-def _aggregate_log_metrics(recs: list[dict[str, Any]]) -> dict[str, Any]:
+def _aggregate_log_metrics(recs: list[dict[str, Any]], *, arm: str | None = None) -> dict[str, Any]:
     """Aggregate ERROR/WARNING/FATAL/overlap/refit/CKF2 counters across shards.
 
-    Flags missing reco OR ntuple logs (`log_summary.json["any_log_missing"]`) AND
-    broken CKF2 refit counter closure (`refit_closure_ok is False`).
+    Flags missing reco OR ntuple logs (`log_missing` / `any_log_missing`), empty 0-byte logs
+    (`log_empty` / `any_log_empty`), non-terminal runs (`terminal_ok is False`), broken CKF2
+    refit counter closure (`refit_closure_ok is False` or mismatch errors), and missing CKF2
+    refit counters on `refit_counters_supported=True` arms.
     """
     n_missing_logs = 0
+    n_empty_logs = 0
+    n_terminal_failures = 0
     n_refit_closure_failures = 0
+    n_refit_closure_missing = 0
     refit_closure_failed_shards: list[str] = []
+    refit_closure_missing_shards: list[str] = []
     tot_errors = 0
     tot_fatals = 0
     tot_warnings = 0
@@ -1938,15 +2709,44 @@ def _aggregate_log_metrics(recs: list[dict[str, Any]]) -> dict[str, Any]:
         if shard_log_missing:
             n_missing_logs += 1
 
-        # Check refit_closure_ok on reco log_stats AND any sub-log inside log_summary.json
-        closure_bad = ls.get("refit_closure_ok") is False or any(
-            isinstance(lg, dict) and lg.get("refit_closure_ok") is False for lg in sub_logs.values()
+        shard_log_empty = (
+            ls.get("log_empty") is True
+            or (isinstance(log_sum, dict) and log_sum.get("any_log_empty") is True)
+            or any(isinstance(lg, dict) and lg.get("log_empty") is True for lg in sub_logs.values())
+        )
+        if shard_log_empty:
+            n_empty_logs += 1
+
+        shard_terminal_bad = (
+            ls.get("terminal_ok") is False
+            or (isinstance(log_sum, dict) and log_sum.get("any_terminal_failed") is True)
+            or any(isinstance(lg, dict) and lg.get("terminal_ok") is False for lg in sub_logs.values())
+        )
+        if shard_terminal_bad:
+            n_terminal_failures += 1
+
+        # Check refit_closure_ok & mismatch errors on reco log_stats AND any sub-log inside log_summary.json
+        closure_bad = (
+            ls.get("refit_closure_ok") is False
+            or int(ls.get("n_refit_mismatch_errors") or 0) > 0
+            or any(
+                isinstance(lg, dict)
+                and (lg.get("refit_closure_ok") is False or int(lg.get("n_refit_mismatch_errors") or 0) > 0)
+                for lg in sub_logs.values()
+            )
         )
         if closure_bad:
             n_refit_closure_failures += 1
             refit_closure_failed_shards.append(shard_tag)
+        elif not shard_log_missing and not shard_log_empty:
+            reco_closure = ls.get("refit_closure_ok")
+            if reco_closure is None and isinstance(sub_logs.get("reco"), dict):
+                reco_closure = sub_logs["reco"].get("refit_closure_ok")
+            if reco_closure is None:
+                n_refit_closure_missing += 1
+                refit_closure_missing_shards.append(shard_tag)
 
-        if ls.get("log_missing") is not True:
+        if ls.get("log_missing") is not True and ls.get("log_empty") is not True:
             if lt and lt.get("n_errors") is not None:
                 tot_errors += int(lt.get("n_errors") or 0)
                 tot_fatals += int(lt.get("n_fatals") or 0)
@@ -1985,9 +2785,15 @@ def _aggregate_log_metrics(recs: list[dict[str, Any]]) -> dict[str, Any]:
         wall_per_evt_by_mode[m] = float(np.median(vals)) if vals else math.nan
 
     return {
+        "refit_counters_supported": bool(ARM_SPECS.get(arm or "", {}).get("refit_counters_supported", False)),
+        "branch_sync_supported": bool(ARM_SPECS.get(arm or "", {}).get("branch_sync_supported", False)),
         "n_missing_logs": n_missing_logs,
+        "n_empty_logs": n_empty_logs,
+        "n_terminal_failures": n_terminal_failures,
         "n_refit_closure_failures": n_refit_closure_failures,
+        "n_refit_closure_missing": n_refit_closure_missing,
         "refit_closure_failed_shards": refit_closure_failed_shards,
+        "refit_closure_missing_shards": refit_closure_missing_shards,
         "total_errors": tot_errors,
         "total_fatals": tot_fatals,
         "total_warnings": tot_warnings,
@@ -2021,7 +2827,7 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("v2_part1", "v2_part2", "v1_pilot"),
+        choices=("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"),
         help="Validation suite preset (auto-detected from run_dir/manifest.json when omitted)",
     )
     parser.add_argument("--arms", nargs="+", default=None, help="Arms to aggregate (defaults to manifest.json, --suite, or all arms found)")
@@ -2069,15 +2875,10 @@ def main() -> int:
         expected_arms = list(manifest_data["arms"])
         extra_found = [a for a in found_dirs if a not in expected_arms]
         arms_to_scan = expected_arms + extra_found
-    elif effective_suite == "v2_part1":
-        expected_arms = list(PHASE_F_V2_PART1_ARMS)
-        arms_to_scan = list(PHASE_F_V2_PART1_ARMS)
-    elif effective_suite == "v2_part2":
-        expected_arms = list(PHASE_F_V2_ARMS)
-        arms_to_scan = list(PHASE_F_V2_ARMS)
-    elif effective_suite == "v1_pilot":
-        expected_arms = list(PHASE_F_V1_ARMS)
-        arms_to_scan = list(PHASE_F_V1_ARMS)
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+        suite_def_arms, _ = build_suite_shards(effective_suite)
+        expected_arms = list(suite_def_arms)
+        arms_to_scan = list(suite_def_arms)
     else:
         ordered = [a for a in ALL_ARMS if a in found_dirs] + [a for a in found_dirs if a not in ALL_ARMS]
         expected_arms = ordered if ordered else None
@@ -2087,12 +2888,18 @@ def main() -> int:
         expected_shards_per_arm: int | None = int(args.expected_shards)
     elif manifest_data.get("n_shards_per_arm") is not None:
         expected_shards_per_arm = int(manifest_data["n_shards_per_arm"])
-    elif effective_suite == "v2_part1":
-        expected_shards_per_arm = len(build_ablation_shards())
-    elif effective_suite in ("v2_part2", "v1_pilot"):
-        expected_shards_per_arm = len(build_pilot_shards())
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+        expected_shards_per_arm = len(build_suite_shards(effective_suite)[1])
     else:
         expected_shards_per_arm = None
+
+    expected_shards_list: list[dict[str, Any]] | None = None
+    if isinstance(manifest_data.get("shards"), list) and manifest_data["shards"]:
+        expected_shards_list = list(manifest_data["shards"])
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+        _, suite_shards = build_suite_shards(effective_suite)
+        if expected_shards_per_arm is None or expected_shards_per_arm == len(suite_shards):
+            expected_shards_list = suite_shards
 
     recs_by_arm: dict[str, list[dict[str, Any]]] = {}
     bad_by_arm: dict[str, list[dict[str, str]]] = {}
@@ -2111,6 +2918,7 @@ def main() -> int:
         "suite": effective_suite,
         "expected_arms": expected_arms,
         "expected_shards_per_arm": expected_shards_per_arm,
+        "expected_shards": expected_shards_list,
         "arms": {},
         "failed_only_arms": {},
         "pairwise_comparisons": {},
@@ -2136,11 +2944,29 @@ def main() -> int:
         ov_recs = [r for r in recs if r["meta"]["mode"] == "overlay"]
         rd_recs = [r for r in recs if r["meta"]["mode"] == "real_data"]
 
-        log_agg = _aggregate_log_metrics(recs)
+        log_agg = _aggregate_log_metrics(recs, arm=arm)
         wall_vals = _finite_timing_vals(recs, "wall_s")
         rss_vals = _finite_timing_vals(recs, "max_rss_mb")
+        shard_specs_obs: dict[str, dict[str, Any]] = {}
+        for r in recs:
+            tag = str(r["meta"].get("shard_tag", ""))
+            dflags = _inspect_shard_npz_directions(r["npz_path"])
+            shard_specs_obs[tag] = {
+                "arm": r["meta"].get("arm"),
+                "shard_tag": r["meta"].get("shard_tag"),
+                "input_file": r["meta"].get("input_file"),
+                "skip": r["meta"].get("skip"),
+                "nevents_requested": r["meta"].get("nevents_requested", r["meta"].get("nevents")),
+                "mode": r["meta"].get("mode"),
+                "group": r["meta"].get("group"),
+                "has_fwd": dflags["fwd"],
+                "has_bwd": dflags["bwd"],
+                "has_merge": dflags["merge"],
+            }
         arm_out: dict[str, Any] = {
             "n_shards_ok": len(recs),
+            "loaded_shard_tags": sorted(str(r["meta"].get("shard_tag", "")) for r in recs),
+            "shard_specs_observed": shard_specs_obs,
             "n_failed_or_incomplete_shards": len(bad_shards),
             "failed_or_incomplete_shards": bad_shards,
             "n_missing_log_summary": len(miss_ls),
@@ -2158,12 +2984,15 @@ def main() -> int:
         for r in recs:
             rt = r["meta"].get("roundtrip_off_vs_on")
             if rt is not None:
-                arm_out["roundtrip_checks"].append({
+                rt_entry = {
                     "shard_tag": r["meta"]["shard_tag"],
                     "group": r["meta"]["group"],
                     "mode": r["meta"]["mode"],
                     "roundtrip": rt,
-                })
+                }
+                rt_entry["roundtrip_category"] = _classify_roundtrip_category(rt_entry)
+                arm_out["roundtrip_checks"].append(rt_entry)
+        arm_out["roundtrip_summary"] = _summarize_roundtrips(arm_out["roundtrip_checks"])
 
         arm_arrays[arm] = {}
         group_specs = (
@@ -2224,21 +3053,10 @@ def main() -> int:
         summary["arms"][arm] = arm_out
 
     # Pairwise event-by-event comparisons across ALL directions, ALL MC groups, overlay, AND real data!
-    mc_cmp_keys = (
-        "mc_3st_muons",
-        "mc_3st_muons_bwd",
-        "mc_4st_muons",
-        "mc_4st_muons_bwd",
-        "mc_4st_muons_merge",
-        "mc_3st_dark_photon",
-        "mc_3st_dark_photon_bwd",
-        "mc_3st_hadronic_p5",
-        "mc_3st_hadronic_p5_bwd",
-    )
     for test_arm, ref_arm, desc in COMPARISON_PAIRS:
         pair_key = f"{test_arm}_vs_{ref_arm}"
         pair_entry: dict[str, Any] = {"description": desc}
-        for gk in mc_cmp_keys:
+        for gk in MC_PAIRWISE_KEYS:
             if gk in arm_arrays.get(test_arm, {}) and gk in arm_arrays.get(ref_arm, {}):
                 pair_entry[gk] = compare_event_by_event(arm_arrays[test_arm][gk], arm_arrays[ref_arm][gk])
         if test_arm in arm_ov_recs and ref_arm in arm_ov_recs:
@@ -2266,11 +3084,18 @@ def main() -> int:
         if len(pair_entry) > 1:
             summary["pairwise_comparisons"][pair_key] = pair_entry
 
+    # Global roundtrip summary separating MC POCA vs real-data extrap-only & honest cov_status
+    all_rt_entries: list[dict[str, Any]] = []
+    for a_data in summary["arms"].values():
+        all_rt_entries.extend(a_data.get("roundtrip_checks", []))
+    summary["roundtrip_summary"] = _summarize_roundtrips(all_rt_entries)
+
     # Evaluate strict gates using auto-loaded manifest/--suite expectations
     violations = evaluate_strict_gates(
         summary,
         expected_arms=expected_arms,
         expected_shards_per_arm=expected_shards_per_arm,
+        expected_shards=expected_shards_list,
         check_branch_mismatches=args.check_branch_mismatches,
     )
     summary["strict_gates"] = {
@@ -2278,6 +3103,7 @@ def main() -> int:
         "n_violations": len(violations),
         "violations": violations,
         "documented_intentional_deltas": collect_documented_intentional_deltas(summary),
+        "legacy_branch_length_mismatches": collect_legacy_branch_mismatches(summary),
     }
 
     # Export bin_counts CSVs & artifact index
@@ -2321,9 +3147,9 @@ def main() -> int:
         w = csv.writer(cf)
         w.writerow([
             "pair", "group", "n_common_matched", "n_gained", "n_lost", "net_delta",
-            "common_max_abs_rel_dp", "common_p95_abs_rel_dp", "common_max_abs_dx_mm",
-            "n_charge_flips", "max_abs_extrap_mm", "poca_common_valid", "poca_drifted",
-            "qmis_ge1TeV_mcnemar_p", "zero_drift_pass",
+            "common_median_abs_rel_dp", "common_max_abs_rel_dp", "common_p95_abs_rel_dp",
+            "common_max_abs_dx_mm", "n_charge_flips", "max_abs_extrap_mm",
+            "poca_common_valid", "poca_drifted", "qmis_ge1TeV_mcnemar_p", "zero_drift_pass",
         ])
         for pair_key, pv in summary["pairwise_comparisons"].items():
             for grp, g in pv.items():
@@ -2334,8 +3160,11 @@ def main() -> int:
                 w.writerow([
                     pair_key, grp, g.get("n_common_matched", g.get("n_common_events")),
                     g.get("n_gained", g.get("improved")), g.get("n_lost", g.get("degraded")),
-                    g.get("net_delta"), g.get("common_max_abs_rel_dp", g.get("max_abs_rel_dp")),
-                    g.get("common_p95_abs_rel_dp"), g.get("common_max_abs_dx_mm", g.get("max_abs_dpos_mm")),
+                    g.get("net_delta"),
+                    g.get("common_median_abs_rel_dp", g.get("median_abs_rel_dp")),
+                    g.get("common_max_abs_rel_dp", g.get("max_abs_rel_dp")),
+                    g.get("common_p95_abs_rel_dp", g.get("p95_abs_rel_dp")),
+                    g.get("common_max_abs_dx_mm", g.get("max_abs_dpos_mm")),
                     g.get("n_charge_flips"), g.get("max_abs_extrap_mm"),
                     poca.get("n_common_valid"), poca.get("n_drifted"),
                     qm_hi.get("p_value", g.get("mcnemar_p_value")),

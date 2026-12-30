@@ -1,32 +1,48 @@
-From cf4cf105c1de4fa01d136859df8249663af8d561 Mon Sep 17 00:00:00 2001
+From 54bf35622b4eda6749f1fe12d4aec9d0904f9add Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:57:30 +0100
 Subject: [PATCH] fix(FaserActsGeometry): rotate material mapping/writers, wire
- configs, and normalize JSON maps
+ configs, normalize JSON maps, and harden R4 validator
 
+Rebased cleanly onto BASE_A_v2 (4967559c) and upgraded
+validate_or_rotate_material_map.py + MaterialMapValidator_test per R4:
+- Parse and validate exact ACTS v32 5-float list slab schema
+  [X0, L0, Ar, Z, molarRho] on both BinnedSurfaceMaterial and
+  HomogeneousSurfaceMaterial (rejecting negative/non-finite cells,
+  positive thickness on vacuum, and degenerate zero X0/L0/molarRho).
+- Reject duplicate JSON object keys and duplicate surface/volume
+  GeometryIdentifier 5-tuples.
+- Reject zeroed silicon approach==1 planes (positive_bins == 0) and
+  ambiguous silicon approach==1 z_F spacing (|dz| <= 5.0 mm).
+- Reject non-zero material on sensitive!=0 GIDs by default to prevent
+  cross-geometry passive-on-silicon-wafer collisions (with explicit
+  --allow-sensitive-material opt-in for dedicated studies).
+- Add mandatory R4 unit tests verifying VALID on real CVMFS
+  material-maps-alma9.json and INVALID on both zeroed silicon approach==1
+  and non-zero vol=26|lay=2|sen=1 counterexamples.
 ---
  .../Acts/FaserActsGeometry/CMakeLists.txt     |  22 +-
- .../MaterialMapJsonNormalization.h            |  79 +++
+ .../MaterialMapJsonNormalization.h            |  79 ++
  .../doc/material_map_regeneration.md          |  42 ++
  .../python/ActsGeometryConfig.py              |  10 +-
  .../FaserActsMaterialMapping_jobOptions.py    |  10 +-
  .../FaserActsWriteTrackingGeometryConfig.py   |  26 +-
  ...FaserActsWriteTrackingGeometryConfigNew.py |  26 +-
- .../validate_or_rotate_material_map.py        | 469 ++++++++++++++++++
+ .../validate_or_rotate_material_map.py        | 672 ++++++++++++++++++
  .../src/FaserActsMaterialJsonWriterTool.cxx   |  23 +
  .../src/FaserActsMaterialJsonWriterTool.h     |  10 +-
- .../src/FaserActsMaterialMapping.cxx          | 234 ++++++---
+ .../src/FaserActsMaterialMapping.cxx          | 234 ++++--
  .../src/FaserActsMaterialMapping.h            |   9 +-
- .../src/FaserActsMaterialTrackWriterSvc.cxx   | 393 ++++++++-------
- .../src/FaserActsMaterialTrackWriterSvc.h     | 103 ++--
+ .../src/FaserActsMaterialTrackWriterSvc.cxx   | 393 +++++-----
+ .../src/FaserActsMaterialTrackWriterSvc.h     | 103 ++-
  .../src/FaserActsSurfaceMappingTool.cxx       |   3 +-
  .../src/FaserActsSurfaceMappingTool.h         |   2 +
  .../src/FaserActsVolumeMappingTool.cxx        |   5 +-
  .../src/FaserActsVolumeMappingTool.h          |   4 +-
- .../test/MaterialMapMapping_test.cxx          | 273 ++++++++++
- .../test/test_material_mapping_configs.py     | 103 ++++
- .../test/test_validate_material_map.py        | 300 +++++++++++
- 21 files changed, 1796 insertions(+), 350 deletions(-)
+ .../test/MaterialMapMapping_test.cxx          | 273 +++++++
+ .../test/test_material_mapping_configs.py     | 103 +++
+ .../test/test_validate_material_map.py        | 633 +++++++++++++++++
+ 21 files changed, 2332 insertions(+), 350 deletions(-)
  create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h
  create mode 100644 Tracking/Acts/FaserActsGeometry/doc/material_map_regeneration.md
  create mode 100755 Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
@@ -347,10 +363,10 @@ index a09daddb..e9da2871 100644
      return acc
 diff --git a/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py b/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
 new file mode 100755
-index 00000000..6a77b7a1
+index 00000000..315077f6
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,672 @@
 +#!/usr/bin/env python3
 +# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +"""Validate ACTS material maps or regenerate a row-major rotated map from an unrotated map."""
@@ -372,10 +388,20 @@ index 00000000..6a77b7a1
 +_TRANSPOSED_ROWMAJOR = (0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
 +_MATRIX_TOL = 1e-4
 +_MAX_SILICON_TRANSVERSE_MM = 1.0
++_MIN_SILICON_Z_SEPARATION_MM = 5.0
 +# Silicon station approach planes use fine 2D binning (60x120 in production),
 +# whereas passive scintillator surfaces use coarse 2x2 binning and dipole discs
 +# use 1xN phi/r binning.
 +_MIN_SILICON_BINS = 10
++
++
++def _no_duplicate_object_keys(pairs: list[tuple[str, object]]) -> dict:
++    obj: dict = {}
++    for key, value in pairs:
++        if key in obj:
++            raise ValueError(f"Duplicate JSON object key '{key}'.")
++        obj[key] = value
++    return obj
 +
 +
 +def is_gzip_file(path: Path) -> bool:
@@ -394,13 +420,93 @@ index 00000000..6a77b7a1
 +def load_json_payload(path: Path) -> dict:
 +    if is_gzip_file(path):
 +        with gzip.open(path, "rt", encoding="utf-8") as fin:
-+            payload = json.load(fin)
++            payload = json.load(fin, object_pairs_hook=_no_duplicate_object_keys)
 +    else:
 +        with path.open("rt", encoding="utf-8") as fin:
-+            payload = json.load(fin)
++            payload = json.load(fin, object_pairs_hook=_no_duplicate_object_keys)
 +    if not isinstance(payload, dict):
 +        raise ValueError(f"Expected top-level JSON object in '{path}'.")
 +    return payload
++
++
++def _extract_gid(entry: dict, section: str, idx: int) -> tuple[int, int, int, int, int]:
++    gid: list[int] = []
++    for field in ("volume", "boundary", "layer", "approach", "sensitive"):
++        raw = entry.get(field)
++        if raw is None:
++            gid.append(0)
++        elif isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
++            raise ValueError(
++                f"{section} entry #{idx} has invalid GeometryIdentifier field "
++                f"'{field}': {raw!r}."
++            )
++        else:
++            gid.append(raw)
++    return (gid[0], gid[1], gid[2], gid[3], gid[4])
++
++
++def _validate_material_cell(cell, idx: int, row_idx: int, col_idx: int) -> bool:
++    """Validate one ACTS v32 MaterialSlab cell and return True iff strictly positive."""
++    if not isinstance(cell, dict):
++        raise ValueError(
++            f"Surface entry #{idx} cell [{row_idx}][{col_idx}] is not an object."
++        )
++    if "thickness" not in cell:
++        raise ValueError(
++            f"Surface entry #{idx} cell [{row_idx}][{col_idx}] missing 'thickness'."
++        )
++    raw_t = cell["thickness"]
++    if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
++        raise ValueError(
++            f"Surface entry #{idx} cell [{row_idx}][{col_idx}] has non-numeric "
++            f"thickness: {raw_t!r}."
++        )
++    thickness = float(raw_t)
++    if not math.isfinite(thickness) or thickness < 0.0:
++        raise ValueError(
++            f"Surface entry #{idx} cell [{row_idx}][{col_idx}] has negative or "
++            f"non-finite thickness: {raw_t!r}."
++        )
++
++    mat_vec = cell.get("material")
++    if mat_vec is None:
++        if thickness > 0.0:
++            raise ValueError(
++                f"Surface entry #{idx} cell [{row_idx}][{col_idx}] has vacuum "
++                f"(material=null) with positive thickness={thickness}."
++            )
++        return False
++
++    if not isinstance(mat_vec, list) or len(mat_vec) != 5:
++        raise ValueError(
++            f"Surface entry #{idx} cell [{row_idx}][{col_idx}] must encode ACTS v32 "
++            f"material as 5-float list [X0, L0, Ar, Z, molarRho], got {mat_vec!r}."
++        )
++    vals: list[float] = []
++    for k, raw_v in enumerate(mat_vec):
++        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
++            raise ValueError(
++                f"Surface entry #{idx} cell [{row_idx}][{col_idx}] material[{k}] "
++                f"is non-numeric: {raw_v!r}."
++            )
++        v = float(raw_v)
++        if not math.isfinite(v) or v < 0.0:
++            raise ValueError(
++                f"Surface entry #{idx} cell [{row_idx}][{col_idx}] material[{k}] "
++                f"is negative or non-finite: {raw_v!r}."
++            )
++        vals.append(v)
++
++    x0, l0, ar, z_num, molar_rho = vals
++    if thickness > 0.0:
++        if x0 <= 0.0 or l0 <= 0.0 or ar <= 0.0 or z_num <= 0.0 or molar_rho <= 0.0:
++            raise ValueError(
++                f"Surface entry #{idx} cell [{row_idx}][{col_idx}] has positive "
++                f"thickness={thickness} with non-positive (X0={x0}, L0={l0}, "
++                f"Ar={ar}, Z={z_num}, molarRho={molar_rho})."
++            )
++        return True
++    return False
 +
 +
 +def _mat_close(a: list[float], b: tuple[float, ...]) -> bool:
@@ -458,6 +564,7 @@ index 00000000..6a77b7a1
 +    expected_frame: str = "auto",
 +    allow_volumes: bool = False,
 +    silicon_volumes: set[int] | None = None,
++    allow_sensitive_material: bool = False,
 +) -> dict:
 +    if not path.is_file():
 +        raise FileNotFoundError(f"Material map file does not exist: '{path}'")
@@ -482,6 +589,11 @@ index 00000000..6a77b7a1
 +
 +    detected_frame = None
 +    silicon_approach_count = 0
++    positive_sensitive_count = 0
++    total_positive_bins = 0
++    seen_surface_gids: set[tuple[int, int, int, int, int]] = set()
++    seen_volume_gids: set[tuple[int, int, int, int, int]] = set()
++    silicon_z_positions: list[tuple[float, int, tuple[int, int, int, int, int]]] = []
 +
 +    def _record_frame(frame: str, section: str, idx: int) -> None:
 +        nonlocal detected_frame
@@ -496,6 +608,15 @@ index 00000000..6a77b7a1
 +    for idx, entry in enumerate(entries):
 +        if not isinstance(entry, dict):
 +            raise ValueError(f"Surface entry #{idx} is not an object.")
++        gid = _extract_gid(entry, "Surface", idx)
++        if gid in seen_surface_gids:
++            raise ValueError(
++                f"Duplicate surface GeometryIdentifier vol={gid[0]}|bnd={gid[1]}|"
++                f"lay={gid[2]}|app={gid[3]}|sen={gid[4]} at Surface entry #{idx}."
++            )
++        seen_surface_gids.add(gid)
++        vol_id, _bnd_id, lay_id, approach, sensitive = gid
++
 +        val = entry.get("value")
 +        if not isinstance(val, dict):
 +            raise ValueError(f"Surface entry #{idx} missing or non-object 'value'.")
@@ -509,7 +630,47 @@ index 00000000..6a77b7a1
 +
 +        bu = mat.get("binUtility")
 +        if bu is None:
-+            continue  # HomogeneousSurfaceMaterial has no BinUtility
++            # ACTS v32 HomogeneousSurfaceMaterial serializes its MaterialSlab as
++            # a 1x1 MaterialSlabMatrix under mat["data"] = [[cell]] (or proto with
++            # data=None).
++            data = mat.get("data")
++            if data is None:
++                if mat.get("type") != "proto":
++                    raise ValueError(
++                        f"Surface entry #{idx} homogeneous material missing 1x1 'data' matrix."
++                    )
++                positive_bins = 0
++            else:
++                if not (
++                    isinstance(data, list)
++                    and len(data) == 1
++                    and isinstance(data[0], list)
++                    and len(data[0]) == 1
++                ):
++                    raise ValueError(
++                        f"Surface entry #{idx} homogeneous material 'data' must be a "
++                        f"1x1 nested list [[slab]], got {type(data).__name__}."
++                    )
++                positive_bins = 1 if _validate_material_cell(data[0][0], idx, 0, 0) else 0
++            total_positive_bins += positive_bins
++            if approach == 1 and silicon_volumes is not None and vol_id in silicon_volumes:
++                silicon_approach_count += 1
++                if positive_bins == 0:
++                    raise ValueError(
++                        f"Silicon approach surface entry #{idx} (vol={vol_id}, "
++                        f"lay={lay_id}, app={approach}) has zero positive material bins "
++                        f"(all vacuum/zero thickness)."
++                    )
++            if sensitive != 0 and positive_bins > 0:
++                positive_sensitive_count += 1
++                if not allow_sensitive_material:
++                    raise ValueError(
++                        f"Surface entry #{idx} (vol={vol_id}|lay={lay_id}|sen={sensitive}) "
++                        f"carries non-zero material on sensitive!=0 GID (risks cross-geometry "
++                        f"passive-on-silicon-wafer collision such as vol=26/28|lay=2|sen=1 "
++                        f"in FASERNU-05; pass --allow-sensitive-material only for dedicated studies)."
++                    )
++            continue
 +        if not isinstance(bu, dict):
 +            raise ValueError(f"Surface entry #{idx} has non-object 'binUtility'.")
 +
@@ -545,28 +706,43 @@ index 00000000..6a77b7a1
 +        _record_frame(entry_frame, "Surface", idx)
 +
 +        if entry_frame == "rotated":
-+            x_f, y_f = -tz, ty
++            x_f, y_f, z_f = -tz, ty, tx
 +        else:
-+            x_f, y_f = tx, ty
++            x_f, y_f, z_f = tx, ty, tz
 +
-+        raw_app = entry.get("approach")
-+        if raw_app is None:
-+            approach = 0
-+        elif isinstance(raw_app, bool) or not isinstance(raw_app, int):
-+            raise ValueError(f"Surface entry #{idx} has invalid approach: {raw_app!r}")
++        data = mat.get("data")
++        positive_bins = 0
++        if data is None:
++            if mat.get("type") != "proto":
++                raise ValueError(
++                    f"Surface entry #{idx} has binUtility but missing 'data' matrix."
++                )
 +        else:
-+            approach = raw_app
++            n0 = bins_dims[0]
++            n1 = bins_dims[1] if len(bins_dims) > 1 else 1
++            if not isinstance(data, list) or len(data) != n1:
++                raise ValueError(
++                    f"Surface entry #{idx} data outer dim mismatch: expected {n1}, "
++                    f"got {len(data) if isinstance(data, list) else type(data).__name__}."
++                )
++            for r_idx, row in enumerate(data):
++                if not isinstance(row, list) or len(row) != n0:
++                    raise ValueError(
++                        f"Surface entry #{idx} data inner dim mismatch at row {r_idx}: "
++                        f"expected {n0}."
++                    )
++                for c_idx, cell in enumerate(row):
++                    if _validate_material_cell(cell, idx, r_idx, c_idx):
++                        positive_bins += 1
++        total_positive_bins += positive_bins
 +
-+        # Scope transverse centering check to silicon station approach==1 planes
-+        # so off-axis passive scintillator layers with approach==1 are not rejected.
-+        vol_id = entry.get("volume")
++        # Scope transverse centering, positive-slab, and z-spacing checks to
++        # silicon station approach==1 planes so off-axis passive scintillator
++        # layers with approach==1 are not falsely rejected.
++        is_silicon_plane = False
 +        if approach == 1:
 +            if silicon_volumes is not None:
-+                is_silicon_plane = (
-+                    isinstance(vol_id, int)
-+                    and not isinstance(vol_id, bool)
-+                    and vol_id in silicon_volumes
-+                )
++                is_silicon_plane = vol_id in silicon_volumes
 +            else:
 +                is_silicon_plane = (
 +                    len(bins_dims) == 2
@@ -578,29 +754,51 @@ index 00000000..6a77b7a1
 +                if abs(x_f) > _MAX_SILICON_TRANSVERSE_MM or abs(y_f) > _MAX_SILICON_TRANSVERSE_MM:
 +                    raise ValueError(
 +                        f"Silicon approach surface entry #{idx} (vol={vol_id}, "
-+                        f"lay={entry.get('layer')}, app={approach}) exceeds transverse "
++                        f"lay={lay_id}, app={approach}) exceeds transverse "
 +                        f"centering tolerance ({_MAX_SILICON_TRANSVERSE_MM} mm): "
 +                        f"GeoModel (x, y) = ({x_f:.3f}, {y_f:.3f}) mm."
 +                    )
-+
-+        data = mat.get("data")
-+        if data is not None:
-+            n0 = bins_dims[0]
-+            n1 = bins_dims[1] if len(bins_dims) > 1 else 1
-+            if not isinstance(data, list) or len(data) != n1:
-+                raise ValueError(
-+                    f"Surface entry #{idx} data outer dim mismatch: expected {n1}, "
-+                    f"got {len(data) if isinstance(data, list) else type(data).__name__}."
-+                )
-+            for row in data:
-+                if not isinstance(row, list) or len(row) != n0:
++                if positive_bins == 0:
 +                    raise ValueError(
-+                        f"Surface entry #{idx} data inner dim mismatch: expected {n0}."
++                        f"Silicon approach surface entry #{idx} (vol={vol_id}, "
++                        f"lay={lay_id}, app={approach}) has zero positive material bins "
++                        f"(all vacuum/zero thickness)."
 +                    )
++                silicon_z_positions.append((z_f, idx, gid))
++
++        if sensitive != 0 and positive_bins > 0:
++            positive_sensitive_count += 1
++            if not allow_sensitive_material:
++                raise ValueError(
++                    f"Surface entry #{idx} (vol={vol_id}|lay={lay_id}|sen={sensitive}) "
++                    f"carries non-zero material ({positive_bins} positive bins) on a "
++                    f"sensitive!=0 GID (risks cross-geometry passive-on-silicon-wafer "
++                    f"collision such as vol=26/28|lay=2|sen=1 in FASERNU-05; pass "
++                    f"--allow-sensitive-material only for dedicated studies)."
++                )
++
++    silicon_z_positions.sort(key=lambda item: item[0])
++    for (z_a, idx_a, gid_a), (z_b, idx_b, gid_b) in zip(
++        silicon_z_positions, silicon_z_positions[1:]
++    ):
++        if abs(z_b - z_a) <= _MIN_SILICON_Z_SEPARATION_MM:
++            raise ValueError(
++                f"Ambiguous silicon approach==1 z_F separation ({abs(z_b - z_a):.3f} mm "
++                f"<= {_MIN_SILICON_Z_SEPARATION_MM} mm) between entry #{idx_a} "
++                f"(vol={gid_a[0]}|lay={gid_a[2]}, z_F={z_a:.3f} mm) and entry #{idx_b} "
++                f"(vol={gid_b[0]}|lay={gid_b[2]}, z_F={z_b:.3f} mm)."
++            )
 +
 +    for idx, entry in enumerate(volume_entries):
 +        if not isinstance(entry, dict):
 +            raise ValueError(f"Volume entry #{idx} is not an object.")
++        vgid = _extract_gid(entry, "Volume", idx)
++        if vgid in seen_volume_gids:
++            raise ValueError(
++                f"Duplicate volume GeometryIdentifier vol={vgid[0]}|bnd={vgid[1]}|"
++                f"lay={vgid[2]}|app={vgid[3]}|sen={vgid[4]} at Volume entry #{idx}."
++            )
++        seen_volume_gids.add(vgid)
 +        val = entry.get("value")
 +        if isinstance(val, dict):
 +            if "transform" in val and val["transform"] is not None:
@@ -641,6 +839,8 @@ index 00000000..6a77b7a1
 +        "frame": detected_frame,
 +        "num_surfaces": len(entries),
 +        "num_silicon_approach": silicon_approach_count,
++        "num_positive_sensitive": positive_sensitive_count,
++        "total_positive_bins": total_positive_bins,
 +        "num_volumes": len(volume_entries),
 +        "size_bytes": path.stat().st_size,
 +        "is_gzip": is_gzip_file(path),
@@ -661,6 +861,7 @@ index 00000000..6a77b7a1
 +        expected_frame=args.frame,
 +        allow_volumes=args.allow_volumes,
 +        silicon_volumes=_parse_silicon_volumes(args.silicon_volumes),
++        allow_sensitive_material=args.allow_sensitive_material,
 +    )
 +    if args.expected_sha256 and info["sha256"].lower() != args.expected_sha256.lower():
 +        raise ValueError(
@@ -698,7 +899,11 @@ index 00000000..6a77b7a1
 +
 +    si_vols = _parse_silicon_volumes(args.silicon_volumes)
 +    in_info = inspect_material_map(
-+        in_path, expected_frame="unrotated", allow_volumes=False, silicon_volumes=si_vols
++        in_path,
++        expected_frame="unrotated",
++        allow_volumes=False,
++        silicon_volumes=si_vols,
++        allow_sensitive_material=args.allow_sensitive_material,
 +    )
 +    payload = load_json_payload(in_path)
 +
@@ -729,7 +934,11 @@ index 00000000..6a77b7a1
 +            tmp_path.write_text(serialized, encoding="utf-8")
 +
 +        out_info = inspect_material_map(
-+            tmp_path, expected_frame="rotated", allow_volumes=False, silicon_volumes=si_vols
++            tmp_path,
++            expected_frame="rotated",
++            allow_volumes=False,
++            silicon_volumes=si_vols,
++            allow_sensitive_material=args.allow_sensitive_material,
 +        )
 +        if args.expected_sha256 and out_info["sha256"].lower() != args.expected_sha256.lower():
 +            raise ValueError(
@@ -786,6 +995,11 @@ index 00000000..6a77b7a1
 +        action="store_true",
 +        help="Allow non-empty Volumes.entries when validating an unrotated map.",
 +    )
++    p_val.add_argument(
++        "--allow-sensitive-material",
++        action="store_true",
++        help="Allow non-zero material slabs on sensitive!=0 GIDs (default: reject).",
++    )
 +    p_val.add_argument("--json", action="store_true")
 +    p_val.set_defaults(func=_cmd_validate)
 +
@@ -801,6 +1015,11 @@ index 00000000..6a77b7a1
 +        "--silicon-volumes",
 +        default=None,
 +        help="Optional comma-separated silicon station volume IDs for centering checks.",
++    )
++    p_rot.add_argument(
++        "--allow-sensitive-material",
++        action="store_true",
++        help="Allow non-zero material slabs on sensitive!=0 GIDs when rotating.",
 +    )
 +    p_rot.add_argument("--json", action="store_true")
 +    p_rot.set_defaults(func=_cmd_rotate)
@@ -2396,16 +2615,17 @@ index 00000000..964e5872
 +    unittest.main()
 diff --git a/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py b/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py
 new file mode 100755
-index 00000000..bfb32c3c
+index 00000000..f5419476
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,633 @@
 +#!/usr/bin/env python3
 +# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +"""Unit tests for scripts/validate_or_rotate_material_map.py."""
 +
 +from __future__ import annotations
 +
++import copy
 +import gzip
 +import importlib.util
 +import json
@@ -2426,6 +2646,7 @@ index 00000000..bfb32c3c
 +_CVMFS_ALMA9_MAP = Path(
 +    "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
 +)
++_SILICON_MAT_VEC = [93.7, 465.2, 28.0855, 14.0, 0.083]
 +
 +
 +def _make_surface_entry(
@@ -2437,11 +2658,23 @@ index 00000000..bfb32c3c
 +    axes: tuple[str, str] = ("binX", "binY"),
 +    bins: tuple[int, int] = (10, 10),
 +    value_transform: dict | None = None,
++    sensitive: int = 0,
++    vacuum: bool = False,
 +) -> dict:
 +    trf = {"translation": translation}
 +    if rotation is not None:
 +        trf["rotation"] = rotation
 +    n0, n1 = bins
++    if vacuum:
++        data = [
++            [{"material": None, "thickness": 0.0} for _ in range(n0)]
++            for _ in range(n1)
++        ]
++    else:
++        data = [
++            [{"material": list(_SILICON_MAT_VEC), "thickness": 0.1 * (r + c + 1)} for c in range(n0)]
++            for r in range(n1)
++        ]
 +    val: dict = {
 +        "material": {
 +            "binUtility": {
@@ -2451,20 +2684,20 @@ index 00000000..bfb32c3c
 +                ],
 +                "transform": trf,
 +            },
-+            "data": [
-+                [{"thickness": 0.1 * (r + c + 1)} for c in range(n0)]
-+                for r in range(n1)
-+            ],
++            "data": data,
 +        }
 +    }
 +    if value_transform is not None:
 +        val["transform"] = value_transform
-+    return {
++    entry = {
 +        "volume": volume,
 +        "layer": layer,
 +        "approach": approach,
 +        "value": val,
 +    }
++    if sensitive != 0:
++        entry["sensitive"] = sensitive
++    return entry
 +
 +
 +def _make_payload(
@@ -2689,13 +2922,332 @@ index 00000000..bfb32c3c
 +            with self.assertRaisesRegex(ValueError, "at most 2 dimensions"):
 +                _MOD.inspect_material_map(three_d)
 +
++    def test_r4_reject_zeroed_silicon_and_sensitive_material_counterexamples(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++
++            # Negative 1 (R4): zeroed silicon approach==1 plane (positive_bins == 0).
++            zero_si_payload = _make_payload()
++            zero_si_payload["Surfaces"]["entries"][0] = _make_surface_entry(
++                25, 2, 1, [0.0, 0.0, 9.3575], bins=(10, 10), vacuum=True
++            )
++            zero_si_path = self._write_json(tmp, "neg_zero_silicon.json", zero_si_payload)
++            with self.assertRaisesRegex(ValueError, "zero positive material bins"):
++                _MOD.inspect_material_map(zero_si_path)
++            self.assertEqual(_MOD.main(["validate", str(zero_si_path)]), 1)
++
++            # Negative 2 (R4): non-zero passive-on-wafer vol=26|lay=2|sen=1 entry.
++            sens_payload = _make_payload()
++            sens_payload["Surfaces"]["entries"].append(
++                _make_surface_entry(
++                    26, 2, 0, [0.0, 0.0, 137.4],
++                    axes=("binPhi", "binR"), bins=(1, 30), sensitive=1, vacuum=False,
++                )
++            )
++            sens_path = self._write_json(tmp, "neg_sensitive_wafer.json", sens_payload)
++            with self.assertRaisesRegex(ValueError, "sensitive!=0"):
++                _MOD.inspect_material_map(sens_path)
++            self.assertEqual(_MOD.main(["validate", str(sens_path)]), 1)
++            # Explicit opt-in --allow-sensitive-material allows dedicated studies.
++            opt_in_info = _MOD.inspect_material_map(sens_path, allow_sensitive_material=True)
++            self.assertEqual(opt_in_info["num_positive_sensitive"], 1)
++            self.assertEqual(
++                _MOD.main(["validate", "--allow-sensitive-material", str(sens_path)]), 0
++            )
++
++            # Negative 3 (R4): combined reviewer negative.json (both defects together).
++            combined_payload = copy.deepcopy(zero_si_payload)
++            combined_payload["Surfaces"]["entries"].append(
++                _make_surface_entry(
++                    26, 2, 0, [0.0, 0.0, 137.4],
++                    axes=("binPhi", "binR"), bins=(1, 30), sensitive=1, vacuum=False,
++                )
++            )
++            combined_path = self._write_json(tmp, "negative_combined.json", combined_payload)
++            self.assertEqual(_MOD.main(["validate", str(combined_path)]), 1)
++
++            # Vacuum sensitive=1 entry (as in production material-maps-alma9.json) is VALID.
++            vac_sens_payload = _make_payload()
++            vac_sens_payload["Surfaces"]["entries"].append(
++                _make_surface_entry(
++                    26, 2, 0, [0.0, 0.0, 137.4],
++                    axes=("binPhi", "binR"), bins=(1, 30), sensitive=1, vacuum=True,
++                )
++            )
++            vac_sens_path = self._write_json(tmp, "valid_vac_sensitive.json", vac_sens_payload)
++            vac_info = _MOD.inspect_material_map(vac_sens_path)
++            self.assertEqual(vac_info["num_positive_sensitive"], 0)
++            self.assertEqual(_MOD.main(["validate", str(vac_sens_path)]), 0)
++
++    def test_r4_reject_duplicate_gid_bad_cells_and_ambiguous_silicon_z(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++
++            # Duplicate surface GID entry.
++            dup_gid_payload = _make_payload()
++            dup_gid_payload["Surfaces"]["entries"].append(
++                copy.deepcopy(dup_gid_payload["Surfaces"]["entries"][0])
++            )
++            dup_gid = self._write_json(tmp, "dup_gid.json", dup_gid_payload)
++            with self.assertRaisesRegex(ValueError, "Duplicate surface GeometryIdentifier"):
++                _MOD.inspect_material_map(dup_gid)
++            self.assertEqual(_MOD.main(["validate", str(dup_gid)]), 1)
++
++            # Duplicate JSON object key.
++            dup_key_path = tmp / "dup_key.json"
++            dup_key_path.write_text('{"Surfaces": {"entries": []}, "Surfaces": {"entries": []}}', encoding="utf-8")
++            with self.assertRaisesRegex(ValueError, "Duplicate JSON object key"):
++                _MOD.inspect_material_map(dup_key_path)
++
++            # Negative thickness cell.
++            neg_t_payload = _make_payload()
++            neg_t_payload["Surfaces"]["entries"][0]["value"]["material"]["data"][0][0]["thickness"] = -0.5
++            neg_t = self._write_json(tmp, "neg_t.json", neg_t_payload)
++            with self.assertRaisesRegex(ValueError, "negative or non-finite thickness"):
++                _MOD.inspect_material_map(neg_t)
++
++            # Vacuum cell with positive thickness.
++            vac_pos_payload = _make_payload()
++            vac_pos_payload["Surfaces"]["entries"][0]["value"]["material"]["data"][0][0] = {
++                "material": None,
++                "thickness": 1.0,
++            }
++            vac_pos = self._write_json(tmp, "vac_pos.json", vac_pos_payload)
++            with self.assertRaisesRegex(ValueError, "vacuum .* positive thickness"):
++                _MOD.inspect_material_map(vac_pos)
++
++            # Wrong ACTS v32 material vector length (expected 5-float list).
++            bad_vec_payload = _make_payload()
++            bad_vec_payload["Surfaces"]["entries"][0]["value"]["material"]["data"][0][0]["material"] = [93.7, 465.2]
++            bad_vec = self._write_json(tmp, "bad_vec.json", bad_vec_payload)
++            with self.assertRaisesRegex(ValueError, "5-float list"):
++                _MOD.inspect_material_map(bad_vec)
++
++            # Non-positive X0/L0/molarRho on positive thickness.
++            zero_x0_payload = _make_payload()
++            zero_x0_payload["Surfaces"]["entries"][0]["value"]["material"]["data"][0][0]["material"] = [
++                0.0, 465.2, 28.0855, 14.0, 0.083
++            ]
++            zero_x0 = self._write_json(tmp, "zero_x0.json", zero_x0_payload)
++            with self.assertRaisesRegex(ValueError, "non-positive"):
++                _MOD.inspect_material_map(zero_x0)
++
++            # Ambiguous silicon approach==1 z_F spacing (|dz| <= 5.0 mm).
++            close_z_payload = _make_payload()
++            close_z_payload["Surfaces"]["entries"].append(
++                _make_surface_entry(25, 4, 1, [0.0, 0.0, 12.0], bins=(10, 10))
++            )
++            close_z = self._write_json(tmp, "close_z.json", close_z_payload)
++            with self.assertRaisesRegex(ValueError, "Ambiguous silicon approach==1 z_F"):
++                _MOD.inspect_material_map(close_z)
++
++    def test_acts_v32_homogeneous_surface_material_and_ar_z_checks(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++
++            def _make_homog_entry(
++                volume: int,
++                layer: int,
++                approach: int,
++                mat_obj: dict,
++                sensitive: int = 0,
++            ) -> dict:
++                entry: dict = {
++                    "volume": volume,
++                    "layer": layer,
++                    "approach": approach,
++                    "value": {"material": mat_obj},
++                }
++                if sensitive != 0:
++                    entry["sensitive"] = sensitive
++                return entry
++
++            # 1) Valid ACTS v32 HomogeneousSurfaceMaterial: {"type": "homogeneous", "mappingType": "Default", "data": [[slab]]}.
++            valid_homog_payload = _make_payload()
++            valid_homog_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    12,
++                    2,
++                    0,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "data": [[{"material": list(_SILICON_MAT_VEC), "thickness": 0.5}]],
++                    },
++                )
++            )
++            # Also allow proto material with data omitted / None.
++            valid_homog_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(13, 2, 0, {"type": "proto", "mappingType": "Default"})
++            )
++            valid_homog = self._write_json(tmp, "valid_homog.json", valid_homog_payload)
++            info = _MOD.inspect_material_map(valid_homog, expected_frame="unrotated")
++            self.assertEqual(info["num_surfaces"], 4)
++            self.assertEqual(info["total_positive_bins"], 105)
++            self.assertEqual(_MOD.main(["validate", str(valid_homog)]), 0)
++
++            # Homogeneous silicon approach==1 plane counted & positive_bins > 0 enforced when silicon_volumes set.
++            si_homog_payload = _make_payload()
++            si_homog_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    25,
++                    4,
++                    1,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "data": [[{"material": list(_SILICON_MAT_VEC), "thickness": 0.3}]],
++                    },
++                )
++            )
++            si_homog = self._write_json(tmp, "si_homog.json", si_homog_payload)
++            si_info = _MOD.inspect_material_map(si_homog, silicon_volumes={25})
++            self.assertEqual(si_info["num_silicon_approach"], 2)
++
++            zero_si_homog_payload = _make_payload()
++            zero_si_homog_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    25,
++                    4,
++                    1,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "data": [[{"material": None, "thickness": 0.0}]],
++                    },
++                )
++            )
++            zero_si_homog = self._write_json(tmp, "zero_si_homog.json", zero_si_homog_payload)
++            with self.assertRaisesRegex(ValueError, "zero positive material bins"):
++                _MOD.inspect_material_map(zero_si_homog, silicon_volumes={25})
++
++            # 2) Reject flat dict without ACTS v32 1x1 "data" matrix, and non-1x1 "data".
++            flat_payload = _make_payload()
++            flat_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    12,
++                    2,
++                    0,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "material": list(_SILICON_MAT_VEC),
++                        "thickness": 0.5,
++                    },
++                )
++            )
++            flat_path = self._write_json(tmp, "homog_flat_invalid.json", flat_payload)
++            with self.assertRaisesRegex(ValueError, "missing 1x1 'data' matrix"):
++                _MOD.inspect_material_map(flat_path)
++
++            bad_shape_payload = _make_payload()
++            bad_shape_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    12,
++                    2,
++                    0,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "data": [{"material": list(_SILICON_MAT_VEC), "thickness": 0.5}],
++                    },
++                )
++            )
++            bad_shape_path = self._write_json(tmp, "homog_bad_shape.json", bad_shape_payload)
++            with self.assertRaisesRegex(ValueError, "1x1 nested list"):
++                _MOD.inspect_material_map(bad_shape_path)
++
++            # 3) Reject bad homogeneous slab cells: vacuum with positive thickness,
++            # negative thickness, and zero Ar or Z.
++            bad_cells = [
++                ("vac_pos", {"material": None, "thickness": 1.0}, "vacuum .* positive thickness"),
++                ("neg_t", {"material": list(_SILICON_MAT_VEC), "thickness": -0.2}, "negative or non-finite thickness"),
++                ("zero_ar", {"material": [93.7, 465.2, 0.0, 14.0, 0.083], "thickness": 0.5}, "non-positive"),
++                ("zero_z", {"material": [93.7, 465.2, 28.0855, 0.0, 0.083], "thickness": 0.5}, "non-positive"),
++            ]
++            for tag, slab, pattern in bad_cells:
++                bad_payload = _make_payload()
++                bad_payload["Surfaces"]["entries"].append(
++                    _make_homog_entry(
++                        12,
++                        2,
++                        0,
++                        {"type": "homogeneous", "mappingType": "Default", "data": [[slab]]},
++                    )
++                )
++                bad_path = self._write_json(tmp, f"homog_{tag}.json", bad_payload)
++                with self.assertRaisesRegex(ValueError, pattern):
++                    _MOD.inspect_material_map(bad_path)
++                self.assertEqual(_MOD.main(["validate", str(bad_path)]), 1)
++
++            # 4) Reject positive homogeneous slab on sensitive != 0 unless --allow-sensitive-material.
++            sens_homog_payload = _make_payload()
++            sens_homog_payload["Surfaces"]["entries"].append(
++                _make_homog_entry(
++                    26,
++                    2,
++                    0,
++                    {
++                        "type": "homogeneous",
++                        "mappingType": "Default",
++                        "data": [[{"material": list(_SILICON_MAT_VEC), "thickness": 0.5}]],
++                    },
++                    sensitive=1,
++                )
++            )
++            sens_homog = self._write_json(tmp, "homog_sensitive.json", sens_homog_payload)
++            with self.assertRaisesRegex(ValueError, "sensitive!=0"):
++                _MOD.inspect_material_map(sens_homog)
++            self.assertEqual(_MOD.main(["validate", str(sens_homog)]), 1)
++            self.assertEqual(
++                _MOD.main(["validate", "--allow-sensitive-material", str(sens_homog)]), 0
++            )
++
 +    def test_cvmfs_production_material_map_if_available(self) -> None:
 +        if not _CVMFS_ALMA9_MAP.is_file():
 +            self.skipTest("CVMFS material-maps-alma9.json not mounted")
 +        info = _MOD.inspect_material_map(_CVMFS_ALMA9_MAP, expected_frame="unrotated")
 +        self.assertEqual(info["frame"], "unrotated")
 +        self.assertEqual(info["num_silicon_approach"], 12)
-+        self.assertEqual(info["num_volumes"], 0)
++        self.assertEqual(info["num_positive_sensitive"], 0)
++        self.assertEqual(_MOD.main(["validate", str(_CVMFS_ALMA9_MAP)]), 0)
++
++        # Also test both R4 negative counterexamples directly cloned from real CVMFS map!
++        base_map = json.loads(_CVMFS_ALMA9_MAP.read_text(encoding="utf-8"))
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            # 1) Zeroed Station 1 layer 2 approach==1 (vol=25|lay=2|app=1).
++            neg_zero = copy.deepcopy(base_map)
++            for entry in neg_zero["Surfaces"]["entries"]:
++                if (
++                    entry.get("volume") == 25
++                    and entry.get("layer") == 2
++                    and entry.get("approach") == 1
++                ):
++                    for row in entry["value"]["material"]["data"]:
++                        for cell in row:
++                            cell["material"] = None
++                            cell["thickness"] = 0.0
++            p_zero = self._write_json(tmp, "cvmfs_neg_zero_st1_l2.json", neg_zero)
++            self.assertEqual(_MOD.main(["validate", str(p_zero)]), 1)
++
++            # 2) Non-zero passive-on-wafer vol=26|lay=2|sen=1.
++            neg_wafer = copy.deepcopy(base_map)
++            for entry in neg_wafer["Surfaces"]["entries"]:
++                if (
++                    entry.get("volume") == 26
++                    and entry.get("layer") == 2
++                    and entry.get("sensitive") == 1
++                ):
++                    for row in entry["value"]["material"]["data"]:
++                        for cell in row:
++                            cell["material"] = list(_SILICON_MAT_VEC)
++                            cell["thickness"] = 1.0
++            p_wafer = self._write_json(tmp, "cvmfs_neg_vol26_sen1.json", neg_wafer)
++            self.assertEqual(_MOD.main(["validate", str(p_wafer)]), 1)
++            self.assertEqual(
++                _MOD.main(["validate", "--allow-sensitive-material", str(p_wafer)]), 0
++            )
 +
 +
 +if __name__ == "__main__":

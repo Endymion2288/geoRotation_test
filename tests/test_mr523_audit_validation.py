@@ -22,6 +22,7 @@ and `master_remediation_blueprint.md` against REAL archived Phase F data and log
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -418,8 +419,12 @@ class TestMr523AuditValidation(unittest.TestCase):
                 mock.patch.object(prep, "VAL_RUNS_ROOT", td_p / "runs"),
                 mock.patch.object(prep, "AFS_SUBMIT_ROOT", td_p / "condor"),
             ):
-                # Part 1: 16 arms x 12 shards = 192 tasks
-                with mock.patch.object(sys, "argv", ["prepare_phase_f.py", "--run-id", "p1", "--suite", "v2_part1", "--dry-run"]):
+                # Part 1: 16 arms x 12 shards = 192 tasks (legacy dry-run uses --allow-unverified-baseline)
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "p1", "--suite", "v2_part1", "--dry-run", "--allow-unverified-baseline"],
+                ):
                     self.assertEqual(prep.main(), 0)
                 m1 = json.loads((td_p / "runs" / "p1" / "manifest.json").read_text())
                 self.assertEqual(m1["n_total_tasks"], 192)
@@ -427,24 +432,52 @@ class TestMr523AuditValidation(unittest.TestCase):
                 self.assertEqual(Path(m1["worker_sh"]).resolve(), (SCRIPTS_DIR / "worker_phase_f.sh").resolve())
 
                 # Part 2: 8 arms x 31 shards = 248 tasks
-                with mock.patch.object(sys, "argv", ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--dry-run"]):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--dry-run", "--allow-unverified-baseline"],
+                ):
                     self.assertEqual(prep.main(), 0)
                 m2 = json.loads((td_p / "runs" / "p2" / "manifest.json").read_text())
                 self.assertEqual(m2["n_total_tasks"], 248)
                 self.assertEqual(m2["arms"], ["B0", "B0_prereq", "B1", "B4", "B5", "B6", "B7", "B8"])
 
                 # --only-missing MUST NOT skip a shard that is missing log_summary.json!
-                shard_dir = td_p / "runs" / "p2" / "shards" / "B0" / "p1_3st_100047_s0"
+                first_shard = cfg.build_pilot_shards()[0]
+                shard_dir = td_p / "runs" / "p2" / "shards" / "B0" / first_shard["shard_tag"]
                 shard_dir.mkdir(parents=True, exist_ok=True)
-                (shard_dir / "summary.json").write_text(json.dumps({"status": "ok"}))
+                (shard_dir / "summary.json").write_text(
+                    json.dumps({
+                        "status": "ok",
+                        "git_sha": cfg.ARM_SPECS["B0"]["expected_git_sha"],
+                        "arm": "B0",
+                        "shard_tag": first_shard["shard_tag"],
+                        "input_file": first_shard["input_file"],
+                        "skip": first_shard["skip"],
+                        "nevents_requested": first_shard["nevents"],
+                        "mode": first_shard["mode"],
+                        "rotated": False,
+                        "mrd_enabled": False,
+                        "mrd_switches": {},
+                        "ablation_switches": {},
+                    })
+                )
                 (shard_dir / "shard.npz").write_bytes(b"NPZ")
-                with mock.patch.object(sys, "argv", ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--only-missing", "--dry-run"]):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--only-missing", "--dry-run", "--allow-unverified-baseline"],
+                ):
                     self.assertEqual(prep.main(), 0)
                 m2_miss = json.loads((td_p / "runs" / "p2" / "manifest.json").read_text())
                 self.assertEqual(m2_miss["skipped_ok"], 0)
-                # Once log_summary.json is present and non-empty, --only-missing skips that 1 shard
-                (shard_dir / "log_summary.json").write_text(json.dumps({"any_log_missing": False}))
-                with mock.patch.object(sys, "argv", ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--only-missing", "--dry-run"]):
+                # Once log_summary.json is present and non-empty (with matching provenance), --only-missing skips that 1 shard
+                (shard_dir / "log_summary.json").write_text(json.dumps({"any_log_missing": False, "any_log_empty": False}))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "p2", "--suite", "v2_part2", "--only-missing", "--dry-run", "--allow-unverified-baseline"],
+                ):
                     self.assertEqual(prep.main(), 0)
                 m2_ok = json.loads((td_p / "runs" / "p2" / "manifest.json").read_text())
                 self.assertEqual(m2_ok["skipped_ok"], 1)
@@ -784,7 +817,18 @@ class TestMr523AuditValidation(unittest.TestCase):
                         "shard_tag": "p4_ov_008749_b00",
                         "n_events": 4,
                         "timing": {"wall_s": 5.0, "user_s": 4.0, "sys_s": 0.5, "max_rss_mb": 400.0},
-                        "log_stats": {"log_missing": False, "n_errors": 0, "n_fatals": 0, "n_warnings": 0, "n_refit_fallback": 0, "n_layer_overlap": 0},
+                        "log_stats": {
+                            "log_missing": False,
+                            "log_empty": False,
+                            "terminal_ok": True,
+                            "n_errors": 0,
+                            "n_fatals": 0,
+                            "n_warnings": 0,
+                            "n_refit_fallback": 0,
+                            "n_layer_overlap": 0,
+                            "refit_succeeded": 4,
+                            "refit_closure_ok": True,
+                        },
                         "overlay_stats": {
                             "n_events": 4,
                             "global_c2r": {"den": 4, "num": 3 if idx_a % 2 == 0 else 4, "eff_pct": 75.0},
@@ -904,7 +948,8 @@ class TestMr523AuditValidation(unittest.TestCase):
 
         # Check common_env.sh subshell cleanup & build_*.sh stale summary removal
         self.assertIn(") || _rc=$?", (SCRIPTS_DIR / "common_env.sh").read_text())
-        self.assertIn('"${SUMMARY_JSON}"', (SCRIPTS_DIR / "build_one_baseline.sh").read_text().splitlines()[16])
+        b1_rm_lines = [ln for ln in (SCRIPTS_DIR / "build_one_baseline.sh").read_text().splitlines() if "rm -f" in ln]
+        self.assertTrue(any('"${SUMMARY_JSON}"' in ln for ln in b1_rm_lines))
         self.assertIn('"${SUMMARY_JSON}"', (SCRIPTS_DIR / "build_overlay_branch.sh").read_text().splitlines()[17])
 
         # Mock CKF2Cfg + TrackSeed + KalmanFitterTool1 matching real CKF2Config.py semantics
@@ -1102,6 +1147,1392 @@ class TestMr523AuditValidation(unittest.TestCase):
         rt_nan_vp = ext.verify_roundtrip(a, b, expect_poca=True)
         self.assertFalse(rt_nan_vp["roundtrip_pass"])
         self.assertIn("zero_comparable_poca_momenta", rt_nan_vp["failure_reasons"])
+
+    # ------------------------------------------------------------------
+    # 13. R7 Counterexample 1 & 2: Deleting B4 roundtrips OR deleting
+    #     pairwise_comparisons MUST fail evaluate_strict_gates AND CLI!
+    # ------------------------------------------------------------------
+    def test_r7_deleted_b4_roundtrips_and_deleted_pairwise_fail_strict_gates(self) -> None:
+        import copy
+        import json
+
+        pilot_shards = cfg.build_pilot_shards()
+        rt_shards = [s for s in pilot_shards if s.get("run_roundtrip")]
+        self.assertEqual(len(rt_shards), 5)
+
+        def _make_passing_part2_summary() -> dict[str, object]:
+            arms_out: dict[str, object] = {}
+            for arm in cfg.PHASE_F_V2_ARMS:
+                rt_checks = []
+                if cfg.is_rotatable_roundtrip_arm(arm):
+                    for s in rt_shards:
+                        is_poca = bool(s.get("expect_poca_roundtrip"))
+                        rt_checks.append({
+                            "shard_tag": s["shard_tag"],
+                            "group": s["group"],
+                            "mode": s["mode"],
+                            "roundtrip_category": "mc_poca" if is_poca else "real_data_extrap_only",
+                            "roundtrip": {
+                                "roundtrip_pass": True,
+                                "roundtrip_category": "mc_poca" if is_poca else "real_data_extrap_only",
+                                "poca_applicable": is_poca,
+                                "n_valid_poca_common": 5 if is_poca else 0,
+                                "n_real_cov_branches": 0,
+                                "n_compared_cov": 0,
+                                "cov_status": "not_in_ntuple",
+                                "failure_reasons": [],
+                            },
+                        })
+                arms_out[arm] = {
+                    "n_shards_ok": len(pilot_shards),
+                    "loaded_shard_tags": sorted(s["shard_tag"] for s in pilot_shards),
+                    "shard_specs_observed": {
+                        s["shard_tag"]: {
+                            "arm": arm,
+                            "shard_tag": s["shard_tag"],
+                            "input_file": s["input_file"],
+                            "skip": s["skip"],
+                            "nevents_requested": s["nevents"],
+                            "mode": s["mode"],
+                            "group": s["group"],
+                            "has_fwd": s["mode"] != "overlay",
+                            "has_bwd": bool(s.get("run_bwd", False)),
+                            "has_merge": bool(s.get("run_merge", False)),
+                        }
+                        for s in pilot_shards
+                    },
+                    "n_failed_or_incomplete_shards": 0,
+                    "n_missing_log_summary": 0,
+                    "n_missing_logs": 0,
+                    "n_empty_logs": 0,
+                    "n_terminal_failures": 0,
+                    "n_refit_closure_failures": 0,
+                    "n_refit_closure_missing": 0 if cfg.ARM_SPECS[arm]["refit_counters_supported"] else len(pilot_shards),
+                    "total_branch_length_mismatches": 0,
+                    "mc_3st_muons": {"n_events": 5000, "fid_eff_pct": 95.0, "qmis_pct": 0.5, "qmis_n": 4000, "n_duplicate_shard_events": 0},
+                    "mc_3st_muons_bwd": {"n_events": 5000},
+                    "mc_4st_muons": {"n_events": 2000, "fid_eff_pct": 92.0, "qmis_pct": 0.3, "qmis_n": 1800, "n_duplicate_shard_events": 0},
+                    "mc_4st_muons_bwd": {"n_events": 2000},
+                    "mc_4st_muons_merge": {"n_events": 2000},
+                    "mc_3st_dark_photon": {"n_events": 8000, "fid_eff_pct": 76.0, "qmis_pct": 1.0, "qmis_n": 6000, "n_duplicate_shard_events": 0},
+                    "mc_3st_dark_photon_bwd": {"n_events": 8000},
+                    "mc_3st_hadronic_p5": {"n_events": 400, "fid_eff_pct": 80.0, "qmis_pct": 1.0, "qmis_n": 300, "n_duplicate_shard_events": 0},
+                    "mc_3st_hadronic_p5_bwd": {"n_events": 400},
+                    "overlay": {"n_events": 110875},
+                    "real_data": [
+                        {"shard_tag": "p5_data_015849_4st", "n_events": 500, "n_tracks_fwd": 82, "n_tracks_merge": 77},
+                        {"shard_tag": "p5_data_020012_fasernu05", "n_events": 500, "n_tracks_fwd": 90, "n_tracks_merge": None},
+                        {"shard_tag": "p5_data_022404_fasernu05", "n_events": 500, "n_tracks_fwd": 85, "n_tracks_merge": None},
+                    ],
+                    "roundtrip_checks": rt_checks,
+                }
+            pw: dict[str, object] = {}
+            arm_set = set(cfg.PHASE_F_V2_ARMS)
+            all_pw_subgroups = (
+                "mc_3st_muons",
+                "mc_3st_muons_bwd",
+                "mc_4st_muons",
+                "mc_4st_muons_bwd",
+                "mc_4st_muons_merge",
+                "mc_3st_dark_photon",
+                "mc_3st_dark_photon_bwd",
+                "mc_3st_hadronic_p5",
+                "mc_3st_hadronic_p5_bwd",
+                "overlay",
+                "real_data",
+                "real_data_fasernu04",
+                "real_data_fasernu04_fwd",
+                "real_data_fasernu05",
+            )
+            for t_arm, r_arm, desc in agg.COMPARISON_PAIRS:
+                if t_arm in arm_set and r_arm in arm_set:
+                    pw[f"{t_arm}_vs_{r_arm}"] = {
+                        "description": desc,
+                        **{gk: {"zero_drift_pass": True} for gk in all_pw_subgroups},
+                    }
+            return {
+                "suite": "v2_part2",
+                "expected_arms": list(cfg.PHASE_F_V2_ARMS),
+                "expected_shards_per_arm": len(pilot_shards),
+                "arms": arms_out,
+                "pairwise_comparisons": pw,
+            }
+
+        base_summary = _make_passing_part2_summary()
+        self.assertEqual(agg.evaluate_strict_gates(base_summary), [])
+
+        # Counterexample 1: Deleting all 5 B4 roundtrips -> MUST FAIL!
+        mut_rt = copy.deepcopy(base_summary)
+        mut_rt["arms"]["B4"]["roundtrip_checks"] = []
+        v_rt = agg.evaluate_strict_gates(mut_rt)
+        self.assertEqual(len([v for v in v_rt if v.startswith("missing_roundtrip:B4:")]), 5)
+
+        # Counterexample 2: Deleting pairwise_comparisons -> MUST FAIL!
+        mut_pw = copy.deepcopy(base_summary)
+        mut_pw["pairwise_comparisons"] = {}
+        v_pw = agg.evaluate_strict_gates(mut_pw)
+        self.assertIn("missing_pairwise_comparisons", v_pw)
+        self.assertIn("missing_pairwise_comparison:B5_vs_B4", v_pw)
+        self.assertIn("missing_pairwise_comparison:B4_vs_B0_prereq", v_pw)
+
+        # Verify CLI also returns non-zero when a rotatable arm (B4) omits a required roundtrip shard!
+        with tempfile.TemporaryDirectory(prefix="test_mr523_rtcli_") as td:
+            run_dir = Path(td) / "rt_missing_run"
+            out_dir = Path(td) / "out"
+            rt_shard = rt_shards[0]  # p3_3st_110038_f00_s0
+            cfg.atomic_write_json(
+                run_dir / "manifest.json",
+                {
+                    "run_id": "rt_missing_run",
+                    "suite": "v2_part2",
+                    "arms": ["B4"],
+                    "n_shards_per_arm": 1,
+                    "shards": [
+                        {
+                            "shard_tag": rt_shard["shard_tag"],
+                            "group": rt_shard["group"],
+                            "mode": rt_shard["mode"],
+                            "dataset_id": rt_shard["dataset_id"],
+                            "input_file": rt_shard["input_file"],
+                            "skip": rt_shard["skip"],
+                            "nevents": rt_shard["nevents"],
+                            "run_bwd": False,
+                            "run_merge": False,
+                            "run_roundtrip": True,
+                            "expect_poca_roundtrip": True,
+                        }
+                    ],
+                },
+            )
+            self._write_minimal_mc_shard(
+                run_dir / "shards" / "B4" / rt_shard["shard_tag"],
+                arm="B4",
+                shard_tag=rt_shard["shard_tag"],
+                group=rt_shard["group"],
+                mode=rt_shard["mode"],
+            )
+            # Align input_file/skip/nevents so the ONLY failure is missing roundtrip!
+            sj_p = run_dir / "shards" / "B4" / rt_shard["shard_tag"] / "summary.json"
+            sj_d = json.loads(sj_p.read_text())
+            sj_d["input_file"] = rt_shard["input_file"]
+            sj_d["skip"] = rt_shard["skip"]
+            sj_d["nevents_requested"] = rt_shard["nevents"]
+            cfg.atomic_write_json(sj_p, sj_d)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir",
+                    str(run_dir),
+                    "--out-dir",
+                    str(out_dir),
+                    "--no-plots",
+                    "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Missing required roundtrip on B4 must fail CLI --strict-gates")
+            self.assertIn(f"missing_roundtrip:B4:{rt_shard['shard_tag']}", proc.stderr)
+
+        # Verify CLI returns non-zero when pairwise_comparisons is empty for a required pair (B4_vs_B0)
+        with tempfile.TemporaryDirectory(prefix="test_mr523_pwcli_") as td:
+            run_dir = Path(td) / "pw_missing_run"
+            out_dir = Path(td) / "out"
+            cfg.atomic_write_json(
+                run_dir / "manifest.json",
+                {"run_id": "pw_missing_run", "arms": ["B0", "B4"], "n_shards_per_arm": 1},
+            )
+            # B0 has P1 mc_3st shard; B4 has P3 mc_3st shard -> 0 overlapping groups -> pairwise_comparisons == {}
+            self._write_minimal_mc_shard(
+                run_dir / "shards" / "B0" / "s_p1", arm="B0", shard_tag="s_p1", group="P1", mode="mc_3st"
+            )
+            self._write_minimal_mc_shard(
+                run_dir / "shards" / "B4" / "s_p3", arm="B4", shard_tag="s_p3", group="P3", mode="mc_3st"
+            )
+            proc_pw = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir",
+                    str(run_dir),
+                    "--out-dir",
+                    str(out_dir),
+                    "--no-plots",
+                    "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_pw.returncode, 0, "Empty pairwise_comparisons for B0+B4 must fail CLI --strict-gates")
+            self.assertIn("missing_pairwise_comparisons", proc_pw.stderr)
+            self.assertIn("missing_pairwise_comparison:B4_vs_B0", proc_pw.stderr)
+
+    # ------------------------------------------------------------------
+    # 14. R7 Counterexample 3 & 4: Empty 0-byte log, missing terminal status,
+    #     exact B0_prereq total=85/selected=95 + closure mismatch ERROR,
+    #     and missing refit counters on refit_counters_supported=True arm!
+    # ------------------------------------------------------------------
+    def test_r7_empty_log_terminal_and_b0_prereq_refit_mismatch_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_r7log_") as td:
+            td_p = Path(td)
+            # Counterexample 3: Empty 0-byte log -> log_empty=True, log_missing=False, terminal_ok=False!
+            empty_log = td_p / "empty.log"
+            empty_log.write_bytes(b"")
+            p_empty = cfg.parse_reco_log(empty_log)
+            self.assertTrue(p_empty["log_empty"])
+            self.assertFalse(p_empty["log_missing"])
+            self.assertFalse(p_empty["terminal_ok"])
+            self.assertIsNone(p_empty["n_errors"])
+            self.assertIsNone(p_empty["refit_closure_ok"])
+
+            # Non-empty log without ApplicationMgr termination -> terminal_ok=False; with it -> terminal_ok=True
+            no_term = td_p / "no_term.log"
+            no_term.write_text("CKF2 INFO 10 events processed.\n")
+            self.assertFalse(cfg.parse_reco_log(no_term)["terminal_ok"])
+
+            with_term = td_p / "with_term.log"
+            with_term.write_text(
+                "CKF2 INFO 10 events processed.\n"
+                "ApplicationMgr INFO Application Manager Terminated successfully\n"
+            )
+            self.assertTrue(cfg.parse_reco_log(with_term)["terminal_ok"])
+
+            # Counterexample 4: Exact R7 B0_prereq log (s4=85, s5=95==selected, + mismatch ERROR)
+            # Old buggy s5 branch falsely returned refit_closure_ok=True!
+            bad_b0_log = td_p / "b0_prereq_bad.log"
+            bad_b0_log.write_text(
+                "CKF2 INFO 100 events processed.\n"
+                "CKF2 INFO 95 selected and re-fitted tracks.\n"
+                "CKF2 INFO Refit summary: not_attempted=5 succeeded=70 failed=10 fallback_ckf=8 no_output=2 total=85 selected=95\n"
+                "CKF2 ERROR refit counter closure mismatch: total=85 != selected=95\n"
+                "ApplicationMgr INFO Application Manager Terminated successfully\n"
+            )
+            p_bad = cfg.parse_reco_log(bad_b0_log)
+            self.assertFalse(p_bad["refit_closure_ok"])
+            self.assertEqual(p_bad["n_refit_mismatch_errors"], 1)
+
+            # Even WITHOUT the ERROR line, s4=85 != selected=95 MUST still return refit_closure_ok=False!
+            bad_b0_noerr = td_p / "b0_prereq_bad_noerr.log"
+            bad_b0_noerr.write_text(
+                "CKF2 INFO 95 selected and re-fitted tracks.\n"
+                "CKF2 INFO Refit summary: not_attempted=5 succeeded=70 failed=10 fallback_ckf=8 no_output=2 total=85 selected=95\n"
+                "ApplicationMgr INFO Application Manager Terminated successfully\n"
+            )
+            self.assertFalse(cfg.parse_reco_log(bad_b0_noerr)["refit_closure_ok"])
+
+            # End-to-end strict-gates CLI check for empty log + refit mismatch + missing refit counters on B4
+            run_dir = td_p / "run_empty_and_bad"
+            cfg.atomic_write_json(
+                run_dir / "manifest.json",
+                {"run_id": "run_empty_and_bad", "arms": ["B0_prereq", "B4"], "n_shards_per_arm": 1},
+            )
+            self._write_minimal_mc_shard(
+                run_dir / "shards" / "B0_prereq" / "s0",
+                arm="B0_prereq",
+                shard_tag="s0",
+                refit_closure_ok=p_bad["refit_closure_ok"],
+            )
+            # Inject empty log onto B4 shard AND missing refit counters
+            self._write_minimal_mc_shard(
+                run_dir / "shards" / "B4" / "s0",
+                arm="B4",
+                shard_tag="s0",
+                refit_closure_ok=None,
+            )
+            b4_sj = run_dir / "shards" / "B4" / "s0" / "summary.json"
+            b4_d = json.loads(b4_sj.read_text())
+            b4_d["log_stats"] = p_empty
+            cfg.atomic_write_json(b4_sj, b4_d)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir",
+                    str(run_dir),
+                    "--out-dir",
+                    str(td_p / "out"),
+                    "--no-plots",
+                    "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("refit_closure_fail:B0_prereq(1)", proc.stderr)
+            self.assertIn("empty_logs:B4(1)", proc.stderr)
+            self.assertIn("terminal_not_ok:B4(1)", proc.stderr)
+
+            # Check missing refit counters on refit_counters_supported=True (B4) vs False (B0)
+            s_miss_b4 = {
+                "arms": {
+                    "B4": {
+                        "n_shards_ok": 1,
+                        "n_failed_or_incomplete_shards": 0,
+                        "n_missing_log_summary": 0,
+                        "n_missing_logs": 0,
+                        "n_empty_logs": 0,
+                        "n_terminal_failures": 0,
+                        "n_refit_closure_failures": 0,
+                        "n_refit_closure_missing": 1,
+                    }
+                },
+                "pairwise_comparisons": {},
+            }
+            self.assertIn("missing_refit_counters:B4(1)", agg.evaluate_strict_gates(s_miss_b4))
+
+            s_miss_b0 = {
+                "arms": {
+                    "B0": {
+                        "n_shards_ok": 1,
+                        "n_failed_or_incomplete_shards": 0,
+                        "n_missing_log_summary": 0,
+                        "n_missing_logs": 0,
+                        "n_empty_logs": 0,
+                        "n_terminal_failures": 0,
+                        "n_refit_closure_failures": 0,
+                        "n_refit_closure_missing": 1,
+                    }
+                },
+                "pairwise_comparisons": {},
+            }
+            self.assertEqual(agg.evaluate_strict_gates(s_miss_b0), [])
+
+    # ------------------------------------------------------------------
+    # 15. R2 Counterexample 5: PreshowerRear substring MUST NOT match
+    #     as covariance (`n_real_cov_branches == 0`, `cov_status == "not_in_ntuple"`)
+    #     + separate mc_poca vs real_data_extrap_only roundtrip classification!
+    # ------------------------------------------------------------------
+    def test_r2_preshowerrear_not_matched_as_cov_and_roundtrip_categories(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_r2cov_") as td:
+            root_path = Path(td) / "pixelps.root"
+            with uproot.recreate(root_path) as rf:
+                rf["nt"] = {
+                    "run": np.array([20012, 20012], dtype=np.int32),
+                    "eventID": np.array([1, 2], dtype=np.int32),
+                    "eventTime": np.array([1700000001, 1700000002], dtype=np.int64),
+                    "eventTimeNSOffset": np.array([100, 200], dtype=np.int64),
+                    "BCID": np.array([10, 20], dtype=np.int32),
+                    "longTracks": np.array([1, 1], dtype=np.int32),
+                    "Track_p0": ak.Array([[50000.0], [60000.0]]),
+                    "Track_x0": ak.Array([[1.0], [2.0]]),
+                    "Track_y0": ak.Array([[1.0], [2.0]]),
+                    "Track_z0": ak.Array([[10.0], [10.0]]),
+                    "Track_px0": ak.Array([[10.0], [10.0]]),
+                    "Track_py0": ak.Array([[5.0], [5.0]]),
+                    "Track_pz0": ak.Array([[50000.0], [60000.0]]),
+                    "Track_charge": ak.Array([[1.0], [-1.0]]),
+                    "Track_Chi2": ak.Array([[10.0], [12.0]]),
+                    "Track_nDoF": ak.Array([[13.0], [13.0]]),
+                    "Track_r_atMaxRadius": ak.Array([[25.0], [30.0]]),
+                    "Track_X_atPreshowerRear": ak.Array([[11.0], [12.0]]),
+                    "Track_Y_atPreshowerRear": ak.Array([[-3.0], [-4.0]]),
+                    "Track_ThetaX_atPreshowerRear": ak.Array([[0.001], [0.002]]),
+                    "Track_ThetaY_atPreshowerRear": ak.Array([[-0.001], [-0.002]]),
+                }
+            arr, diag = ext._extract_mc_tree(root_path, skip_offset=0, nevents_requested=2, mode="real_data")
+            self.assertEqual(diag["cov_branches"], [])
+            self.assertEqual(diag["n_real_cov_branches"], 0)
+            self.assertEqual(diag["cov_status"], "not_in_ntuple")
+            self.assertFalse(any(k.startswith("trk_cov_") for k in arr))
+
+            rt_rd = ext.verify_roundtrip(arr, arr, mode="real_data", expect_poca=False)
+            self.assertTrue(rt_rd["roundtrip_pass"], f"Unexpected failures: {rt_rd['failure_reasons']}")
+            self.assertEqual(rt_rd["n_real_cov_branches"], 0)
+            self.assertEqual(rt_rd["n_compared_cov"], 0)
+            self.assertEqual(rt_rd["cov_status"], "not_in_ntuple")
+            self.assertEqual(rt_rd["roundtrip_category"], "real_data_extrap_only")
+            self.assertFalse(rt_rd["poca_applicable"])
+
+            a_mc, b_mc = self._make_synthetic_roundtrip_arrays(valid_poca=True, valid_extrap=True)
+            rt_mc = ext.verify_roundtrip(a_mc, b_mc, mode="mc_3st", expect_poca=True)
+            self.assertTrue(rt_mc["roundtrip_pass"])
+            self.assertEqual(rt_mc["roundtrip_category"], "mc_poca")
+            self.assertTrue(rt_mc["poca_applicable"])
+            self.assertEqual(rt_mc["cov_status"], "not_in_ntuple")
+
+            rt_sum = agg._summarize_roundtrips([
+                {"shard_tag": "p3_3st_110038_f00_s0", "mode": "mc_3st", "roundtrip": rt_mc},
+                {"shard_tag": "p5_data_020012_fasernu05", "mode": "real_data", "roundtrip": rt_rd},
+            ])
+            self.assertEqual(rt_sum["n_mc_poca"], 1)
+            self.assertEqual(rt_sum["n_real_data_extrap_only"], 1)
+            self.assertEqual(rt_sum["n_real_cov_branches"], 0)
+            self.assertEqual(rt_sum["cov_status"], "not_in_ntuple")
+
+    # ------------------------------------------------------------------
+    # 16. R8 Counterexample 6: prepare_phase_f.py fails closed on missing
+    #     build_manifest.json (sha_match=None) & mismatched SHA, AND
+    #     --only-missing rejects stale shards on changed git_sha / switches!
+    #     + v3_mrd individual MR D switch enforcement!
+    # ------------------------------------------------------------------
+    def test_r8_prepare_phase_f_fail_closed_provenance_and_mrd_switches(self) -> None:
+        import json
+        import types
+        from unittest import mock
+        import prepare_phase_f as prep
+        import run_phase_f_reco as wrap
+
+        with tempfile.TemporaryDirectory(prefix="test_mr523_r8_") as td:
+            td_p = Path(td)
+            install_dir = td_p / "fake_install"
+            install_dir.mkdir(parents=True)
+            setup_sh = install_dir / "setup.sh"
+            setup_sh.write_text("# fake setup\n")
+            manifest_p = install_dir / "build_manifest.json"
+            exp_sha_b4 = cfg.ARM_SPECS["B4"]["expected_git_sha"]
+
+            with (
+                mock.patch.object(prep, "VAL_RUNS_ROOT", td_p / "runs"),
+                mock.patch.object(prep, "AFS_SUBMIT_ROOT", td_p / "condor"),
+            ):
+                # (a) Missing build_manifest.json (sha_match=None) -> MUST FAIL CLOSED!
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_a", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--dry-run"],
+                ):
+                    self.assertNotEqual(prep.main(), 0)
+
+                # (b) Mismatched SHA (sha_match=False) -> MUST FAIL CLOSED!
+                manifest_p.write_text(json.dumps({"git_sha": "deadbeef" * 5, "status": "ok", "verify_rc": 0, "ctest_rc": 0}))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_b", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--dry-run"],
+                ):
+                    self.assertNotEqual(prep.main(), 0)
+
+                # (b2) Failed build_manifest (ctest_rc=8, status="failed") -> MUST FAIL CLOSED!
+                manifest_p.write_text(json.dumps({"git_sha": exp_sha_b4, "status": "failed", "verify_rc": 0, "ctest_rc": 8}))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_b2", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--dry-run"],
+                ):
+                    self.assertNotEqual(prep.main(), 0)
+
+                # (c) Matching SHA + status=ok -> PASSES!
+                manifest_p.write_text(json.dumps({"git_sha": exp_sha_b4, "status": "ok", "verify_rc": 0, "ctest_rc": 0}))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_c", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--dry-run"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+
+                # (d) --only-missing MUST NOT reuse stale shard with changed git_sha OR changed ablation_switches!
+                p1_shard = [s for s in cfg.build_pilot_shards() if s["group"] == "P1"][0]
+                s_dir = td_p / "runs" / "r8_c" / "shards" / "B4" / p1_shard["shard_tag"]
+                s_dir.mkdir(parents=True, exist_ok=True)
+                (s_dir / "shard.npz").write_bytes(b"NPZ")
+                (s_dir / "log_summary.json").write_text(json.dumps({"any_log_missing": False, "any_log_empty": False}))
+
+                # Stale git_sha -> NOT skipped
+                stale_summary = {
+                    "status": "ok",
+                    "git_sha": "11111111" * 5,
+                    "arm": "B4",
+                    "shard_tag": p1_shard["shard_tag"],
+                    "input_file": p1_shard["input_file"],
+                    "skip": p1_shard["skip"],
+                    "nevents_requested": p1_shard["nevents"],
+                    "mode": p1_shard["mode"],
+                    "rotated": False,
+                    "mrd_enabled": False,
+                    "mrd_switches": {},
+                    "ablation_switches": {},
+                }
+                (s_dir / "summary.json").write_text(json.dumps(stale_summary))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_c", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--only-missing", "--dry-run"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+                m_stale_sha = json.loads((td_p / "runs" / "r8_c" / "manifest.json").read_text())
+                self.assertEqual(m_stale_sha["skipped_ok"], 0)
+                self.assertEqual(m_stale_sha["stale_requeued"], 1)
+
+                # Changed ablation_switches -> NOT skipped
+                stale_abl = dict(stale_summary, git_sha=exp_sha_b4, ablation_switches={"F2_FullMatrixInflation": True})
+                (s_dir / "summary.json").write_text(json.dumps(stale_abl))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_c", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--only-missing", "--dry-run"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+                m_stale_abl = json.loads((td_p / "runs" / "r8_c" / "manifest.json").read_text())
+                self.assertEqual(m_stale_abl["skipped_ok"], 0)
+                self.assertEqual(m_stale_abl["stale_requeued"], 1)
+
+                # Exact matching full provenance -> skipped!
+                exact_ok = dict(stale_summary, git_sha=exp_sha_b4)
+                (s_dir / "summary.json").write_text(json.dumps(exact_ok))
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_c", "--arms", "B4", "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--only-missing", "--dry-run"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+                m_exact = json.loads((td_p / "runs" / "r8_c" / "manifest.json").read_text())
+                self.assertEqual(m_exact["skipped_ok"], 1)
+
+                # (e) Verify v3_mrd (4x12=48) & v3_b1ift (1x7=7) suite presets
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_mrd", "--suite", "v3_mrd", "--dry-run", "--allow-unverified-baseline"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+                m_mrd = json.loads((td_p / "runs" / "r8_mrd" / "manifest.json").read_text())
+                self.assertEqual(m_mrd["n_total_tasks"], 48)
+                self.assertEqual(m_mrd["arms"], ["B8_def", "B8_tan", "B8_tancov", "B8_smooth"])
+
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "r8_b1ift", "--suite", "v3_b1ift", "--dry-run", "--allow-unverified-baseline"],
+                ):
+                    self.assertEqual(prep.main(), 0)
+                m_b1ift = json.loads((td_p / "runs" / "r8_b1ift" / "manifest.json").read_text())
+                self.assertEqual(m_b1ift["n_total_tasks"], 7)
+                self.assertEqual(m_b1ift["arms"], ["B1_ift"])
+
+        # Verify individual MR D switches respect CKF2Config.py:62!
+        with self.assertRaises(RuntimeError):
+            wrap.normalize_mrd_switches(
+                mrd_switches={"useLocalTangent": False, "anisotropicRotatedCovPhi": True}
+            )
+        tan_kw = wrap.prepare_ckf2_kwargs({}, mrd_switches=cfg.ARM_SPECS["B8_tan"]["mrd_switches"])
+        self.assertTrue(tan_kw["useLocalTangent"])
+        self.assertFalse(tan_kw["anisotropicRotatedCovPhi"])
+        self.assertFalse(tan_kw["IsolateCandidateSmoothing"])
+
+        fake_alg = types.SimpleNamespace(
+            name="CKF2",
+            IsolateCandidateSmoothing=False,
+            TrackSeed=types.SimpleNamespace(UseLocalTangent=True, covPhi=8.41e-6),
+        )
+        applied_tan = wrap.apply_and_verify_ckf2_switches(
+            fake_alg,
+            mrd_switches=cfg.ARM_SPECS["B8_tan"]["mrd_switches"],
+            rotated=True,
+        )
+        self.assertEqual(applied_tan, {"UseLocalTangent", "anisotropicRotatedCovPhi", "IsolateCandidateSmoothing"})
+
+    # ------------------------------------------------------------------
+    # 17. R7 Counterexample 7: Real-data 5-tuple event key collision
+    #     protection ((run, eventID) identical, different BCID/eventTime)!
+    # ------------------------------------------------------------------
+    def test_r7_real_data_5tuple_event_key_collision_protection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_5tuple_") as td:
+            td_p = Path(td)
+            root_a = td_p / "rd_a.root"
+            root_b = td_p / "rd_b.root"
+            root_drift = td_p / "rd_drift.root"
+
+            # Two distinct real-data events with SAME (run=15849, eventID=42) but different (eventTime, BCID)!
+            base_cols = {
+                "run": np.array([15849, 15849], dtype=np.int32),
+                "eventID": np.array([42, 42], dtype=np.int32),
+                "eventTime": np.array([1720000100, 1720000200], dtype=np.int64),
+                "eventTimeNSOffset": np.array([111, 222], dtype=np.int64),
+                "BCID": np.array([101, 505], dtype=np.int32),
+                "longTracks": np.array([1, 1], dtype=np.int32),
+                "Track_p0": ak.Array([[50000.0], [75000.0]]),
+                "Track_x0": ak.Array([[1.0], [2.0]]),
+                "Track_y0": ak.Array([[1.0], [2.0]]),
+                "Track_z0": ak.Array([[10.0], [10.0]]),
+                "Track_px0": ak.Array([[10.0], [15.0]]),
+                "Track_py0": ak.Array([[5.0], [7.0]]),
+                "Track_pz0": ak.Array([[50000.0], [75000.0]]),
+                "Track_charge": ak.Array([[1.0], [-1.0]]),
+                "Track_Chi2": ak.Array([[10.0], [11.0]]),
+                "Track_nDoF": ak.Array([[13.0], [13.0]]),
+                "Track_r_atMaxRadius": ak.Array([[25.0], [30.0]]),
+                "Track_X_atVetoNu": ak.Array([[10.0], [20.0]]),
+                "Track_Y_atVetoNu": ak.Array([[-5.0], [-6.0]]),
+            }
+            # Reordered copy (row 1 first, row 0 second) -> must align cleanly via 5-tuple!
+            rev_cols = {
+                k: (v[::-1] if isinstance(v, np.ndarray) else v[::-1])
+                for k, v in base_cols.items()
+            }
+            drift_cols = dict(rev_cols)
+            drift_cols["Track_p0"] = ak.Array([[75000.0], [55000.0]])  # 10% drift on BCID=101 event!
+
+            for path, cols in ((root_a, base_cols), (root_b, rev_cols), (root_drift, drift_cols)):
+                with uproot.recreate(path) as rf:
+                    rf["nt"] = cols
+
+            arr_a, diag_a = ext._extract_mc_tree(root_a, skip_offset=0, nevents_requested=2, mode="real_data")
+            arr_b, diag_b = ext._extract_mc_tree(root_b, skip_offset=0, nevents_requested=2, mode="real_data")
+            arr_d, _ = ext._extract_mc_tree(root_drift, skip_offset=0, nevents_requested=2, mode="real_data")
+
+            self.assertEqual(diag_a["n_duplicate_event_ids"], 0)
+            self.assertEqual(
+                diag_a["event_key_fields"],
+                ["run", "eventID", "eventTime", "eventTimeNSOffset", "BCID"],
+            )
+
+            # Roundtrip on reordered colliding (run, eventID) MUST PASS using 5-tuple!
+            rt_ok = ext.verify_roundtrip(arr_a, arr_b, mode="real_data", expect_poca=False)
+            self.assertTrue(rt_ok["roundtrip_pass"], f"5-tuple roundtrip failed: {rt_ok['failure_reasons']}")
+            self.assertEqual(
+                rt_ok["event_key_fields"],
+                ["run", "eventID", "eventTime", "eventTimeNSOffset", "BCID"],
+            )
+
+            # compare_real_data_arms MUST align reordered colliding (run, eventID) cleanly AND detect drift!
+            npz_a = td_p / "a.npz"
+            npz_b = td_p / "b.npz"
+            npz_d = td_p / "d.npz"
+            np.savez_compressed(npz_a, **{f"fwd_{k}": v for k, v in arr_a.items()})
+            np.savez_compressed(npz_b, **{f"fwd_{k}": v for k, v in arr_b.items()})
+            np.savez_compressed(npz_d, **{f"fwd_{k}": v for k, v in arr_d.items()})
+
+            rec_a = [{"meta": {"shard_tag": "p5_data_015849_4st"}, "npz_path": npz_a}]
+            rec_b = [{"meta": {"shard_tag": "p5_data_015849_4st"}, "npz_path": npz_b}]
+            rec_d = [{"meta": {"shard_tag": "p5_data_015849_4st"}, "npz_path": npz_d}]
+
+            cmp_ok = agg.compare_real_data_arms(rec_b, rec_a)
+            self.assertTrue(cmp_ok["event_alignment_ok"])
+            self.assertTrue(cmp_ok["track_alignment_ok"])
+            self.assertTrue(cmp_ok["zero_drift_pass"])
+            self.assertEqual(
+                cmp_ok["event_key_fields"],
+                ["run", "eventID", "eventTime", "eventTimeNSOffset", "BCID"],
+            )
+
+            cmp_drift = agg.compare_real_data_arms(rec_d, rec_a)
+            self.assertTrue(cmp_drift["event_alignment_ok"])
+            self.assertFalse(cmp_drift["zero_drift_pass"])
+            self.assertAlmostEqual(cmp_drift["max_abs_rel_dp"], 0.1, places=6)
+
+    # ------------------------------------------------------------------
+    # 18. MUST-FIX 1: Shard identity, extra stale shards, missing/blank specs
+    # ------------------------------------------------------------------
+    def test_must_fix_1_shard_identity_extra_shards_and_blank_specs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_mf1_") as td:
+            td_p = Path(td)
+
+            # (a) Arm identity mismatch in shards/B5/s0/summary.json ("arm": "B0") -> MUST FAIL CLI!
+            run_id_mis = td_p / "run_arm_mis"
+            cfg.atomic_write_json(
+                run_id_mis / "manifest.json",
+                {
+                    "run_id": "run_arm_mis",
+                    "suite": "v3_core",
+                    "arms": ["B5"],
+                    "n_shards_per_arm": 1,
+                    "shards": [{
+                        "shard_tag": "s0",
+                        "group": "P1",
+                        "mode": "mc_3st",
+                        "dataset_id": "100047",
+                        "input_file": "/eos/fake/100047.root",
+                        "skip": 0,
+                        "nevents": 2,
+                        "run_bwd": False,
+                        "run_merge": False,
+                        "run_roundtrip": False,
+                    }],
+                },
+            )
+            self._write_minimal_mc_shard(run_id_mis / "shards" / "B5" / "s0", arm="B0", shard_tag="s0")
+            p_arm_mis = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir", str(run_id_mis),
+                    "--out-dir", str(td_p / "out_arm_mis"),
+                    "--no-plots", "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_arm_mis.returncode, 0, "Mismatched meta['arm'] must fail --strict-gates")
+            self.assertIn("arm_mismatch", p_arm_mis.stderr)
+
+            # (b) shard_tag mismatch in shards/B5/s0/summary.json ("shard_tag": "wrong_tag") -> MUST FAIL CLI!
+            run_tag_mis = td_p / "run_tag_mis"
+            cfg.atomic_write_json(
+                run_tag_mis / "manifest.json",
+                {
+                    "run_id": "run_tag_mis",
+                    "suite": "v3_core",
+                    "arms": ["B5"],
+                    "n_shards_per_arm": 1,
+                    "shards": [{
+                        "shard_tag": "s0",
+                        "group": "P1",
+                        "mode": "mc_3st",
+                        "dataset_id": "100047",
+                        "input_file": "/eos/fake/100047.root",
+                        "skip": 0,
+                        "nevents": 2,
+                        "run_bwd": False,
+                        "run_merge": False,
+                        "run_roundtrip": False,
+                    }],
+                },
+            )
+            self._write_minimal_mc_shard(run_tag_mis / "shards" / "B5" / "s0", arm="B5", shard_tag="wrong_tag")
+            p_tag_mis = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir", str(run_tag_mis),
+                    "--out-dir", str(td_p / "out_tag_mis"),
+                    "--no-plots", "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_tag_mis.returncode, 0, "Mismatched meta['shard_tag'] must fail --strict-gates")
+            self.assertIn("shard_tag_mismatch", p_tag_mis.stderr)
+
+            # (c) Extra stale shard alongside s0 -> MUST FAIL CLI!
+            run_extra = td_p / "run_extra"
+            cfg.atomic_write_json(
+                run_extra / "manifest.json",
+                {
+                    "run_id": "run_extra",
+                    "suite": "v3_core",
+                    "arms": ["B5"],
+                    "n_shards_per_arm": 1,
+                    "shards": [{
+                        "shard_tag": "s0",
+                        "group": "P1",
+                        "mode": "mc_3st",
+                        "dataset_id": "100047",
+                        "input_file": "/eos/fake/100047.root",
+                        "skip": 0,
+                        "nevents": 2,
+                        "run_bwd": False,
+                        "run_merge": False,
+                        "run_roundtrip": False,
+                    }],
+                },
+            )
+            for tag in ("s0", "extra_stale"):
+                self._write_minimal_mc_shard(run_extra / "shards" / "B5" / tag, arm="B5", shard_tag=tag)
+                sj = run_extra / "shards" / "B5" / tag / "summary.json"
+                d = json.loads(sj.read_text())
+                d["skip"] = 0
+                d["nevents_requested"] = 2
+                cfg.atomic_write_json(sj, d)
+            p_extra = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir", str(run_extra),
+                    "--out-dir", str(td_p / "out_extra"),
+                    "--no-plots", "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_extra.returncode, 0, "Extra unexpected shard must fail --strict-gates")
+            self.assertIn("extra_unexpected_shard:B5:extra_stale", p_extra.stderr)
+            self.assertIn("extra_shards:B5(2/1)", p_extra.stderr)
+
+            # (d) Blank input_file / skip=None / nevents_requested=None must FAIL on v3_core/v2_part2,
+            #     and missing loaded_shard_tags / shard_specs_observed must NOT be silently skipped!
+            exp_shard = {
+                "shard_tag": "s0",
+                "group": "P1",
+                "mode": "mc_3st",
+                "dataset_id": "100047",
+                "input_file": "/eos/fake/100047.root",
+                "skip": 0,
+                "nevents": 2,
+                "run_bwd": False,
+                "run_merge": False,
+                "run_roundtrip": False,
+            }
+            base_arm = {
+                "n_shards_ok": 1,
+                "loaded_shard_tags": ["s0"],
+                "shard_specs_observed": {
+                    "s0": {
+                        "arm": "B5",
+                        "shard_tag": "s0",
+                        "input_file": "",
+                        "skip": None,
+                        "nevents_requested": None,
+                        "mode": "mc_3st",
+                        "group": "P1",
+                        "has_fwd": True,
+                        "has_bwd": False,
+                        "has_merge": False,
+                    }
+                },
+                "n_failed_or_incomplete_shards": 0,
+                "n_missing_log_summary": 0,
+                "n_missing_logs": 0,
+                "n_empty_logs": 0,
+                "n_terminal_failures": 0,
+                "n_refit_closure_failures": 0,
+                "n_refit_closure_missing": 0,
+                "total_branch_length_mismatches": 0,
+                "mc_3st_muons": {"n_events": 2, "fid_eff_pct": 100.0, "qmis_pct": 0.0, "qmis_n": 2, "n_duplicate_shard_events": 0},
+                "roundtrip_checks": [],
+            }
+            v_blank = agg.evaluate_strict_gates(
+                {
+                    "suite": "v3_core",
+                    "expected_arms": ["B5"],
+                    "expected_shards_per_arm": 1,
+                    "expected_shards": [exp_shard],
+                    "arms": {"B5": base_arm},
+                    "pairwise_comparisons": {},
+                }
+            )
+            self.assertIn("shard_spec_missing:B5:s0:input_file", v_blank)
+            self.assertIn("shard_spec_missing:B5:s0:skip", v_blank)
+            self.assertIn("shard_spec_missing:B5:s0:nevents", v_blank)
+
+            # Legacy v1_pilot allows blank input_file/skip/nevents
+            v_v1 = agg.evaluate_strict_gates(
+                {
+                    "suite": "v1_pilot",
+                    "expected_arms": ["B5"],
+                    "expected_shards_per_arm": 1,
+                    "expected_shards": [exp_shard],
+                    "arms": {"B5": base_arm},
+                    "pairwise_comparisons": {},
+                }
+            )
+            self.assertEqual(v_v1, [])
+
+            # Absent loaded_shard_tags & shard_specs_observed must fail closed!
+            arm_no_meta = dict(base_arm)
+            arm_no_meta.pop("loaded_shard_tags")
+            arm_no_meta.pop("shard_specs_observed")
+            v_absent = agg.evaluate_strict_gates(
+                {
+                    "suite": "v3_core",
+                    "expected_arms": ["B5"],
+                    "expected_shards_per_arm": 1,
+                    "expected_shards": [exp_shard],
+                    "arms": {"B5": arm_no_meta},
+                    "pairwise_comparisons": {},
+                }
+            )
+            self.assertIn("missing_loaded_shard_tags:B5", v_absent)
+            self.assertIn("missing_shard_specs_observed:B5", v_absent)
+
+    # ------------------------------------------------------------------
+    # 19. MUST-FIX 2: Per-shard missing bwd_/merge_ & deleted pairwise subgroups
+    # ------------------------------------------------------------------
+    def test_must_fix_2_per_shard_missing_bwd_merge_and_pairwise_subgroups(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_mf2_") as td:
+            td_p = Path(td)
+            run_dir = td_p / "run_partial_dir"
+            shards_spec = [
+                {
+                    "shard_tag": "p1_4st_100047_s0",
+                    "group": "P1",
+                    "mode": "mc_4st",
+                    "dataset_id": "100047",
+                    "input_file": "/eos/fake/100047.root",
+                    "skip": 0,
+                    "nevents": 2,
+                    "run_bwd": True,
+                    "run_merge": True,
+                    "run_roundtrip": False,
+                },
+                {
+                    "shard_tag": "p1_4st_100047_s1",
+                    "group": "P1",
+                    "mode": "mc_4st",
+                    "dataset_id": "100047",
+                    "input_file": "/eos/fake/100047.root",
+                    "skip": 2,
+                    "nevents": 2,
+                    "run_bwd": True,
+                    "run_merge": True,
+                    "run_roundtrip": False,
+                },
+            ]
+            cfg.atomic_write_json(
+                run_dir / "manifest.json",
+                {
+                    "run_id": "run_partial_dir",
+                    "suite": "v3_core",
+                    "arms": ["B5"],
+                    "n_shards_per_arm": 2,
+                    "shards": shards_spec,
+                },
+            )
+            # s0 has fwd_, bwd_, AND merge_; s1 has ONLY fwd_ (bwd_ & merge_ deleted!)
+            for idx, sp in enumerate(shards_spec):
+                sd = run_dir / "shards" / "B5" / sp["shard_tag"]
+                self._write_minimal_mc_shard(sd, arm="B5", shard_tag=sp["shard_tag"], group="P1", mode="mc_4st")
+                sj = sd / "summary.json"
+                d = json.loads(sj.read_text())
+                d["skip"] = sp["skip"]
+                d["nevents_requested"] = sp["nevents"]
+                cfg.atomic_write_json(sj, d)
+                if idx == 0:
+                    with np.load(sd / "shard.npz") as z:
+                        raw = {k: z[k] for k in z.files}
+                    extra = dict(raw)
+                    for k, v in raw.items():
+                        if k.startswith("fwd_"):
+                            extra["bwd_" + k[4:]] = v
+                            extra["merge_" + k[4:]] = v
+                    np.savez_compressed(sd / "shard.npz", **extra)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ANALYSIS_DIR / "aggregate_and_plot.py"),
+                    "--run-dir", str(run_dir),
+                    "--out-dir", str(td_p / "out"),
+                    "--no-plots", "--strict-gates",
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Per-shard missing bwd_/merge_ must fail --strict-gates")
+            self.assertIn("missing_shard_direction:B5:p1_4st_100047_s1:bwd", proc.stderr)
+            self.assertIn("missing_shard_direction:B5:p1_4st_100047_s1:merge", proc.stderr)
+
+        # Deleted pairwise sub-groups inside pw["B4_vs_B0_prereq"] while keeping mc_3st_muons -> MUST FAIL!
+        pilot_shards = cfg.build_pilot_shards()
+        arms_two: dict[str, object] = {}
+        for arm in ("B0_prereq", "B4"):
+            rt_checks = []
+            if cfg.is_rotatable_roundtrip_arm(arm):
+                for s in pilot_shards:
+                    if s.get("run_roundtrip"):
+                        is_poca = bool(s.get("expect_poca_roundtrip"))
+                        rt_checks.append({
+                            "shard_tag": s["shard_tag"],
+                            "group": s["group"],
+                            "mode": s["mode"],
+                            "roundtrip": {"roundtrip_pass": True, "n_valid_poca_common": 5 if is_poca else 0},
+                        })
+            arms_two[arm] = {
+                "n_shards_ok": len(pilot_shards),
+                "loaded_shard_tags": sorted(s["shard_tag"] for s in pilot_shards),
+                "shard_specs_observed": {
+                    s["shard_tag"]: {
+                        "arm": arm,
+                        "shard_tag": s["shard_tag"],
+                        "input_file": s["input_file"],
+                        "skip": s["skip"],
+                        "nevents_requested": s["nevents"],
+                        "mode": s["mode"],
+                        "group": s["group"],
+                        "has_fwd": s["mode"] != "overlay",
+                        "has_bwd": bool(s.get("run_bwd", False)),
+                        "has_merge": bool(s.get("run_merge", False)),
+                    }
+                    for s in pilot_shards
+                },
+                "n_failed_or_incomplete_shards": 0,
+                "n_missing_log_summary": 0,
+                "n_missing_logs": 0,
+                "n_empty_logs": 0,
+                "n_terminal_failures": 0,
+                "n_refit_closure_failures": 0,
+                "n_refit_closure_missing": 0,
+                "total_branch_length_mismatches": 0,
+                "mc_3st_muons": {"n_events": 5000, "fid_eff_pct": 95.0, "qmis_pct": 0.5, "qmis_n": 4000, "n_duplicate_shard_events": 0},
+                "mc_3st_muons_bwd": {"n_events": 5000},
+                "mc_4st_muons": {"n_events": 2000, "fid_eff_pct": 92.0, "qmis_pct": 0.3, "qmis_n": 1800, "n_duplicate_shard_events": 0},
+                "mc_4st_muons_bwd": {"n_events": 2000},
+                "mc_4st_muons_merge": {"n_events": 2000},
+                "mc_3st_dark_photon": {"n_events": 8000, "fid_eff_pct": 76.0, "qmis_pct": 1.0, "qmis_n": 6000, "n_duplicate_shard_events": 0},
+                "mc_3st_dark_photon_bwd": {"n_events": 8000},
+                "mc_3st_hadronic_p5": {"n_events": 400, "fid_eff_pct": 80.0, "qmis_pct": 1.0, "qmis_n": 300, "n_duplicate_shard_events": 0},
+                "mc_3st_hadronic_p5_bwd": {"n_events": 400},
+                "overlay": {"n_events": 110875},
+                "real_data": [
+                    {"shard_tag": "p5_data_015849_4st", "n_events": 500, "n_tracks_fwd": 82, "n_tracks_merge": 77},
+                    {"shard_tag": "p5_data_020012_fasernu05", "n_events": 500, "n_tracks_fwd": 90, "n_tracks_merge": None},
+                    {"shard_tag": "p5_data_022404_fasernu05", "n_events": 500, "n_tracks_fwd": 85, "n_tracks_merge": None},
+                ],
+                "roundtrip_checks": rt_checks,
+            }
+        # Only keep mc_3st_muons -> deleting dark_photon, overlay, real_data_fasernu04_fwd, etc. MUST FAIL!
+        v_pw_sub = agg.evaluate_strict_gates({
+            "suite": "v3_core",
+            "expected_arms": ["B0_prereq", "B4"],
+            "expected_shards_per_arm": len(pilot_shards),
+            "arms": arms_two,
+            "pairwise_comparisons": {
+                "B4_vs_B0_prereq": {
+                    "description": "Zero-Drift Gate",
+                    "mc_3st_muons": {"zero_drift_pass": True},
+                }
+            },
+        })
+        for expected_miss in (
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:mc_3st_dark_photon",
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:mc_4st_muons_merge",
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:overlay",
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:real_data_fasernu04_fwd",
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:real_data_fasernu04",
+            "missing_pairwise_subgroup:B4_vs_B0_prereq:real_data_fasernu05",
+        ):
+            self.assertIn(expected_miss, v_pw_sub)
+
+    # ------------------------------------------------------------------
+    # 20. MUST-FIX 3: branch_sync_supported flag for R1 vs legacy B0/B1
+    # ------------------------------------------------------------------
+    def test_must_fix_3_branch_sync_supported_flag_for_r1(self) -> None:
+        for legacy_arm in ("B0", "B1", "B2", "B3", "A1", *cfg.PHASE_F_V2_PART1_ARMS):
+            self.assertFalse(
+                cfg.ARM_SPECS[legacy_arm]["branch_sync_supported"],
+                f"Expected branch_sync_supported=False for legacy/part1 arm {legacy_arm}",
+            )
+        for r1_arm in ("B0_prereq", "B4", "B5", "B6", "B7", "B8", "B8_def", "B8_tan", "B8_tancov", "B8_smooth", "B1_ift"):
+            self.assertTrue(
+                cfg.ARM_SPECS[r1_arm]["branch_sync_supported"],
+                f"Expected branch_sync_supported=True for R1 arm {r1_arm}",
+            )
+
+        # Legacy B0 (5169) & B1 (5574) do NOT falsely block --check-branch-mismatches,
+        # while R1-fixed B4/B0_prereq MUST fail on any mismatch > 0!
+        def _arm_stub(arm: str, n_mis: int) -> dict[str, object]:
+            return {
+                "n_shards_ok": 1,
+                "n_failed_or_incomplete_shards": 0,
+                "n_missing_log_summary": 0,
+                "n_missing_logs": 0,
+                "n_empty_logs": 0,
+                "n_terminal_failures": 0,
+                "n_refit_closure_failures": 0,
+                "n_refit_closure_missing": 0,
+                "total_branch_length_mismatches": n_mis,
+            }
+
+        summary_ok = {
+            "arms": {
+                "B0": _arm_stub("B0", 5169),
+                "B1": _arm_stub("B1", 5574),
+                "B0_prereq": _arm_stub("B0_prereq", 0),
+                "B4": _arm_stub("B4", 0),
+            },
+            "pairwise_comparisons": {
+                "B0_prereq_vs_B0": {"description": "d", "mc_3st_muons": {"zero_drift_pass": True}},
+                "B4_vs_B0_prereq": {"description": "d", "mc_3st_muons": {"zero_drift_pass": True}},
+                "B4_vs_B0": {"description": "d", "mc_3st_muons": {"zero_drift_pass": True}},
+            },
+        }
+        self.assertEqual(agg.evaluate_strict_gates(summary_ok, check_branch_mismatches=True), [])
+        legacy_rep = agg.collect_legacy_branch_mismatches(summary_ok)
+        self.assertEqual(
+            {(x["arm"], x["total_branch_length_mismatches"]) for x in legacy_rep},
+            {("B0", 5169), ("B1", 5574)},
+        )
+
+        # Inject 1 branch mismatch onto R1-fixed B4 -> MUST FAIL under check_branch_mismatches=True!
+        summary_bad = dict(summary_ok)
+        summary_bad["arms"] = dict(summary_ok["arms"], B4=_arm_stub("B4", 1))
+        v_r1 = agg.evaluate_strict_gates(summary_bad, check_branch_mismatches=True)
+        self.assertIn("branch_length_mismatches:B4(1)", v_r1)
+
+    # ------------------------------------------------------------------
+    # 21. MUST-FIX 4: Provenance, _sha_matches >=7 hex, any_terminal_failed,
+    #     live build_manifest.json check in extract_shard/worker, and
+    #     build_one_baseline.sh --write-manifest-only arg position & SHA check
+    # ------------------------------------------------------------------
+    def test_must_fix_4_provenance_sha_terminal_live_manifest_and_baseline_script(self) -> None:
+        from unittest import mock
+        import os
+        import prepare_phase_f as prep
+
+        # (a) _sha_matches requires >=7 valid hex chars on BOTH sides
+        full_sha = cfg.ARM_SPECS["B4"]["expected_git_sha"]
+        self.assertFalse(prep._sha_matches(full_sha[:1], full_sha))
+        self.assertFalse(prep._sha_matches(full_sha[:6], full_sha))
+        self.assertFalse(prep._sha_matches(full_sha, full_sha[:6]))
+        self.assertFalse(prep._sha_matches("zzzzzzz", "zzzzzzzzzz"))
+        self.assertFalse(prep._sha_matches("0" * 41, "0" * 41))
+        self.assertTrue(prep._sha_matches(full_sha[:7], full_sha))
+        self.assertTrue(prep._sha_matches(full_sha[:10].upper(), full_sha))
+        self.assertTrue(prep._sha_matches(full_sha, full_sha))
+
+        with tempfile.TemporaryDirectory(prefix="test_mr523_mf4_") as td:
+            td_p = Path(td)
+
+            # (b) prepare_phase_f.py --only-missing rejects any_terminal_failed=True
+            install_dir = td_p / "b4_inst"
+            install_dir.mkdir(parents=True)
+            setup_sh = install_dir / "setup.sh"
+            setup_sh.write_text("# fake setup\n")
+            (install_dir / "build_manifest.json").write_text(
+                json.dumps({"git_sha": full_sha, "status": "ok", "verify_rc": 0, "ctest_rc": 0})
+            )
+            p1_shard = [s for s in cfg.build_pilot_shards() if s["group"] == "P1"][0]
+            s_dir = td_p / "runs" / "mf4_term" / "shards" / "B4" / p1_shard["shard_tag"]
+            s_dir.mkdir(parents=True, exist_ok=True)
+            (s_dir / "shard.npz").write_bytes(b"NPZ")
+            (s_dir / "summary.json").write_text(json.dumps({
+                "status": "ok",
+                "git_sha": full_sha,
+                "arm": "B4",
+                "shard_tag": p1_shard["shard_tag"],
+                "input_file": p1_shard["input_file"],
+                "skip": p1_shard["skip"],
+                "nevents_requested": p1_shard["nevents"],
+                "mode": p1_shard["mode"],
+                "rotated": False,
+                "mrd_enabled": False,
+                "mrd_switches": {},
+                "ablation_switches": {},
+            }))
+            (s_dir / "log_summary.json").write_text(json.dumps({
+                "any_log_missing": False,
+                "any_log_empty": False,
+                "any_terminal_failed": True,
+            }))
+            with (
+                mock.patch.object(prep, "VAL_RUNS_ROOT", td_p / "runs"),
+                mock.patch.object(prep, "AFS_SUBMIT_ROOT", td_p / "condor"),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "prepare_phase_f.py", "--run-id", "mf4_term", "--arms", "B4",
+                        "--groups", "P1", "--arm-setup", f"B4={setup_sh}", "--only-missing", "--dry-run",
+                    ],
+                ),
+            ):
+                self.assertEqual(prep.main(), 0)
+            m_term = json.loads((td_p / "runs" / "mf4_term" / "manifest.json").read_text())
+            self.assertEqual(m_term["skipped_ok"], 0)
+            self.assertEqual(m_term["stale_requeued"], 1)
+
+            # worker_phase_f.sh skip check also rejects any_terminal_failed
+            w_src = (SCRIPTS_DIR / "worker_phase_f.sh").read_text()
+            self.assertIn('ls.get("any_terminal_failed")', w_src)
+            self.assertIn("Live build_manifest.json git_sha", w_src)
+
+            # (c) extract_shard.py live build_manifest.json cross-check & recording BOTH fields
+            root_path = td_p / "tiny.root"
+            with uproot.recreate(root_path) as rf:
+                rf["nt"] = {
+                    "run": np.array([1], dtype=np.int32),
+                    "eventID": np.array([1], dtype=np.int32),
+                    "longTracks": np.array([1], dtype=np.int32),
+                    "Track_p0": ak.Array([[50000.0]]),
+                    "Track_x0": ak.Array([[1.0]]),
+                    "Track_y0": ak.Array([[1.0]]),
+                    "Track_z0": ak.Array([[10.0]]),
+                    "Track_px0": ak.Array([[10.0]]),
+                    "Track_py0": ak.Array([[5.0]]),
+                    "Track_pz0": ak.Array([[50000.0]]),
+                    "Track_charge": ak.Array([[1.0]]),
+                    "Track_Chi2": ak.Array([[10.0]]),
+                    "Track_nDoF": ak.Array([[13.0]]),
+                }
+            reco_log = td_p / "reco.log"
+            reco_log.write_text("ApplicationMgr INFO Application Manager Terminated successfully\n")
+            reco_time = td_p / "reco.time"
+            reco_time.write_text("User time (seconds): 1.0\nSystem time (seconds): 0.1\n")
+
+            # Mismatched live manifest vs --git-sha -> MUST FAIL CLOSED!
+            p_ext_bad = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "extract_shard.py"),
+                    "--mode", "mc_3st", "--arm", "B4", "--dataset-id", "100047", "--shard-tag", "s0",
+                    "--phys-fwd", str(root_path), "--reco-log", str(reco_log), "--reco-time", str(reco_time),
+                    "--setup-sh", str(setup_sh), "--git-sha", "deadbeef" * 5,
+                    "--out-npz", str(td_p / "bad.npz"), "--out-summary", str(td_p / "bad.json"),
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_ext_bad.returncode, 0, "extract_shard must fail on live manifest SHA mismatch")
+            self.assertFalse((td_p / "bad.json").exists())
+
+            # Matching live manifest & --git-sha -> PASSES and records BOTH expected_git_sha & installed_manifest_git_sha!
+            p_ext_ok = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "extract_shard.py"),
+                    "--mode", "mc_3st", "--arm", "B4", "--dataset-id", "100047", "--shard-tag", "s0",
+                    "--phys-fwd", str(root_path), "--reco-log", str(reco_log), "--reco-time", str(reco_time),
+                    "--setup-sh", str(setup_sh), "--git-sha", full_sha,
+                    "--out-npz", str(td_p / "ok.npz"), "--out-summary", str(td_p / "ok.json"),
+                ],
+                cwd=str(REPO_ROOT), capture_output=True, text=True,
+            )
+            self.assertEqual(p_ext_ok.returncode, 0, f"stderr={p_ext_ok.stderr}")
+            s_ok = json.loads((td_p / "ok.json").read_text())
+            self.assertEqual(s_ok["expected_git_sha"], full_sha)
+            self.assertEqual(s_ok["installed_manifest_git_sha"], full_sha)
+            self.assertEqual(s_ok["git_sha"], full_sha)
+
+            # (d) build_one_baseline.sh --write-manifest-only in $3 (no jobs) & Commit SHA cross-check!
+            fake_repo = td_p / "fake_repo"
+            fake_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(fake_repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@cern.ch"], cwd=str(fake_repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(fake_repo), check=True)
+            (fake_repo / "README").write_text("hi\n")
+            subprocess.run(["git", "add", "README"], cwd=str(fake_repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(fake_repo), check=True)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(fake_repo), text=True).strip()
+
+            bld_out = td_p / "fake_build"
+            (bld_out / "install" / "lib").mkdir(parents=True)
+            (bld_out / "install" / "setup.sh").write_text("# ok\n")
+            (bld_out / "verify_install.log").write_text("VERIFY_OK=true\n")
+            (bld_out / "ctest.log").write_text("[TIMING] ctest_s=12 rc=0\n")
+
+            env_b = dict(os.environ, BUILD_OUT_DIR=str(bld_out))
+
+            # Mismatched Commit SHA in build.log -> MUST FAIL CLOSED (rc=16) AND preserve logs!
+            (bld_out / "build.log").write_text(f"Commit SHA : {'1' * 40}\n")
+            p_b_bad = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "build_one_baseline.sh"), "test_bld", str(fake_repo), "--write-manifest-only"],
+                env=env_b, capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_b_bad.returncode, 0, "Mismatched build.log Commit SHA must fail closed")
+            self.assertIn("Commit SHA", p_b_bad.stderr)
+            self.assertTrue((bld_out / "verify_install.log").is_file(), "Logs must NOT be deleted when --write-manifest-only is $3!")
+            self.assertTrue((bld_out / "ctest.log").is_file())
+
+            # Matching Commit SHA in build.log with --write-manifest-only in $3 -> PASSES!
+            (bld_out / "build.log").write_text(f"Commit SHA : {head_sha}\n")
+            p_b_ok3 = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "build_one_baseline.sh"), "test_bld", str(fake_repo), "--write-manifest-only"],
+                env=env_b, capture_output=True, text=True,
+            )
+            self.assertEqual(p_b_ok3.returncode, 0, f"stderr={p_b_ok3.stderr}")
+            bm_written = json.loads((bld_out / "install" / "build_manifest.json").read_text())
+            self.assertEqual(bm_written["git_sha"], head_sha)
+            self.assertEqual(bm_written["build_log_git_sha"], head_sha)
+            self.assertEqual(bm_written["status"], "ok")
+
+            # Also passes when --write-manifest-only is in $4 (with explicit jobs)
+            p_b_ok4 = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "build_one_baseline.sh"), "test_bld", str(fake_repo), "16", "--write-manifest-only"],
+                env=env_b, capture_output=True, text=True,
+            )
+            self.assertEqual(p_b_ok4.returncode, 0, f"stderr={p_b_ok4.stderr}")
+
+    # ------------------------------------------------------------------
+    # 22. Quantitative bounded R4 passive-guard gate: passes within tight
+    #     bounds AND FAILS closed if median_rel_dp, |gained-lost|,
+    #     poca_drifted, real-data closure, or 3-st/overlay zero-drift fails!
+    # ------------------------------------------------------------------
+    def test_bounded_r4_passive_guard_gate_passes_within_bounds_and_fails_on_exceedance(self) -> None:
+        def _arm_stub() -> dict[str, object]:
+            return {
+                "n_shards_ok": 1,
+                "n_failed_or_incomplete_shards": 0,
+                "n_missing_log_summary": 0,
+                "n_missing_logs": 0,
+                "n_empty_logs": 0,
+                "n_terminal_failures": 0,
+                "n_refit_closure_failures": 0,
+                "n_refit_closure_missing": 0,
+                "total_branch_length_mismatches": 0,
+            }
+
+        def _make_summary(
+            *,
+            mc_med_dp: float = 9.5e-8,
+            mc_gained: int = 0,
+            mc_lost: int = 1,
+            mc_poca_drifted: int = 2,
+            rd_only_test: int = 0,
+            rd_med_dp: float = 2.7e-7,
+            rd_max_dp: float = 0.0216,
+            st3_zdp: bool = True,
+        ) -> dict[str, object]:
+            rd_blk = {
+                "shard_tags_match": True,
+                "presence_mismatch": False,
+                "event_alignment_ok": True,
+                "track_alignment_ok": True,
+                "n_common_events": 69,
+                "n_events_only_test": rd_only_test,
+                "n_events_only_ref": 0,
+                "n_track_count_diffs": 0,
+                "median_abs_rel_dp": rd_med_dp,
+                "max_abs_rel_dp": rd_max_dp,
+                "zero_drift_pass": False,
+            }
+            return {
+                "arms": {"B0_prereq": _arm_stub(), "B4": _arm_stub()},
+                "pairwise_comparisons": {
+                    "B4_vs_B0_prereq": {
+                        "description": "Zero-Drift Gate",
+                        "mc_3st_muons": {
+                            "n_common_matched": 8018,
+                            "n_gained": 0,
+                            "n_lost": 0,
+                            "common_median_abs_rel_dp": 0.0 if st3_zdp else 1e-9,
+                            "common_max_abs_rel_dp": 0.0 if st3_zdp else 1e-9,
+                            "zero_drift_pass": st3_zdp,
+                        },
+                        "mc_4st_muons": {
+                            "n_common_matched": 3108,
+                            "n_gained": mc_gained,
+                            "n_lost": mc_lost,
+                            "common_median_abs_rel_dp": mc_med_dp,
+                            "common_max_abs_rel_dp": 0.65,
+                            "n_nan_mismatches_kin": 0,
+                            "n_truth_p_mismatches": 0,
+                            "poca": {"n_drifted": mc_poca_drifted},
+                            "zero_drift_pass": False,
+                        },
+                        "mc_4st_muons_merge": {
+                            "n_common_matched": 3309,
+                            "n_gained": 0,
+                            "n_lost": 0,
+                            "common_median_abs_rel_dp": 9.4e-8,
+                            "common_max_abs_rel_dp": 0.87,
+                            "n_nan_mismatches_kin": 0,
+                            "n_truth_p_mismatches": 0,
+                            "poca": {"n_drifted": 3},
+                            "zero_drift_pass": False,
+                        },
+                        "real_data_fasernu04_fwd": dict(rd_blk),
+                        "real_data_fasernu04": {**rd_blk, "merge": dict(rd_blk, n_common_events=77)},
+                    }
+                },
+            }
+
+        # (1) Within all R4 passive-guard bounds AND 3-st exact 0.0 -> PASSES & records deltas!
+        s_ok = _make_summary()
+        self.assertEqual(agg.evaluate_strict_gates(s_ok), [])
+        doc = agg.collect_documented_intentional_deltas(s_ok)
+        r4_doc = [x for x in doc if x.get("gate_type") == "bounded_r4_passive_guard"]
+        self.assertEqual(len(r4_doc), 4)
+        self.assertTrue(all(x["bounded_gate_pass"] for x in r4_doc))
+
+        # (2) Exceed median_rel_dp > 1e-5 on MC 4-st -> MUST FAIL!
+        v_med = agg.evaluate_strict_gates(_make_summary(mc_med_dp=2.5e-5))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_med), v_med)
+
+        # (3) Exceed |gained - lost| > 2 on MC 4-st -> MUST FAIL!
+        v_net = agg.evaluate_strict_gates(_make_summary(mc_gained=0, mc_lost=3))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_net), v_net)
+
+        # (4) Exceed poca_drifted > 5 on MC 4-st -> MUST FAIL!
+        v_poca = agg.evaluate_strict_gates(_make_summary(mc_poca_drifted=6))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_poca), v_poca)
+
+        # (5) Real-data event closure failure (n_events_only_test=1) or median_rel_dp > 1e-4 -> MUST FAIL!
+        v_rd1 = agg.evaluate_strict_gates(_make_summary(rd_only_test=1))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04_fwd" in v for v in v_rd1), v_rd1)
+        v_rd2 = agg.evaluate_strict_gates(_make_summary(rd_med_dp=5e-4))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04_fwd" in v for v in v_rd2), v_rd2)
+
+        # (6) 3-station mc_3st_muons remains 100% strictly 0.0-gated (even 1e-9 drift MUST FAIL!)
+        v_3st = agg.evaluate_strict_gates(_make_summary(st3_zdp=False))
+        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_3st_muons" in v for v in v_3st), v_3st)
 
 
 if __name__ == "__main__":

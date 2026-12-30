@@ -36,7 +36,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from phase_f_config import atomic_write_json, parse_reco_log, parse_time_v  # noqa: E402
+from phase_f_config import atomic_write_json, parse_reco_log, parse_time_v, sha_matches  # noqa: E402
 
 MIN_PURITY = 0.70
 EXTRAP_SENTINEL = 9.0e5  # NtupleDumper writes 999999 on failed propagation
@@ -70,6 +70,18 @@ VERTEX_BRANCHES = (
     "vertex_py1",
     "vertex_pz1",
     "vertex_p1",
+)
+# Explicit allowlist of registered PHYS ntuple covariance branches (R2).
+# NEVER use substring matching (which falsely matched "PreshowerRear" via "err"!).
+# Standard FASER PHYS ntuples do not serialize 5x5 covariance matrices; live StoreGate
+# 5x5 verification is covered by C++ TrkTrackCovarianceStoreGate_test.
+EXPLICIT_COVARIANCE_BRANCHES: tuple[str, ...] = ()
+REAL_DATA_EVENT_ID_BRANCHES: tuple[str, ...] = (
+    "run",
+    "eventID",
+    "eventTime",
+    "eventTimeNSOffset",
+    "BCID",
 )
 
 
@@ -116,6 +128,9 @@ def _extract_mc_tree(
         wanted = [
             "run",
             "eventID",
+            "eventTime",
+            "eventTimeNSOffset",
+            "BCID",
             "longTracks",
             "Track_PropagationError",
             "Track_x0", "Track_y0", "Track_z0",
@@ -134,12 +149,8 @@ def _extract_mc_tree(
         for tgt in EXTRAP_TARGETS + PIXELPS_TARGETS:
             for q in ("X", "Y", "ThetaX", "ThetaY"):
                 wanted.append(f"Track_{q}_at{tgt}")
-        # Dynamically include any track covariance/uncertainty branches if present
-        cov_branches = sorted(
-            b for b in avail
-            if b.startswith("Track_") and any(tok in b.lower() for tok in ("cov", "sigma", "err"))
-            and b != "Track_PropagationError"
-        )
+        # Strict explicit allowlist for covariance branches (NEVER substring match!)
+        cov_branches = [b for b in EXPLICIT_COVARIANCE_BRANCHES if b in avail]
         wanted.extend(cov_branches)
         branches = [b for b in wanted if b in avail]
         arr = tree.arrays(branches, library="ak")
@@ -161,13 +172,51 @@ def _extract_mc_tree(
         if "eventID" in branches
         else np.arange(n_evt, dtype=np.int64)
     )
-    # Check uniqueness of (run, eventID) within this shard
+    event_time = (
+        ak.to_numpy(arr["eventTime"]).astype(np.int64)
+        if "eventTime" in branches
+        else None
+    )
+    event_time_ns = (
+        ak.to_numpy(arr["eventTimeNSOffset"]).astype(np.int64)
+        if "eventTimeNSOffset" in branches
+        else None
+    )
+    bcid = (
+        ak.to_numpy(arr["BCID"]).astype(np.int64)
+        if "BCID" in branches
+        else None
+    )
+    has_5tuple = (
+        "run" in branches
+        and "eventID" in branches
+        and event_time is not None
+        and event_time_ns is not None
+        and bcid is not None
+    )
+    # Check event-key uniqueness using full 5-tuple (run, eventID, eventTime, eventTimeNSOffset, BCID)
+    # when present (NtupleDumperAlg.cxx:456-460), falling back cleanly to (run, eventID).
     n_dup_event_ids = 0
+    if has_5tuple:
+        event_key_fields = list(REAL_DATA_EVENT_ID_BRANCHES)
+    else:
+        event_key_fields = ["run", "eventID"]
     if n_evt > 0:
-        ev_pairs = np.empty(n_evt, dtype=[("r", "<i8"), ("e", "<i8")])
-        ev_pairs["r"] = run_number
-        ev_pairs["e"] = event_id
-        n_dup_event_ids = int(n_evt - np.unique(ev_pairs).size)
+        if has_5tuple:
+            ev_keys_u = np.empty(
+                n_evt,
+                dtype=[("r", "<i8"), ("e", "<i8"), ("t", "<i8"), ("tns", "<i8"), ("b", "<i8")],
+            )
+            ev_keys_u["r"] = run_number
+            ev_keys_u["e"] = event_id
+            ev_keys_u["t"] = event_time
+            ev_keys_u["tns"] = event_time_ns
+            ev_keys_u["b"] = bcid
+        else:
+            ev_keys_u = np.empty(n_evt, dtype=[("r", "<i8"), ("e", "<i8")])
+            ev_keys_u["r"] = run_number
+            ev_keys_u["e"] = event_id
+        n_dup_event_ids = int(n_evt - np.unique(ev_keys_u).size)
 
     if "Track_p0" in branches:
         counts = ak.to_numpy(ak.num(arr["Track_p0"])).astype(np.int32)
@@ -388,6 +437,16 @@ def _extract_mc_tree(
         if f"Track_X_at{tgt}" in branches and f"Track_Y_at{tgt}" in branches and tgt in PIXELPS_TARGETS:
             present_pixelps.append(tgt)
 
+    if event_time is not None:
+        out["evt_event_time"] = event_time
+        out["trk_event_time"] = np.repeat(event_time, counts)
+    if event_time_ns is not None:
+        out["evt_event_time_ns"] = event_time_ns
+        out["trk_event_time_ns"] = np.repeat(event_time_ns, counts)
+    if bcid is not None:
+        out["evt_bcid"] = bcid
+        out["trk_bcid"] = np.repeat(bcid, counts)
+
     for cb in cov_branches:
         out[f"trk_cov_{cb}"] = _flat(cb)
 
@@ -395,11 +454,15 @@ def _extract_mc_tree(
         "n_events": n_evt,
         "is_filtered": bool(is_filtered),
         "n_duplicate_event_ids": n_dup_event_ids,
+        "event_key_fields": event_key_fields,
+        "has_5tuple_event_key": bool(has_5tuple),
         "branch_length_mismatches": branch_length_mismatches,
         "n_valid_poca": int(np.sum(out["evt_valid_poca"] == 1)),
         "n_hp_secondaries": int(np.sum(is_hp_secondary)),
         "present_pixelps_targets": present_pixelps,
         "cov_branches": cov_branches,
+        "n_real_cov_branches": len(cov_branches),
+        "cov_status": "measured" if len(cov_branches) > 0 else "not_in_ntuple",
     }
     return out, diag
 
@@ -518,6 +581,7 @@ def verify_roundtrip(
     opposite: dict[str, np.ndarray],
     *,
     direction: str = "unspecified",
+    mode: str | None = None,
     expect_poca: bool = False,
     expect_pixelps: bool = False,
     tol_pos_mm: float = 1e-4,
@@ -528,28 +592,61 @@ def verify_roundtrip(
 ) -> dict[str, Any]:
     """Fail-closed cross-frame OFF<->ON roundtrip verifier.
 
-    - Aligns events by exact `(run_number, event_id)` and tracks by `(run_number, event_id, cand_idx)`.
+    - Aligns events by exact `(run, source_entry, eventID)` on unfiltered MC trees,
+      5-tuple `(run, eventID, eventTime, eventTimeNSOffset, BCID)` on real-data trees
+      when present, or `(run, eventID)` fallback on legacy NPZs; aligns tracks with `cand_idx`.
     - Checks strict finite & sentinel (`!= 999999`) validity mask equality (NEVER `np.nanmax` hiding NaNs!).
     - Checks kinematics (`x0..p0`, `charge`, `chi2`, `ndof`, `rmax`), ALL `X/Y/ThetaX/ThetaY_at*`
-      extrapolations, covariance branches if present, and POCA vertices (`vertex_chi2 > 0`,
-      `vertex_{x,y,z}`, `vertex_p{x,y,z,}{0,1}`).
+      extrapolations, explicit allowlisted covariance branches if present (`cov_status="not_in_ntuple"`
+      when none exist), and POCA vertices (`vertex_chi2 >= 0`, `vertex_{x,y,z}`, `vertex_p{x,y,z,}{0,1}`).
+    - Classifies `roundtrip_category`: `"mc_poca"` vs `"real_data_extrap_only"` (or `"mc_extrap_only"`).
     - FAILS if `n_compared_extrap == 0` or if `expect_poca` and `n_valid_poca_common == 0`!
     """
     failures: list[str] = []
+
+    def _has_5tuple_ev(d: dict[str, np.ndarray]) -> bool:
+        return (
+            "evt_event_time" in d
+            and "evt_event_time_ns" in d
+            and "evt_bcid" in d
+        )
+
+    use_unfiltered = (
+        int(primary["evt_event_id"].size) > 0
+        and int(opposite["evt_event_id"].size) > 0
+        and "evt_source_entry" in primary
+        and "evt_source_entry" in opposite
+        and bool(np.all(primary["evt_source_entry"] >= 0))
+        and bool(np.all(opposite["evt_source_entry"] >= 0))
+    )
+    use_5tuple = (not use_unfiltered) and _has_5tuple_ev(primary) and _has_5tuple_ev(opposite)
+    if use_unfiltered:
+        event_key_fields = ["run", "source_entry", "eventID"]
+    elif use_5tuple:
+        event_key_fields = list(REAL_DATA_EVENT_ID_BRANCHES)
+    else:
+        event_key_fields = ["run", "eventID"]
 
     def _ev_keys(d: dict[str, np.ndarray]) -> np.ndarray:
         n = int(d["evt_event_id"].size)
         runs = d.get("evt_run_number", np.zeros(n, dtype=np.int64))
         evts = d["evt_event_id"]
-        # If eventIDs are duplicated within the file (e.g. reused MC eventIDs across sub-files),
-        # fall back to (evt_source_entry, evt_event_id) when unfiltered.
-        src = d.get("evt_source_entry", np.full(n, -1, dtype=np.int64))
-        if n > 0 and np.all(src >= 0):
+        if use_unfiltered:
+            src = d["evt_source_entry"]
             dt = np.dtype([("r", "<i8"), ("s", "<i8"), ("e", "<i8")])
             k = np.empty(n, dtype=dt)
             k["r"] = runs
             k["s"] = src
             k["e"] = evts
+            return k
+        if use_5tuple:
+            dt = np.dtype([("r", "<i8"), ("e", "<i8"), ("t", "<i8"), ("tns", "<i8"), ("b", "<i8")])
+            k = np.empty(n, dtype=dt)
+            k["r"] = runs
+            k["e"] = evts
+            k["t"] = d["evt_event_time"]
+            k["tns"] = d["evt_event_time_ns"]
+            k["b"] = d["evt_bcid"]
             return k
         dt = np.dtype([("r", "<i8"), ("e", "<i8")])
         k = np.empty(n, dtype=dt)
@@ -580,14 +677,38 @@ def verify_roundtrip(
         n = int(d["trk_p0"].size)
         runs = d.get("trk_run_number", np.zeros(n, dtype=np.int64))
         evts = d.get("trk_event_id", np.zeros(n, dtype=np.int64))
-        src = d.get("trk_source_entry", np.full(n, -1, dtype=np.int64))
         cand = d.get("trk_cand_idx", np.arange(n, dtype=np.int32)).astype(np.int64)
-        if n > 0 and np.all(src >= 0):
+        if use_unfiltered:
+            src = d.get("trk_source_entry", np.full(n, -1, dtype=np.int64))
             dt = np.dtype([("r", "<i8"), ("s", "<i8"), ("e", "<i8"), ("c", "<i8")])
             k = np.empty(n, dtype=dt)
             k["r"] = runs
             k["s"] = src
             k["e"] = evts
+            k["c"] = cand
+            return k
+        if use_5tuple:
+            eidx = d.get("trk_evt_idx")
+            if "trk_event_time" in d:
+                tt = d["trk_event_time"]
+                ttns = d["trk_event_time_ns"]
+                tb = d["trk_bcid"]
+            elif eidx is not None and n > 0:
+                ei = eidx.astype(np.int64)
+                tt = d["evt_event_time"][ei]
+                ttns = d["evt_event_time_ns"][ei]
+                tb = d["evt_bcid"][ei]
+            else:
+                tt = np.zeros(n, dtype=np.int64)
+                ttns = np.zeros(n, dtype=np.int64)
+                tb = np.zeros(n, dtype=np.int64)
+            dt = np.dtype([("r", "<i8"), ("e", "<i8"), ("t", "<i8"), ("tns", "<i8"), ("b", "<i8"), ("c", "<i8")])
+            k = np.empty(n, dtype=dt)
+            k["r"] = runs
+            k["e"] = evts
+            k["t"] = tt
+            k["tns"] = ttns
+            k["b"] = tb
             k["c"] = cand
             return k
         dt = np.dtype([("r", "<i8"), ("e", "<i8"), ("c", "<i8")])
@@ -628,8 +749,18 @@ def verify_roundtrip(
             return (math.nan, mask_mis, 0)
         return (float(np.max(np.abs(a[both] - b[both]))), mask_mis, n_both)
 
+    if expect_poca:
+        roundtrip_category = "mc_poca"
+    elif mode is not None and mode.startswith("mc_"):
+        roundtrip_category = "mc_extrap_only"
+    else:
+        roundtrip_category = "real_data_extrap_only"
+
     rt: dict[str, Any] = {
         "direction": direction,
+        "roundtrip_category": roundtrip_category,
+        "poca_applicable": bool(expect_poca),
+        "event_key_fields": event_key_fields,
         "event_keys_match": ev_keys_match,
         "same_track_count": bool(tk_a.size == tk_b.size),
         "same_track_keys": same_track_keys,
@@ -641,8 +772,10 @@ def verify_roundtrip(
         "n_compared_extrap": 0,
         "max_abs_extrap_mm": math.nan,
         "max_abs_extrap_theta": math.nan,
+        "n_real_cov_branches": 0,
         "n_compared_cov": 0,
         "max_abs_cov": math.nan,
+        "cov_status": "not_in_ntuple",
         "n_valid_poca_primary": 0,
         "n_valid_poca_opposite": 0,
         "n_valid_poca_common": 0,
@@ -726,7 +859,7 @@ def verify_roundtrip(
             if missing_pps:
                 failures.append(f"missing_pixelps_targets({','.join(missing_pps)})")
 
-        # Covariance branches if present in both ntuples
+        # Covariance branches if present in both ntuples (strict explicit allowlist only!)
         cov_keys = sorted(k for k in primary if k.startswith("trk_cov_") and k in opposite)
         max_cov = -1.0
         n_cov = 0
@@ -738,8 +871,10 @@ def verify_roundtrip(
             if ncmp > 0 and math.isfinite(dmax):
                 max_cov = max(max_cov, dmax)
                 n_cov += ncmp
+        rt["n_real_cov_branches"] = len(cov_keys)
         rt["n_compared_cov"] = n_cov
         rt["max_abs_cov"] = max_cov if n_cov > 0 else math.nan
+        rt["cov_status"] = "measured" if len(cov_keys) > 0 else "not_in_ntuple"
         if n_cov > 0 and max_cov > tol_cov:
             failures.append(f"cov_exceed(max={max_cov})")
 
@@ -835,9 +970,56 @@ def main() -> int:
     parser.add_argument("--b1-raw-ntup-rc", type=int, default=0)
     parser.add_argument("--raw-reco-cond-bug-rc", type=int, default=0)
     parser.add_argument("--raw-ntup-overflow-bug-rc", type=int, default=0)
+    parser.add_argument("--setup-sh", default="", help="Arm setup.sh path for build provenance recording")
+    parser.add_argument("--git-sha", default="", help="Optional explicit build git SHA (auto-read from build_manifest.json if omitted)")
+    parser.add_argument("--rotated", action="store_true", help="Record whether rotated ACTS frame was active")
+    parser.add_argument("--mrd-enabled", action="store_true", help="Record whether MR D all-ON mode was active")
+    parser.add_argument("--mrd-switches-json", default="", help="JSON dict of individual MR D switches")
+    parser.add_argument("--ablation-switches-json", default="", help="JSON dict of Part 1 B1 ablation switches")
+    parser.add_argument("--reco-extra-json", default="", help="JSON list of reco_extra CLI flags")
+    parser.add_argument("--ntup-extra-json", default="", help="JSON list of ntup_extra CLI flags")
     parser.add_argument("--out-npz", type=Path, required=True)
     parser.add_argument("--out-summary", type=Path, required=True)
     args = parser.parse_args()
+
+    expected_git_sha: str | None = args.git_sha.strip() or None
+    installed_manifest_git_sha: str | None = None
+    if args.setup_sh:
+        bm_path = Path(args.setup_sh).parent / "build_manifest.json"
+        if bm_path.is_file():
+            try:
+                bm_data = json.loads(bm_path.read_text())
+            except Exception as exc:
+                print(f"ERROR: Failed to parse {bm_path}: {exc}", file=sys.stderr)
+                return 6
+            raw_msha = bm_data.get("git_sha") if isinstance(bm_data, dict) else None
+            if not isinstance(raw_msha, str) or not sha_matches(raw_msha, raw_msha):
+                print(
+                    f"ERROR: Missing or invalid git_sha in {bm_path}: {raw_msha!r}",
+                    file=sys.stderr,
+                )
+                return 6
+            installed_manifest_git_sha = raw_msha.strip()
+            if expected_git_sha is not None and not sha_matches(installed_manifest_git_sha, expected_git_sha):
+                print(
+                    f"ERROR: Installed build_manifest.json git_sha={installed_manifest_git_sha} "
+                    f"does not match expected_git_sha={expected_git_sha} ({bm_path})",
+                    file=sys.stderr,
+                )
+                return 6
+    resolved_git_sha: str | None = installed_manifest_git_sha or expected_git_sha
+    mrd_switches = (
+        json.loads(args.mrd_switches_json)
+        if args.mrd_switches_json and args.mrd_switches_json.strip() not in ("", "{}")
+        else {}
+    )
+    ablation_switches = (
+        json.loads(args.ablation_switches_json)
+        if args.ablation_switches_json and args.ablation_switches_json.strip() not in ("", "{}")
+        else {}
+    )
+    reco_extra = json.loads(args.reco_extra_json) if args.reco_extra_json and args.reco_extra_json.strip() else []
+    ntup_extra = json.loads(args.ntup_extra_json) if args.ntup_extra_json and args.ntup_extra_json.strip() else []
 
     timing = parse_time_v(args.reco_time)
     if args.log_summary is not None and args.log_summary.is_file():
@@ -857,7 +1039,7 @@ def main() -> int:
 
     summary: dict[str, Any] = {
         "status": "ok",
-        "schema_version": 2,
+        "schema_version": 3,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "host": socket.getfqdn(),
         "mode": args.mode,
@@ -867,6 +1049,17 @@ def main() -> int:
         "input_file": args.input_file,
         "skip": args.skip,
         "nevents_requested": args.nevents,
+        "setup_sh": args.setup_sh,
+        "expected_git_sha": expected_git_sha,
+        "installed_manifest_git_sha": installed_manifest_git_sha,
+        "git_sha": resolved_git_sha,
+        "build_git_sha": resolved_git_sha,
+        "rotated": bool(args.rotated),
+        "mrd_enabled": bool(args.mrd_enabled),
+        "mrd_switches": mrd_switches,
+        "ablation_switches": ablation_switches,
+        "reco_extra": reco_extra,
+        "ntup_extra": ntup_extra,
         "b1_raw_ntup_rc": args.b1_raw_ntup_rc,
         "raw_reco_cond_bug_rc": args.raw_reco_cond_bug_rc,
         "raw_ntup_overflow_bug_rc": args.raw_ntup_overflow_bug_rc,
@@ -888,6 +1081,9 @@ def main() -> int:
         summary["n_events"] = fwd_diag["n_events"]
         summary["evt_entry_is_filtered"] = fwd_diag["is_filtered"]
         summary["n_duplicate_event_ids"] = fwd_diag["n_duplicate_event_ids"]
+        summary["event_key_fields"] = fwd_diag["event_key_fields"]
+        summary["cov_status"] = fwd_diag["cov_status"]
+        summary["n_real_cov_branches"] = fwd_diag["n_real_cov_branches"]
         summary["n_tracks_fwd"] = int(fwd["trk_p0"].size)
         summary["n_matched_fwd"] = int(np.sum(fwd["trk_matched"] == 1))
         summary["n_hp_secondaries_fwd"] = fwd_diag["n_hp_secondaries"]
@@ -920,6 +1116,7 @@ def main() -> int:
                 fwd,
                 opp,
                 direction=args.roundtrip_direction,
+                mode=args.mode,
                 expect_poca=args.expect_poca_roundtrip,
                 expect_pixelps=args.expect_pixelps_roundtrip,
             )

@@ -1,24 +1,59 @@
-From 5420395eda416a479b501732b580c88f1b5e9292 Mon Sep 17 00:00:00 2001
+From 432aae3481524a42a7e37c294d0bd63f048c676e Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:22:36 +0100
-Subject: [PATCH] fix(tracking,cli): zero-drift prerequisite CLI, lifetime,
- null-guard, and CKF2 safety fixes
+Subject: [PATCH] fix(tracking,cli): zero-drift prerequisite CLI, R1
+ low-hit/branch-sync, R3 Layer-1 writer safety, and CKF2 fixes
 
 ---
+ .../Reconstruction/CMakeLists.txt             |   8 +
  .../Reconstruction/scripts/faser_reco.py      |   2 +-
- PhysicsAnalysis/NtupleDumper/CMakeLists.txt   |   6 +
- .../scripts/faser_ntuple_maker.py             |  23 +--
- .../test/test_faser_ntuple_maker_cli.py       | 151 ++++++++++++++++++
- .../OverlayRDO/src/OverlayRDOAlg.cxx          |  29 +++-
- .../OverlayRDO/src/SelectRDOAlg.cxx           |  23 ++-
+ .../test/test_writer_layer1_safety.py         | 312 +++++++++++++++
+ PhysicsAnalysis/NtupleDumper/CMakeLists.txt   |  33 ++
+ .../scripts/faser_ntuple_maker.py             |  29 +-
+ .../NtupleDumper/src/NtupleDumperAlg.cxx      |  51 ++-
+ .../NtupleDumperLowHitTestProducerAlg.cxx     | 298 ++++++++++++++
+ .../test/NtupleDumperLowHitTestProducerAlg.h  |  47 +++
+ .../NtupleDumperTestComponents_entries.cxx    |   7 +
+ .../test/test_faser_ntuple_maker_cli.py       | 170 ++++++++
+ .../test_low_hit_purity_and_branch_sync.py    | 365 ++++++++++++++++++
+ .../OverlayRDO/src/OverlayRDOAlg.cxx          |  29 +-
+ .../OverlayRDO/src/SelectRDOAlg.cxx           |  23 +-
  .../ActsInterop/ActsInterop/Measurement.h     |   2 +-
- .../src/FaserActsLayerBuilder.cxx             |  18 +++
- .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  64 +++++++-
+ .../src/FaserActsLayerBuilder.cxx             |  18 +
+ .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  64 ++-
  .../Acts/FaserActsKalmanFilter/src/CKF2.h     |   5 +
- .../src/KalmanFitterTool.cxx                  | 100 ++++++------
- 11 files changed, 348 insertions(+), 75 deletions(-)
+ .../src/CreateTrkTrackTool.cxx                |   5 +-
+ .../src/KalmanFitterTool.cxx                  | 100 ++---
+ .../src/RootSeedWriteTool.cxx                 |  60 +--
+ .../src/RootSeedWriteTool.h                   |   6 +-
+ .../src/RootTrajectorySummaryWriterTool.cxx   | 172 +++++----
+ .../src/RootTrajectorySummaryWriterTool.h     |   4 +-
+ .../RootTrajectoryStatesWriterTool.h          |   4 +-
+ .../src/RootTrajectoryStatesWriterTool.cxx    |  33 +-
+ 25 files changed, 1624 insertions(+), 223 deletions(-)
+ create mode 100644 Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.cxx
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.h
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/NtupleDumperTestComponents_entries.cxx
  create mode 100644 PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/test_low_hit_purity_and_branch_sync.py
 
+diff --git a/Control/CalypsoExample/Reconstruction/CMakeLists.txt b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+index b2cc7b4e..1e020077 100644
+--- a/Control/CalypsoExample/Reconstruction/CMakeLists.txt
++++ b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+@@ -50,3 +50,11 @@ atlas_add_test( ProdRecoTI12-03-2022
+     PROPERTIES TIMEOUT 300
+     POST_EXEC_SCRIPT nopost.sh
+   )
++
++atlas_add_test( WriterLayer1Safety_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_writer_layer1_safety.py
++    --raw-file ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++    --hits-file ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/FaserMC-MC24_PG_muon_fasernu_100GeV-100012-00000-HITS.root
++    PROPERTIES TIMEOUT 600
++    POST_EXEC_SCRIPT nopost.sh
++  )
 diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
 index 5b013496..6ceb869f 100755
 --- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
@@ -32,17 +67,362 @@ index 5b013496..6ceb869f 100755
  
  if useCKF:
      # Enable ACTS material corrections, this crashes testbeam geometries
+diff --git a/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py b/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+new file mode 100644
+index 00000000..d896ec68
+--- /dev/null
++++ b/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+@@ -0,0 +1,312 @@
++#!/usr/bin/env python3
++"""Layer-1 writer crash-safety regression test (R3).
++
++Exercises the three crash-prone diagnostic writer paths on repo-local inputs:
++  Subtest A (Real data with clusters + diagnostics ON):
++    Runs CKF2 on Faser-Physics-007833-00003-TrigMask08.raw with isMC=False,
++    noDiagnostics=False, seedWriter=True, SummaryWriter=True, StatesWriter=True.
++    Verifies exit 0, non-empty ROOT trees, and equal vector branch lengths.
++  Subtest B (MC missing SCT_Hits):
++    Digitizes 3 events of 100012-HITS.root and runs CKF2 with all 3 writers enabled
++    and FaserSiHitCollection='Missing_SCT_Hits'. Verifies warning logged, exit 0,
++    and equal vector branch lengths.
++  Subtest C (Failed truth extrapolation in RootTrajectorySummaryWriterTool):
++    Overrides RootTrajectorySummaryWriterTool.ExtrapolationTool.MaxSteps=1 on MC
++    so extrapolateToReferenceSurface returns std::nullopt. Verifies warning logged,
++    exit 0, and equal vector branch lengths across all per-track summary branches.
++"""
++
++import argparse
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++
++def _check_equal_vector_lengths(root_path: Path, tree_name: str, branches: tuple[str, ...], label: str) -> int:
++    import ROOT
++
++    if not root_path.is_file():
++        raise FileNotFoundError(f"[{label}] Expected writer output file missing: {root_path}")
++    tf = ROOT.TFile.Open(str(root_path))
++    if not tf or tf.IsZombie():
++        raise RuntimeError(f"[{label}] Could not open {root_path}")
++    tree = tf.Get(tree_name)
++    if not tree:
++        raise RuntimeError(f"[{label}] Missing TTree '{tree_name}' in {root_path}")
++    n_entries = int(tree.GetEntries())
++    if n_entries == 0:
++        raise AssertionError(f"[{label}] TTree '{tree_name}' has 0 entries")
++    for bname in branches:
++        if not tree.GetBranch(bname):
++            raise AssertionError(f"[{label}] Missing branch '{bname}' in {root_path}")
++    for i in range(n_entries):
++        tree.GetEntry(i)
++        ref_len = len(getattr(tree, branches[0]))
++        for bname in branches[1:]:
++            cur_len = len(getattr(tree, bname))
++            if cur_len != ref_len:
++                raise AssertionError(
++                    f"[{label}] Entry {i}: len({bname})={cur_len} != len({branches[0]})={ref_len}"
++                )
++    tf.Close()
++    return n_entries
++
++
++def _run_ckf_diagnostics(
++    input_file: Path,
++    mode: str,
++    nevents: int,
++    out_tag: str,
++) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from FaserActsKalmanFilter.CKF2Config import CKF2Cfg
++    from TrackerPrepRawDataFormation.TrackerPrepRawDataFormationConfig import (
++        FaserSCT_ClusterizationCfg,
++    )
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++    from TrackerSegmentFit.TrackerSegmentFitConfig import SegmentFitAlgCfg
++    from TrackerSpacePointFormation.TrackerSpacePointFormationConfig import (
++        TrackerSpacePointFinderCfg,
++    )
++
++    Configurable.configurableRun3Behavior = True
++    is_mc = mode != "real_data"
++
++    flags = initConfigFlags()
++    flags.Input.Files = [str(input_file)]
++    flags.Input.isMC = is_mc
++    flags.IOVDb.DatabaseInstance = "OFLP200" if is_mc else "CONDBR3"
++    if is_mc:
++        flags.GeoModel.FaserVersion = "FASERNU-04"
++        flags.IOVDb.GlobalTag = "OFLCOND-FASER-06"
++        flags.Input.ProjectName = "mc20"
++    else:
++        flags.GeoModel.FaserVersion = "FASERNU-03"
++        flags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
++        flags.Input.ProjectName = "data22"
++        flags.Input.TypedCollections = []
++        flags.Input.MetadataItems = []
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.TrackingGeometry.MaterialSource = (
++        "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++    )
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    if is_mc:
++        from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++        acc.merge(PoolReadCfg(flags))
++    else:
++        from FaserByteStreamCnvSvc.FaserByteStreamCnvSvcConfig import FaserByteStreamCnvSvcCfg
++        acc.merge(FaserByteStreamCnvSvcCfg(flags))
++
++    acc.merge(FaserGeometryCfg(flags))
++    acc.merge(FaserSCT_ClusterizationCfg(flags, DataObjectName="SCT_RDOs", checkBadChannels=True))
++    acc.merge(TrackerSpacePointFinderCfg(flags))
++    acc.merge(
++        SegmentFitAlgCfg(
++            flags,
++            ReducedChi2Cut=25.0,
++            SharedHitFraction=0.61,
++            MinClustersPerFit=5,
++            TanThetaXZCut=0.083,
++        )
++    )
++    acc.merge(GhostBustersCfg(flags))
++    acc.merge(
++        CKF2Cfg(
++            flags,
++            actsOutputTag=out_tag,
++            maskedLayers=[0, 1, 2, 3, 4, 5],
++            name="CKF_WriterSafety",
++            OutputCollection="CKFTrackCollectionWithoutIFT",
++            BackwardPropagation=False,
++            noDiagnostics=False,
++            seedWriter=(mode != "failed_truth_extrap"),
++            SummaryWriter=True,
++            StatesWriter=(mode != "failed_truth_extrap"),
++        )
++    )
++
++    ckf = acc.getEventAlgo("CKF_WriterSafety")
++    if mode == "missing_sihits":
++        ckf.RootSeedWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++        ckf.RootTrajectorySummaryWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++        ckf.RootTrajectoryStatesWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++    elif mode == "failed_truth_extrap":
++        failing_extrap = CompFactory.FaserActsExtrapolationTool(
++            "FailingTruthExtrapolationTool",
++            MaxSteps=1,
++            TrackingGeometryTool=ckf.TrackingGeometryTool,
++        )
++        ckf.RootTrajectorySummaryWriterTool.ExtrapolationTool = failing_extrap
++
++    if not is_mc:
++        replica = acc.getService("DBReplicaSvc")
++        replica.COOLSQLiteVetoPattern = ""
++        replica.UseCOOLSQLite = True
++        replica.UseCOOLFrontier = False
++        replica.UseGeomSQLite = True
++
++    sc = acc.run(maxEvents=nevents)
++    return 0 if sc.isSuccess() else 1
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--raw-file", type=Path, default=None)
++    parser.add_argument("--hits-file", type=Path, default=None)
++    parser.add_argument("--run-mode", choices=("real_data", "missing_sihits", "failed_truth_extrap"), default=None)
++    parser.add_argument("--input-file", type=Path, default=None)
++    parser.add_argument("--nevents", type=int, default=5)
++    parser.add_argument("--out-tag", default="writer_safety")
++    args = parser.parse_args()
++
++    if args.run_mode is not None:
++        if args.input_file is None:
++            raise ValueError("--input-file is required with --run-mode")
++        return _run_ckf_diagnostics(args.input_file.resolve(), args.run_mode, args.nevents, args.out_tag)
++
++    if args.raw_file is None or args.hits_file is None:
++        raise ValueError("--raw-file and --hits-file are required")
++
++    this_script = str(Path(__file__).resolve())
++    seed_branches = ("seedIndex", "nClusters", "nMeasurements", "majorityParticleId", "t_p")
++    summary_branches = ("track_nr", "nStates", "majorityParticleId", "t_p", "eLOC0_fit", "hasFittedParams")
++
++    with TemporaryDirectory(prefix="FaserWriterLayer1Safety-") as workdir:
++        wdir = Path(workdir)
++
++        # Subtest A: Real data with clusters + all 3 writers enabled.
++        dir_a = wdir / "subtest_a_real_data"
++        dir_a.mkdir()
++        proc_a = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "real_data",
++                "--input-file", str(args.raw_file.resolve()),
++                "--nevents", "10",
++                "--out-tag", "real_data",
++            ],
++            cwd=dir_a,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_a.returncode != 0:
++            print(proc_a.stdout[-2500:])
++            print(proc_a.stderr[-2500:])
++            raise RuntimeError(f"Subtest A (real data) exited {proc_a.returncode}")
++        n_seed_a = _check_equal_vector_lengths(
++            dir_a / "real_data_seed_summary_circleFitTrackSeedTool.root",
++            "tree",
++            seed_branches,
++            "SubtestA_seed",
++        )
++        n_sum_a = _check_equal_vector_lengths(
++            dir_a / "real_data_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestA_summary",
++        )
++        if not (dir_a / "real_data_track_states_ckf.root").is_file():
++            raise FileNotFoundError("Subtest A missing real_data_track_states_ckf.root")
++        print(f"PASS [Subtest A real_data]: seed_entries={n_seed_a}, summary_entries={n_sum_a}")
++
++        # Digitize 3 MC events for Subtests B and C.
++        digi_dir = wdir / "mc_digi"
++        digi_dir.mkdir()
++        subprocess.run(
++            [
++                "faser_digi.py",
++                "--geom", "TI12MC04",
++                "--legacy-ecal-hit-ids",
++                "-n", "3",
++                str(args.hits_file.resolve()),
++            ],
++            cwd=digi_dir,
++            check=True,
++        )
++        rdo_files = sorted(digi_dir.glob("*-RDO.root"))
++        if not rdo_files:
++            raise FileNotFoundError("Digitization produced no RDO file")
++        mc_rdo = rdo_files[0]
++
++        # Subtest B: MC missing SCT_Hits.
++        dir_b = wdir / "subtest_b_missing_sihits"
++        dir_b.mkdir()
++        proc_b = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "missing_sihits",
++                "--input-file", str(mc_rdo),
++                "--nevents", "3",
++                "--out-tag", "missing_sihits",
++            ],
++            cwd=dir_b,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_b.returncode != 0:
++            print(proc_b.stdout[-2500:])
++            print(proc_b.stderr[-2500:])
++            raise RuntimeError(f"Subtest B (missing SCT_Hits) exited {proc_b.returncode}")
++        if "FaserSiHitCollection not valid." not in (proc_b.stdout + proc_b.stderr):
++            raise AssertionError("Subtest B did not log expected 'FaserSiHitCollection not valid.' warning")
++        _check_equal_vector_lengths(
++            dir_b / "missing_sihits_seed_summary_circleFitTrackSeedTool.root",
++            "tree",
++            seed_branches,
++            "SubtestB_seed",
++        )
++        _check_equal_vector_lengths(
++            dir_b / "missing_sihits_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestB_summary",
++        )
++        print("PASS [Subtest B missing_sihits]: warning logged, clean exit, balanced branches")
++
++        # Subtest C: Forced truth-extrapolation failure in RootTrajectorySummaryWriterTool.
++        dir_c = wdir / "subtest_c_failed_truth_extrap"
++        dir_c.mkdir()
++        proc_c = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "failed_truth_extrap",
++                "--input-file", str(mc_rdo),
++                "--nevents", "3",
++                "--out-tag", "failed_extrap",
++            ],
++            cwd=dir_c,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_c.returncode != 0:
++            print(proc_c.stdout[-2500:])
++            print(proc_c.stderr[-2500:])
++            raise RuntimeError(f"Subtest C (failed truth extrap) exited {proc_c.returncode}")
++        if "Truth extrapolation failed for track" not in (proc_c.stdout + proc_c.stderr):
++            raise AssertionError("Subtest C did not trigger expected 'Truth extrapolation failed' path")
++        _check_equal_vector_lengths(
++            dir_c / "failed_extrap_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestC_summary",
++        )
++        print("PASS [Subtest C failed_truth_extrap]: warning logged, clean exit, balanced branches")
++
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
 diff --git a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
-index 2ada61ec..4fd1a6a1 100644
+index 2ada61ec..5ef70f4e 100644
 --- a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
 +++ b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
-@@ -30,6 +30,12 @@ atlas_add_component(
+@@ -30,6 +30,39 @@ atlas_add_component(
                  PixelRecHit
      PRIVATE_LINK_LIBRARIES nlohmann_json::nlohmann_json )
  
++atlas_add_component(
++        NtupleDumperTestComponents
++        test/NtupleDumperLowHitTestProducerAlg.h
++        test/NtupleDumperLowHitTestProducerAlg.cxx
++        test/NtupleDumperTestComponents_entries.cxx
++        LINK_LIBRARIES
++                AthenaBaseComps
++                StoreGateLib
++                TrkTrack
++                TrkParameters
++                TrkEventPrimitives
++                TrackerIdentifier
++                TrackerPrepRawData
++                TrackerRIO_OnTrack
++                TrackerReadoutGeometry
++                TrackerSimData
++                GeoPrimitives
++)
++
 +atlas_add_test( FaserNtupleMakerCLI_test
 +    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_faser_ntuple_maker_cli.py
 +    PROPERTIES TIMEOUT 120
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
++atlas_add_test( NtupleDumper_LowHitPurityAndBranchSync_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_low_hit_purity_and_branch_sync.py
++    --raw-file ${CMAKE_CURRENT_SOURCE_DIR}/../../Control/CalypsoExample/rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++    --hits-file ${CMAKE_CURRENT_SOURCE_DIR}/../../Control/CalypsoExample/rawdata/FaserMC-MC24_PG_muon_fasernu_100GeV-100012-00000-HITS.root
++    PROPERTIES TIMEOUT 600
 +    POST_EXEC_SCRIPT nopost.sh
 +  )
 +
@@ -50,10 +430,30 @@ index 2ada61ec..4fd1a6a1 100644
  atlas_install_scripts( scripts/*.py scripts/*.sh )
   
 diff --git a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
-index dc7af91e..20673694 100755
+index dc7af91e..4e263fc5 100755
 --- a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
 +++ b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
-@@ -364,23 +364,24 @@ if args.CKFTrackType == "backward":
+@@ -157,6 +157,10 @@ if filepath.is_dir():
+         filelist.append(filestr)
+     # End of loop over segments
+ 
++    if len(filelist) == 0:
++        print(f"Found no files for {args.path}!")
++        sys.exit(1)
++
+     # Parse name to create outfile
+     firstfile = Path(filelist[0])
+     firststem = str(firstfile.stem)
+@@ -222,7 +226,7 @@ else:
+ 
+ # Print out what we found
+ if len(filelist) == 0:
+-    print("Found no files for {args.path}!")
++    print(f"Found no files for {args.path}!")
+     sys.exit(1)
+ elif len(filelist) == 1:
+     print("Processing file:")
+@@ -364,23 +368,24 @@ if args.CKFTrackType == "backward":
          grl_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionBackwardWithoutIFT"
          grl_kwargs['TrackCollection'] = "CKFTrackCollectionBackward"
  elif args.CKFTrackType == "merge":
@@ -87,7 +487,7 @@ index dc7af91e..20673694 100755
  elif args.CKFTrackType != "forward":
      #The value is neither forward, backward, or merge, therefore it is an invalid value
      print(f"Unknown CKF Tracks Type {args.CKFTrackType}, possible values are forward, backward, and merge")
-@@ -399,10 +400,12 @@ else:
+@@ -399,10 +404,12 @@ else:
      
  # algorithm
  from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
@@ -101,12 +501,495 @@ index dc7af91e..20673694 100755
  
  from AthenaConfiguration.ComponentFactory import CompFactory
  AthenaEventLoopMgr = CompFactory.AthenaEventLoopMgr()
+diff --git a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
+index 90cd4191..be3cc607 100644
+--- a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
++++ b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
+@@ -1735,42 +1735,54 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+   for (const Trk::Track* track : *trackCollection)
+   {
+     if (track == nullptr) continue;
++    const auto* measurements = track->measurementsOnTrack();
++    if (measurements == nullptr || measurements->empty()) continue;
+ 
+     std::set<std::pair<int, int>> layerMap;
+     std::set<int> stationMap;
+     // Check for hit in the three downstream stations
+     HitSet hitSet {24};
+-    for (auto measurement : *(track->measurementsOnTrack())) {
+-        const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
++    unsigned int nSctMeasurements = 0;
++    const Tracker::FaserSCT_ClusterOnTrack* firstSctCluster = nullptr;
++    for (auto measurement : *measurements) {
++        const Tracker::FaserSCT_ClusterOnTrack* cluster =
++            dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+         if (cluster != nullptr) {
++            if (firstSctCluster == nullptr) {
++                firstSctCluster = cluster;
++            }
++            ++nSctMeasurements;
+             Identifier id = cluster->identify();
+             int station = m_sctHelper->station(id);
+             int layer = m_sctHelper->layer(id);
+             int side = m_sctHelper->side(id);
+             stationMap.emplace(station);
+             layerMap.emplace(station, layer);
+-            hitSet.set(23 - (station * 6 + layer * 2 + side));
++            const int bitIdx = 23 - (station * 6 + layer * 2 + side);
++            if (bitIdx >= 0 && bitIdx < 24) {
++                hitSet.set(bitIdx);
++            }
+         }
+     }
+ 
+-    m_hitSet.push_back(hitSet.to_ulong());
+-    m_nMeasurements.push_back((track->measurementsOnTrack())->size());
+-
++    if (firstSctCluster == nullptr || nSctMeasurements == 0) continue;
+     if (stationMap.count(1) == 0 || stationMap.count(2) == 0 || stationMap.count(3) == 0) continue;
+-    
++    if (track->trackParameters() == nullptr || track->trackParameters()->empty()) continue;
++
+     const Trk::TrackParameters* upstreamParameters = track->trackParameters()->front();
+     const Trk::TrackParameters* downstreamParameters = track->trackParameters()->back();
+ 
+     if ((upstreamParameters == nullptr) || (downstreamParameters == nullptr)) continue;
++    if (track->fitQuality() == nullptr) continue;
+ 
+-	  m_nLayers.push_back(layerMap.size());
++    // Push ALL per-track branches synchronously AFTER every rejection filter:
++    m_hitSet.push_back(hitSet.to_ulong());
++    m_nMeasurements.push_back(nSctMeasurements);
++    m_nLayers.push_back(layerMap.size());
+ 
+     m_Chi2.push_back(track->fitQuality()->chiSquared());
+     m_DoF.push_back(track->fitQuality()->numberDoF());
+-    const Trk::MeasurementBase *measurement = track->measurementsOnTrack()->front();
+-    const Tracker::FaserSCT_ClusterOnTrack* cluster =
+-      dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+-    Identifier id = cluster->identify();
++    Identifier id = firstSctCluster->identify();
+     m_module_eta0.push_back(m_sctHelper->eta_module(id));
+     m_module_phi0.push_back(m_sctHelper->phi_module(id));
+ 
+@@ -1811,9 +1823,10 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+     m_y_atMaxRadius.push_back(positionAtMaxRadius.y());
+     m_z_atMaxRadius.push_back(positionAtMaxRadius.z());
+ 
+-    if ((m_Chi2.back() / m_DoF.back() < m_maxChi2NDOF) &&
++    if ((m_DoF.back() > 0.0) &&
++        (m_Chi2.back() / m_DoF.back() < m_maxChi2NDOF) &&
+         (m_nLayers.back() >= m_minLayers) &&
+-        (m_DoF.back() + 5 >= m_minHits) &&
++        (nSctMeasurements >= m_minHits) &&
+         (m_r_atMaxRadius.back() < 95)) {
+       goodTracks.push_back(track);
+     }
+@@ -1846,11 +1859,13 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+       else
+       {
+         ATH_MSG_INFO("NtupleDumper: track marked with neither forward or backward tracking");
++        m_isForward.push_back(false);
+       }
+     }
+     else
+     {
+       ATH_MSG_INFO("NtupleDumper: Invalid track type given");
++      m_isForward.push_back(false);
+     }
+     
+     if (isMC) { // if simulation, store track truth info as well
+@@ -1868,8 +1883,12 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+           m_t_pdg_parent.push_back(0);
+           m_t_barcode_parent.push_back(-1);
+         }
+-        // the track fit eats up 5 degrees of freedom, thus the number of hits on track is m_DoF + 5
+-        m_t_truthHitRatio.push_back(hitCount / (m_DoF.back() + 5));
++        // Match TrackTruthMatchingTool denominator: count of FaserSCT_ClusterOnTrack measurements
++        const double truthHitRatio =
++            (nSctMeasurements > 0 && hitCount >= 0)
++                ? (static_cast<double>(hitCount) / static_cast<double>(nSctMeasurements))
++                : 0.0;
++        m_t_truthHitRatio.push_back(truthHitRatio);
+         m_isFiducial.push_back(m_fiducialParticleTool->isFiducial(truthParticle->barcode()));
+         auto positions = m_fiducialParticleTool->getTruthPositions(truthParticle->barcode());
+         for (int station = 0; station < 4; ++station) {
+diff --git a/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.cxx b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.cxx
+new file mode 100644
+index 00000000..3bffaab3
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.cxx
+@@ -0,0 +1,298 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "NtupleDumperLowHitTestProducerAlg.h"
++
++#include "TrackerIdentifier/FaserSCT_ID.h"
++#include "TrackerPrepRawData/FaserSCT_Cluster.h"
++#include "TrackerPrepRawData/FaserSCT_ClusterCollection.h"
++#include "TrackerPrepRawData/FaserSiWidth.h"
++#include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
++#include "TrackerReadoutGeometry/SiDetectorElement.h"
++#include "TrkEventPrimitives/FitQuality.h"
++#include "TrkEventPrimitives/FitQualityOnSurface.h"
++#include "TrkEventPrimitives/LocalParameters.h"
++#include "TrkParameters/TrackParameters.h"
++#include "TrkTrack/Track.h"
++#include "TrkTrack/TrackStateOnSurface.h"
++
++#include <algorithm>
++#include <bitset>
++#include <map>
++#include <memory>
++#include <vector>
++
++namespace {
++
++struct ClusterStateRef {
++  const Tracker::FaserSCT_ClusterOnTrack* cot{nullptr};
++  const Trk::TrackParameters* tp{nullptr};
++  int station{-1};
++};
++
++}  // namespace
++
++NtupleDumperLowHitTestProducerAlg::NtupleDumperLowHitTestProducerAlg(
++    const std::string& name, ISvcLocator* pSvcLocator)
++    : AthReentrantAlgorithm(name, pSvcLocator) {}
++
++StatusCode NtupleDumperLowHitTestProducerAlg::initialize() {
++  ATH_CHECK(detStore()->retrieve(m_sctHelper, "FaserSCT_ID"));
++  ATH_CHECK(m_inputTrackKey.initialize());
++  ATH_CHECK(m_simDataKey.initialize());
++  ATH_CHECK(m_outputTrackKey.initialize());
++  ATH_CHECK(m_outputClusterKey.initialize());
++  return StatusCode::SUCCESS;
++}
++
++StatusCode NtupleDumperLowHitTestProducerAlg::execute(const EventContext& ctx) const {
++  SG::ReadHandle<TrackCollection> inputTracks{m_inputTrackKey, ctx};
++  ATH_CHECK(inputTracks.isValid());
++
++  SG::ReadHandle<TrackerSimDataCollection> simData{m_simDataKey, ctx};
++  ATH_CHECK(simData.isValid());
++
++  auto outClusters =
++      std::make_unique<Tracker::FaserSCT_ClusterContainer>(m_sctHelper->wafer_hash_max());
++  std::map<IdentifierHash, std::unique_ptr<Tracker::FaserSCT_ClusterCollection>> synthColls;
++
++  auto makeUnmatchedCluster = [&](const ClusterStateRef& ref) -> const Tracker::FaserSCT_Cluster* {
++    const TrackerDD::SiDetectorElement* detEl = ref.cot->detectorElement();
++    if (detEl == nullptr) {
++      return nullptr;
++    }
++    const Identifier waferId = detEl->identify();
++    const IdentifierHash waferHash = m_sctHelper->wafer_hash(waferId);
++    Identifier unmatchedStripId;
++    bool found = false;
++    for (int strip = 0; strip < 768; ++strip) {
++      const Identifier candidate = m_sctHelper->strip_id(waferId, strip);
++      if (simData->count(candidate) == 0) {
++        unmatchedStripId = candidate;
++        found = true;
++        break;
++      }
++    }
++    if (!found) {
++      return nullptr;
++    }
++    auto& coll = synthColls[waferHash];
++    if (!coll) {
++      coll = std::make_unique<Tracker::FaserSCT_ClusterCollection>(waferHash);
++      coll->setIdentifier(waferId);
++    }
++    Amg::MatrixX cov = Amg::MatrixX::Identity(2, 2);
++    auto* clus = new Tracker::FaserSCT_Cluster(
++        unmatchedStripId,
++        Amg::Vector2D(0.0, 0.0),
++        std::vector<Identifier>{unmatchedStripId},
++        Tracker::FaserSiWidth(Amg::Vector2D(1.0, 1.0)),
++        detEl,
++        cov);
++    coll->push_back(clus);
++    return clus;
++  };
++
++  // Find a 3-station input track with >= 14 SCT clusters matched to the track's dominant
++  // truth barcode across stations 1, 2, 3 (filtering out delta-ray / secondary clusters).
++  std::vector<ClusterStateRef> allMatched;
++  std::vector<ClusterStateRef> st1;
++  std::vector<ClusterStateRef> st2;
++  std::vector<ClusterStateRef> st3;
++  for (const Trk::Track* trk : *inputTracks) {
++    if (trk == nullptr || trk->trackStateOnSurfaces() == nullptr) {
++      continue;
++    }
++    struct TaggedClusterRef {
++      ClusterStateRef ref;
++      std::vector<int> barcodes;
++    };
++    std::vector<TaggedClusterRef> candidates;
++    std::map<int, std::size_t> barcodeCounts;
++    for (const Trk::TrackStateOnSurface* tsos : *trk->trackStateOnSurfaces()) {
++      if (tsos == nullptr || tsos->measurementOnTrack() == nullptr ||
++          tsos->trackParameters() == nullptr) {
++        continue;
++      }
++      const auto* cot =
++          dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(tsos->measurementOnTrack());
++      if (cot == nullptr || cot->prepRawData() == nullptr || cot->detectorElement() == nullptr) {
++        continue;
++      }
++      std::vector<int> clusterBarcodes;
++      for (const Identifier rdoId : cot->prepRawData()->rdoList()) {
++        if (simData->count(rdoId) == 0) {
++          continue;
++        }
++        for (const TrackerSimData::Deposit& deposit : simData->at(rdoId).getdeposits()) {
++          const int barcode = deposit.first.barcode();
++          if (std::find(clusterBarcodes.begin(), clusterBarcodes.end(), barcode) ==
++              clusterBarcodes.end()) {
++            clusterBarcodes.push_back(barcode);
++          }
++        }
++      }
++      if (clusterBarcodes.empty()) {
++        continue;
++      }
++      for (const int barcode : clusterBarcodes) {
++        if (barcode > 0) {
++          barcodeCounts[barcode] += 1u;
++        }
++      }
++      const int station = m_sctHelper->station(cot->identify());
++      candidates.push_back({ClusterStateRef{cot, tsos->trackParameters(), station},
++                            std::move(clusterBarcodes)});
++    }
++    if (barcodeCounts.empty()) {
++      continue;
++    }
++    int dominantBarcode = -1;
++    std::size_t dominantCount = 0;
++    for (const auto& [barcode, count] : barcodeCounts) {
++      if (count > dominantCount) {
++        dominantCount = count;
++        dominantBarcode = barcode;
++      }
++    }
++    auto populateForBarcode = [&](bool pureOnly) {
++      allMatched.clear();
++      st1.clear();
++      st2.clear();
++      st3.clear();
++      for (const TaggedClusterRef& item : candidates) {
++        const bool hasDom = std::find(item.barcodes.begin(), item.barcodes.end(),
++                                      dominantBarcode) != item.barcodes.end();
++        if (!hasDom) {
++          continue;
++        }
++        if (pureOnly && item.barcodes.size() != 1u) {
++          continue;
++        }
++        allMatched.push_back(item.ref);
++        if (item.ref.station == 1) {
++          st1.push_back(item.ref);
++        } else if (item.ref.station == 2) {
++          st2.push_back(item.ref);
++        } else if (item.ref.station == 3) {
++          st3.push_back(item.ref);
++        }
++      }
++    };
++    populateForBarcode(true);
++    if (!(allMatched.size() >= 14 && st1.size() >= 2 && st2.size() >= 2 && st3.size() >= 2)) {
++      populateForBarcode(false);
++    }
++    if (allMatched.size() >= 14 && st1.size() >= 2 && st2.size() >= 2 && st3.size() >= 2) {
++      break;
++    }
++  }
++
++  auto outTracks = std::make_unique<TrackCollection>();
++
++  auto buildTrack = [&](const std::vector<std::pair<ClusterStateRef, bool>>& spec,
++                        double chi2) -> Trk::Track* {
++    auto states = std::make_unique<DataVector<const Trk::TrackStateOnSurface>>();
++    for (const auto& [ref, useMatched] : spec) {
++      std::unique_ptr<Tracker::FaserSCT_ClusterOnTrack> cot;
++      if (useMatched) {
++        cot.reset(ref.cot->clone());
++      } else {
++        const Tracker::FaserSCT_Cluster* unmatchedClus = makeUnmatchedCluster(ref);
++        if (unmatchedClus == nullptr) {
++          return nullptr;
++        }
++        const IdentifierHash waferHash =
++            m_sctHelper->wafer_hash(ref.cot->detectorElement()->identify());
++        cot = std::make_unique<Tracker::FaserSCT_ClusterOnTrack>(
++            unmatchedClus,
++            Trk::LocalParameters{
++                Trk::DefinedParameter{0.0, Trk::loc1},
++                Trk::DefinedParameter{0.0, Trk::loc2},
++            },
++            Amg::MatrixX::Identity(2, 2),
++            waferHash,
++            ref.cot->detectorElement()->center());
++      }
++      std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> typePattern;
++      typePattern.set(Trk::TrackStateOnSurface::Measurement);
++      const Trk::FitQualityOnSurface fqos(1.0, 1.0);
++      auto* tsos = new Trk::TrackStateOnSurface(
++          fqos,
++          std::move(cot),
++          std::unique_ptr<Trk::TrackParameters>(ref.tp->clone()),
++          nullptr,
++          typePattern);
++      states->push_back(tsos);
++    }
++    const std::size_t nMeas = spec.size();
++    const int nDoF = (nMeas > 5u) ? static_cast<int>(nMeas - 5u) : 0;
++    auto fq = std::make_unique<Trk::FitQuality>(chi2, static_cast<double>(nDoF));
++    Trk::TrackInfo info(Trk::TrackInfo::TrackFitter::KalmanFitter,
++                        Trk::ParticleHypothesis::muon);
++    return new Trk::Track(info, std::move(states), std::move(fq));
++  };
++
++  if (allMatched.size() >= 14 && st1.size() >= 2 && st2.size() >= 2 && st3.size() >= 2) {
++    // 0. Rejected 2-station tracklet (st1 + st2 only) BEFORE accepted tracks.
++    outTracks->push_back(
++        buildTrack({{st1[0], true}, {st1[1], true}, {st2[0], true}, {st2[1], true}}, 1.0));
++
++    // 1. Accepted 3-hit track (nDoF=0, chi2=0 -> tests 0/0 FE_INVALID guard; 1/3 matched).
++    outTracks->push_back(
++        buildTrack({{st1[0], true}, {st2[0], false}, {st3[0], false}}, 0.0));
++
++    // 2. Rejected 2-station tracklet (st2 + st3 only) BETWEEN accepted tracks.
++    outTracks->push_back(
++        buildTrack({{st2[0], true}, {st2[1], true}, {st3[0], true}, {st3[1], true}}, 2.0));
++
++    // 3. Accepted 4-hit track (nDoF=0, chi2=4 -> tests 4/0 FE_DIVBYZERO guard; 3/4 matched).
++    outTracks->push_back(
++        buildTrack({{st1[0], true}, {st1[1], false}, {st2[0], true}, {st3[0], true}}, 4.0));
++
++    // 4. Accepted 5-hit track (nDoF=0, chi2=5 -> 5/5 matched).
++    outTracks->push_back(
++        buildTrack({{st1[0], true}, {st1[1], true}, {st2[0], true}, {st2[1], true}, {st3[0], true}},
++                   5.0));
++
++    // 5. Accepted 14-hit track (nDoF=9, chi2=9 -> 14/14 matched), seeded with
++    // one cluster from each station plus 11 distinct remaining clusters.
++    std::vector<std::pair<ClusterStateRef, bool>> spec14;
++    spec14.reserve(14);
++    spec14.emplace_back(st1[0], true);
++    spec14.emplace_back(st2[0], true);
++    spec14.emplace_back(st3[0], true);
++    for (const ClusterStateRef& ref : allMatched) {
++      if (spec14.size() >= 14u) {
++        break;
++      }
++      if (ref.cot == st1[0].cot || ref.cot == st2[0].cot || ref.cot == st3[0].cot) {
++        continue;
++      }
++      spec14.emplace_back(ref, true);
++    }
++    outTracks->push_back(buildTrack(spec14, 9.0));
++
++    // 6. Rejected 1-station tracklet (st1 only) AFTER accepted tracks.
++    outTracks->push_back(buildTrack({{st1[0], true}, {st1[1], true}}, 1.0));
++  } else {
++    ATH_MSG_WARNING("No 3-station >=14-hit dominant-barcode input track in this event; "
++                    "recording empty synthetic TrackCollection");
++  }
++
++  for (auto& [hash, coll] : synthColls) {
++    ATH_CHECK(outClusters->getWriteHandle(hash).addOrDelete(std::move(coll)));
++  }
++
++  SG::WriteHandle<Tracker::FaserSCT_ClusterContainer> clusterHandle{m_outputClusterKey, ctx};
++  ATH_CHECK(clusterHandle.record(std::move(outClusters)));
++
++  SG::WriteHandle<TrackCollection> trackHandle{m_outputTrackKey, ctx};
++  ATH_CHECK(trackHandle.record(std::move(outTracks)));
++  return StatusCode::SUCCESS;
++}
++
++StatusCode NtupleDumperLowHitTestProducerAlg::finalize() {
++  return StatusCode::SUCCESS;
++}
+diff --git a/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.h b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.h
+new file mode 100644
+index 00000000..d61efa05
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperLowHitTestProducerAlg.h
+@@ -0,0 +1,47 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef NTUPLEDUMPER_NTUPLEDUMPERLOWHITTESTPRODUCERALG_H
++#define NTUPLEDUMPER_NTUPLEDUMPERLOWHITTESTPRODUCERALG_H
++
++#include "AthenaBaseComps/AthReentrantAlgorithm.h"
++#include "StoreGate/ReadHandleKey.h"
++#include "StoreGate/WriteHandleKey.h"
++#include "TrackerPrepRawData/FaserSCT_ClusterContainer.h"
++#include "TrackerSimData/TrackerSimDataCollection.h"
++#include "TrkTrack/TrackCollection.h"
++
++class FaserSCT_ID;
++
++/// Test-only algorithm that constructs synthetic 3-, 4-, 5-, and 14-hit 3-station
++/// tracks interleaved with rejected 1-/2-station tracklets from a reconstructed MC track,
++/// verifying NtupleDumperAlg's <5-hit nDoF==0 protection, truthHitRatio denominator, and
++/// post-filter branch synchronization.
++class NtupleDumperLowHitTestProducerAlg final : public AthReentrantAlgorithm {
++ public:
++  NtupleDumperLowHitTestProducerAlg(const std::string& name, ISvcLocator* pSvcLocator);
++  ~NtupleDumperLowHitTestProducerAlg() override = default;
++
++  StatusCode initialize() override;
++  StatusCode execute(const EventContext& ctx) const override;
++  StatusCode finalize() override;
++
++ private:
++  const FaserSCT_ID* m_sctHelper{nullptr};
++
++  SG::ReadHandleKey<TrackCollection> m_inputTrackKey{
++      this, "InputTrackCollection", "CKFTrackCollectionWithoutIFT",
++      "Input reconstructed MC TrackCollection providing real matched SCT clusters"};
++  SG::ReadHandleKey<TrackerSimDataCollection> m_simDataKey{
++      this, "TrackerSimDataCollection", "SCT_SDO_Map",
++      "Input TrackerSimDataCollection used to select guaranteed-unmatched strip IDs"};
++  SG::WriteHandleKey<TrackCollection> m_outputTrackKey{
++      this, "OutputTrackCollection", "LowHitTestTrackCollection",
++      "Output synthetic TrackCollection for NtupleDumperAlg regression testing"};
++  SG::WriteHandleKey<Tracker::FaserSCT_ClusterContainer> m_outputClusterKey{
++      this, "OutputClusterContainer", "LowHitTestUnmatchedClusters",
++      "StoreGate container owning synthetic unmatched FaserSCT_Cluster objects"};
++};
++
++#endif
+diff --git a/PhysicsAnalysis/NtupleDumper/test/NtupleDumperTestComponents_entries.cxx b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperTestComponents_entries.cxx
+new file mode 100644
+index 00000000..f11dcce4
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/NtupleDumperTestComponents_entries.cxx
+@@ -0,0 +1,7 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "NtupleDumperLowHitTestProducerAlg.h"
++
++DECLARE_COMPONENT(NtupleDumperLowHitTestProducerAlg)
 diff --git a/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py b/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
 new file mode 100644
-index 00000000..143ab9d7
+index 00000000..e994d2df
 --- /dev/null
 +++ b/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,170 @@
 +#!/usr/bin/env python3
 +"""Compact CLI/configuration regression test for faser_ntuple_maker.py.
 +
@@ -119,9 +1002,12 @@ index 00000000..143ab9d7
 +"""
 +
 +from pathlib import Path
++import io
 +import runpy
 +import sys
++import tempfile
 +import unittest
++from contextlib import redirect_stdout
 +from unittest import mock
 +
 +from AthenaCommon.Logging import log as athena_log
@@ -255,9 +1141,396 @@ index 00000000..143ab9d7
 +        self.assertTrue(bool(dumper.UseIFT))
 +        self.assertEqual(_handle_key(dumper.TrackCollection), "CKFTrackCollectionMerge")
 +
++    def test_missing_path_prints_formatted_path_not_literal_placeholder(self):
++        with tempfile.TemporaryDirectory(prefix="faser_ntuple_empty_") as empty_dir:
++            buf = io.StringIO()
++            with redirect_stdout(buf):
++                res = _run_cli_config([
++                    "--geom", "TI12Data04",
++                    "--nevents", "0",
++                    "--partial",
++                    "--files", "1",
++                    empty_dir,
++                ])
++            out = buf.getvalue()
++            self.assertEqual(res["exit_code"], 1)
++            self.assertIn(f"Found no files for {empty_dir}!", out)
++            self.assertNotIn("{args.path}", out)
++
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/PhysicsAnalysis/NtupleDumper/test/test_low_hit_purity_and_branch_sync.py b/PhysicsAnalysis/NtupleDumper/test/test_low_hit_purity_and_branch_sync.py
+new file mode 100644
+index 00000000..e3cb595a
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/test_low_hit_purity_and_branch_sync.py
+@@ -0,0 +1,365 @@
++#!/usr/bin/env python3
++"""Regression test for R1: <5-hit nDoF clamp, truthHitRatio denominator, and branch sync.
++
++Part A (Real data 007833.raw with TI12Data03, useLHC=True):
++  - Reconstructs repo-local Faser-Physics-007833-00003-TrigMask08.raw (--geom TI12Data03) and runs NtupleDumperAlg.
++  - Verifies zero branch-length mismatches across all per-track vectors and longTracks,
++    finite non-negative Track_nDoF, valid nMeasurements, and zero FPE DIVBYZERO/INVALID.
++
++Part B (Synthetic 3/4/5/14-hit MC tracks interleaved with rejected 1-/2-station tracklets):
++  - Digitizes and reconstructs 3 events of repo-local 100012-HITS.root, runs
++    NtupleDumperLowHitTestProducerAlg + real NtupleDumperAlg, and verifies on every event
++    with a >=14-hit dominant-barcode MC track (>=1 event required):
++      * longTracks == 4 (3 interleaved rejected tracklets dropped without desyncing hitSet/nMeasurements)
++      * Track_nMeasurements == [3, 4, 5, 14]
++      * Track_nDoF == [0.0, 0.0, 0.0, 9.0]
++      * t_truthHitRatio == [1/3, 0.75, 1.0, 1.0]
++      * zero FPE DIVBYZERO / INVALID.
++"""
++
++import argparse
++import math
++from pathlib import Path
++import re
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++PER_TRACK_BRANCHES = (
++    "Track_hitSet",
++    "Track_nMeasurements",
++    "Track_nLayers",
++    "Track_Chi2",
++    "Track_nDoF",
++    "Track_p0",
++    "Track_isForward",
++)
++
++
++def _check_no_divzero_or_invalid_fpe(stdout: str, stderr: str, label: str) -> None:
++    combined = stdout + "\n" + stderr
++    for kind in ("DIVBYZEROs", "INVALIDs"):
++        for m in re.finditer(rf"FPE\s+{kind}\s*:\s*(\d+)", combined):
++            count = int(m.group(1))
++            if count != 0:
++                raise AssertionError(f"[{label}] Detected non-zero FPE {kind}: {count}")
++
++
++def _run_real_data_dumper(xaod_path: Path, out_phys: Path) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++
++    Configurable.configurableRun3Behavior = True
++    flags = initConfigFlags()
++    flags.Input.Files = [str(xaod_path)]
++    flags.GeoModel.FaserVersion = "FASERNU-03"
++    flags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
++    flags.Input.isMC = False
++    flags.IOVDb.DatabaseInstance = "CONDBR3"
++    flags.Input.ProjectName = "data21"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(GhostBustersCfg(flags))
++    acc.merge(
++        NtupleDumperAlgCfg(
++            flags,
++            str(out_phys),
++            TrackType="forward",
++            UseIFT=False,
++            DoBlinding=False,
++            OnlyBlinded=False,
++            DoScintFilter=False,
++            DoTrackFilter=False,
++            DoTrigFilter=False,
++            UseLateTriggers=False,
++            StableOnly=False,
++            CosmicsOnly=False,
++            DoRandomFilter=False,
++            DoRandomOnlyFilter=False,
++        )
++    )
++    replica = acc.getService("DBReplicaSvc")
++    replica.COOLSQLiteVetoPattern = ""
++    replica.UseCOOLSQLite = True
++    replica.UseCOOLFrontier = False
++    replica.UseGeomSQLite = True
++    return 0 if acc.run(maxEvents=-1).isSuccess() else 1
++
++
++def _run_synthetic_mc_dumper(xaod_path: Path, out_phys: Path) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++
++    Configurable.configurableRun3Behavior = True
++    flags = initConfigFlags()
++    flags.Input.Files = [str(xaod_path)]
++    flags.GeoModel.FaserVersion = "FASERNU-04"
++    flags.IOVDb.GlobalTag = "OFLCOND-FASER-06"
++    flags.Input.isMC = True
++    flags.IOVDb.DatabaseInstance = "OFLP200"
++    flags.Input.ProjectName = "data21"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(GhostBustersCfg(flags))
++    producer = CompFactory.NtupleDumperLowHitTestProducerAlg(
++        "NtupleDumperLowHitTestProducerAlg",
++        InputTrackCollection="CKFTrackCollectionWithoutIFT",
++        OutputTrackCollection="LowHitTestTrackCollection",
++    )
++    acc.addEventAlgo(producer)
++    acc.merge(
++        NtupleDumperAlgCfg(
++            flags,
++            str(out_phys),
++            TrackType="forward",
++            UseIFT=False,
++            TrackCollectionWithoutIFT="LowHitTestTrackCollection",
++            VetoVetoNuTimeDifference=27.21,
++            PreshowerVetoNuTimeDifference=51.41,
++        )
++    )
++    return 0 if acc.run(maxEvents=-1).isSuccess() else 1
++
++
++def verify_real_data(raw_file: Path, wdir: Path) -> None:
++    import ROOT
++
++    reco_dir = wdir / "real_data_reco"
++    dumper_dir = wdir / "real_data_dumper"
++    reco_dir.mkdir()
++    dumper_dir.mkdir()
++    subprocess.run(
++        ["faser_reco.py", "--geom", "TI12Data03", "-n", "20", str(raw_file)],
++        cwd=reco_dir,
++        check=True,
++    )
++    xaod = reco_dir / f"{raw_file.stem}-xAOD.root"
++    if not xaod.is_file():
++        raise FileNotFoundError(f"Expected xAOD not created: {xaod}")
++
++    phys = dumper_dir / "real_data-PHYS.root"
++    proc = subprocess.run(
++        [sys.executable, str(Path(__file__).resolve()), "--run-real-data-dumper", str(xaod), str(phys)],
++        cwd=dumper_dir,
++        capture_output=True,
++        text=True,
++        errors="replace",
++        check=False,
++    )
++    if proc.returncode != 0:
++        print(proc.stdout[-2000:])
++        print(proc.stderr[-2000:])
++        raise RuntimeError(f"Real-data NtupleDumperAlg exited {proc.returncode}")
++    _check_no_divzero_or_invalid_fpe(proc.stdout, proc.stderr, "real_data_007833")
++
++    f = ROOT.TFile.Open(str(phys))
++    t = f.Get("nt")
++    if not t or t.GetEntries() == 0:
++        raise RuntimeError("Real-data PHYS ntuple missing or empty")
++
++    n_tracks_total = 0
++    n_zero_dof = 0
++    for i in range(t.GetEntries()):
++        t.GetEntry(i)
++        n_long = int(t.longTracks)
++        n_tracks_total += n_long
++        for bname in PER_TRACK_BRANCHES:
++            vec = getattr(t, bname)
++            if len(vec) != n_long:
++                raise AssertionError(
++                    f"[real_data evt {i}] branch {bname} len={len(vec)} != longTracks={n_long}"
++                )
++        for chi2, ndof, nmeas in zip(t.Track_Chi2, t.Track_nDoF, t.Track_nMeasurements):
++            if not (math.isfinite(float(chi2)) and math.isfinite(float(ndof))):
++                raise AssertionError(f"[real_data evt {i}] non-finite chi2/nDoF: ({chi2}, {ndof})")
++            if float(ndof) < 0.0:
++                raise AssertionError(f"[real_data evt {i}] negative nDoF={ndof} (underflow!)")
++            if float(ndof) == 0.0:
++                n_zero_dof += 1
++            if int(nmeas) <= 0:
++                raise AssertionError(f"[real_data evt {i}] invalid nMeasurements={nmeas}")
++
++    if n_tracks_total == 0:
++        raise AssertionError("Real-data PHYS ntuple had 0 accepted tracks")
++    print(
++        f"PASS [real_data_007833]: {t.GetEntries()} events, {n_tracks_total} tracks, "
++        f"n_zero_dof={n_zero_dof}, 0 branch mismatches, 0 negative nDoF"
++    )
++
++
++def verify_synthetic_mc(hits_file: Path, wdir: Path) -> None:
++    import ROOT
++
++    mc_digi_dir = wdir / "mc_lowhit_digi"
++    mc_reco_dir = wdir / "mc_lowhit_reco"
++    mc_dumper_dir = wdir / "mc_lowhit_dumper"
++    mc_digi_dir.mkdir()
++    mc_reco_dir.mkdir()
++    mc_dumper_dir.mkdir()
++    subprocess.run(
++        [
++            "faser_digi.py",
++            "--geom", "TI12MC04",
++            "--legacy-ecal-hit-ids",
++            "-n", "3",
++            str(hits_file),
++        ],
++        cwd=mc_digi_dir,
++        check=True,
++    )
++    rdo_files = sorted(mc_digi_dir.glob("*-RDO.root"))
++    if not rdo_files:
++        raise FileNotFoundError(f"faser_digi.py produced no RDO file in {mc_digi_dir}")
++    rdo_file = rdo_files[0]
++
++    subprocess.run(
++        [
++            "faser_reco.py",
++            "--geom", "TI12MC04",
++            "--isMC",
++            "--noIFT",
++            "--noBackward",
++            "-n", "3",
++            str(rdo_file),
++        ],
++        cwd=mc_reco_dir,
++        check=True,
++    )
++    xaod_files = sorted(mc_reco_dir.glob("*-xAOD.root"))
++    if not xaod_files:
++        raise FileNotFoundError(f"faser_reco.py produced no xAOD file in {mc_reco_dir}")
++    xaod = xaod_files[0]
++
++    phys = mc_dumper_dir / "lowhit-PHYS.root"
++    proc = subprocess.run(
++        [
++            sys.executable,
++            str(Path(__file__).resolve()),
++            "--run-synthetic-mc-dumper",
++            str(xaod),
++            str(phys),
++        ],
++        cwd=mc_dumper_dir,
++        capture_output=True,
++        text=True,
++        errors="replace",
++        check=False,
++    )
++    if proc.returncode != 0:
++        print(proc.stdout[-2500:])
++        print(proc.stderr[-2500:])
++        raise RuntimeError(f"Synthetic MC NtupleDumperAlg exited {proc.returncode}")
++    _check_no_divzero_or_invalid_fpe(proc.stdout, proc.stderr, "synthetic_mc")
++
++    f = ROOT.TFile.Open(str(phys))
++    t = f.Get("nt")
++    if not t or t.GetEntries() == 0:
++        raise RuntimeError("Synthetic MC PHYS ntuple missing or empty")
++
++    exp_nmeas = [3, 4, 5, 14]
++    exp_ndof = [0.0, 0.0, 0.0, 9.0]
++    exp_purity = [1.0 / 3.0, 0.75, 1.0, 1.0]
++    n_verified = 0
++    for ievt in range(t.GetEntries()):
++        t.GetEntry(ievt)
++        n_long = int(t.longTracks)
++        for bname in PER_TRACK_BRANCHES + ("t_truthHitRatio",):
++            vec = getattr(t, bname)
++            if len(vec) != n_long:
++                raise AssertionError(
++                    f"[synthetic_mc evt {ievt}] Branch {bname} length {len(vec)} != {n_long} (desynced!)"
++                )
++        if n_long == 0:
++            continue
++        if n_long != 4:
++            raise AssertionError(
++                f"[synthetic_mc evt {ievt}] Expected longTracks == 4 "
++                f"(3 rejected interleaved tracklets dropped), got {n_long}"
++            )
++
++        got_nmeas = [int(x) for x in t.Track_nMeasurements]
++        got_ndof = [float(x) for x in t.Track_nDoF]
++        got_purity = [float(x) for x in t.t_truthHitRatio]
++
++        if got_nmeas != exp_nmeas:
++            raise AssertionError(
++                f"[synthetic_mc evt {ievt}] Track_nMeasurements={got_nmeas} != expected {exp_nmeas}"
++            )
++        if got_ndof != exp_ndof:
++            raise AssertionError(
++                f"[synthetic_mc evt {ievt}] Track_nDoF={got_ndof} != expected {exp_ndof}"
++            )
++        for idx, (gp, ep) in enumerate(zip(got_purity, exp_purity)):
++            if not math.isfinite(gp) or abs(gp - ep) > 1e-12:
++                raise AssertionError(
++                    f"[synthetic_mc evt {ievt}] Track[{idx}] truthHitRatio={gp} != expected {ep}"
++                )
++        n_verified += 1
++
++    if n_verified == 0:
++        raise AssertionError(
++            f"No event among {t.GetEntries()} MC events produced a >=14-hit dominant-barcode track"
++        )
++
++    print(
++        f"PASS [synthetic_mc]: {n_verified}/{t.GetEntries()} events verified with longTracks=4, "
++        f"nMeas={exp_nmeas}, nDoF={exp_ndof}, purity={[round(x, 6) for x in exp_purity]}, "
++        f"0 branch mismatches"
++    )
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--raw-file", "--pilot-raw", dest="raw_file", type=Path, default=None)
++    parser.add_argument("--hits-file", type=Path, default=None)
++    parser.add_argument(
++        "--run-real-data-dumper",
++        "--run-pilot-dumper",
++        dest="run_real_data_dumper",
++        nargs=2,
++        metavar=("XAOD", "OUT"),
++        default=None,
++    )
++    parser.add_argument("--run-synthetic-mc-dumper", nargs=2, metavar=("XAOD", "OUT"), default=None)
++    args = parser.parse_args()
++
++    if args.run_real_data_dumper:
++        return _run_real_data_dumper(
++            Path(args.run_real_data_dumper[0]), Path(args.run_real_data_dumper[1])
++        )
++    if args.run_synthetic_mc_dumper:
++        return _run_synthetic_mc_dumper(
++            Path(args.run_synthetic_mc_dumper[0]), Path(args.run_synthetic_mc_dumper[1])
++        )
++
++    if args.raw_file is None or args.hits_file is None:
++        raise ValueError("--raw-file and --hits-file are required")
++
++    with TemporaryDirectory(prefix="FaserLowHitR1-") as workdir:
++        wdir = Path(workdir)
++        verify_real_data(args.raw_file.resolve(), wdir)
++        verify_synthetic_mc(args.hits_file.resolve(), wdir)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
 diff --git a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx b/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
 index 8412936f..12fc1014 100644
 --- a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
@@ -589,6 +1862,22 @@ index bc0674d1..6bd14ae2 100644
  
    void computeSharedHits(std::vector<IndexSourceLink>* sourceLinks, FaserActsTrackContainer& tracks) const;
    std::shared_ptr<TrackFinderFunction> m_finder;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
+index ad7298b2..08220cd4 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx
+@@ -96,7 +96,10 @@ CreateTrkTrackTool::createTrack(const Acts::GeometryContext &gctx, const CreateT
+     }
+   }
+ 
+-  std::unique_ptr<Trk::FitQuality> q = std::make_unique<Trk::FitQuality>(track.chi2(), static_cast<double>(track.nMeasurements() - 5));
++  const int nDoF =
++      (track.nMeasurements() > 5u) ? static_cast<int>(track.nMeasurements() - 5u) : 0;
++  std::unique_ptr<Trk::FitQuality> q =
++      std::make_unique<Trk::FitQuality>(track.chi2(), static_cast<double>(nDoF));
+   Trk::TrackInfo newInfo(Trk::TrackInfo::TrackFitter::KalmanFitter, Trk::ParticleHypothesis::muon);
+   std::unique_ptr<DataVector<const Trk::TrackStateOnSurface>> sink(finalTrajectory);
+   Trk::Track* tmpTrack = new Trk::Track(newInfo, std::move(sink), std::move(q));
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
 index b30f7156..c5574cb2 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
@@ -724,6 +2013,439 @@ index b30f7156..c5574cb2 100644
        }
      }
    }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
+index 232e35e4..cdc9fc60 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx
+@@ -230,7 +230,7 @@ StatusCode RootSeedWriterTool::initialize() {
+   return StatusCode::SUCCESS;
+ }
+ StatusCode RootSeedWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -251,11 +251,11 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+     SG::ReadHandle<FaserSiHitCollection> siHitCollection(m_siHitCollectionKey);
+     if (!siHitCollection.isValid()) {
+       ATH_MSG_WARNING("FaserSiHitCollection not valid.");
+-    }
+-  
+-    // create map
+-    for(const FaserSiHit &hit : *siHitCollection){
+-      hitCountMap[hit.trackNumber()].push_back(hit);
++    } else {
++      // create map
++      for(const FaserSiHit &hit : *siHitCollection){
++        hitCountMap[hit.trackNumber()].push_back(hit);
++      }
+     }
+     
+     //get truthParticle information
+@@ -472,25 +472,27 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+   //std::map<uint64_t,unsigned int> clusterIdentify;
+   std::map<uint64_t,std::vector<const Tracker::FaserSCT_Cluster*>> clusterIdentify;
+ 
+-  for(size_t iCluster =0; iCluster<clusters.size(); iCluster++){
+-    
+-    const auto* cluster = clusters.at(iCluster);
+-
+-    //classify the clusters
+-    std::vector<ParticleHitCount> clusterParticleHitCounts;
+-    identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
+-    for(const auto& [clusterId,counts] : clusterParticleHitCounts){
+-      if(counts>1) {
+-        throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++  if (isMC && simData != nullptr) {
++    for(size_t iCluster =0; iCluster<clusters.size(); iCluster++){
++
++      const auto* cluster = clusters.at(iCluster);
++
++      //classify the clusters
++      std::vector<ParticleHitCount> clusterParticleHitCounts;
++      identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++      for(const auto& [clusterId,counts] : clusterParticleHitCounts){
++        if(counts>1) {
++          throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
++        }
+       }
+-    }
+ 
+-    if (!clusterParticleHitCounts.empty()) {
+-      
+-      //store all particles matching this cluster.
+-      for(const auto& particle : clusterParticleHitCounts){
+-        uint64_t particleId = particle.particleId;
+-        clusterIdentify[particleId].push_back(cluster);
++      if (!clusterParticleHitCounts.empty()) {
++
++        //store all particles matching this cluster.
++        for(const auto& particle : clusterParticleHitCounts){
++          uint64_t particleId = particle.particleId;
++          clusterIdentify[particleId].push_back(cluster);
++        }
+       }
+     }
+   }
+@@ -547,7 +549,7 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+         }
+ 
+       }
+-    }else{
++    } else if (isMC) {
+        ATH_MSG_WARNING("All the clusters did not match any particles.");
+     }
+   
+@@ -772,9 +774,11 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+     m_t_pT.push_back(t_pT);
+      
+     iseed++;
+-  } 
+-    
+-  m_outputTree->Fill();
++  }
++
++  if (m_outputFile != nullptr && m_outputTree != nullptr) {
++    m_outputTree->Fill();
++  }
+   
+   m_truth_pdg.clear();
+   m_truth_barcode.clear();
+@@ -903,6 +907,8 @@ StatusCode RootSeedWriterTool::write(const Acts::GeometryContext& geoContext, co
+   m_t_px.clear();
+   m_t_py.clear();
+   m_t_pz.clear();
++  m_t_p.clear();
++  m_t_pT.clear();
+   m_t_eta.clear();
+ 
+   return StatusCode::SUCCESS;  
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
+index 72cef484..b6e7ce7f 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.h
+@@ -65,9 +65,9 @@ private:
+   Gaudi::Property<std::string> m_treeName{this, "TreeName", "tree", "Tree name"};
+   Gaudi::Property<bool> m_mc {this, "MC", false};
+ 
+-  const FaserSCT_ID* m_idHelper {nullptr}; 
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  const FaserSCT_ID* m_idHelper {nullptr};
++  TFile* m_outputFile {nullptr};
++  TTree* m_outputTree {nullptr};
+ 
+   mutable std::vector<int> m_truth_pdg;
+   mutable std::vector<uint64_t> m_truth_barcode;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+index 784e4370..0401de34 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx
+@@ -171,7 +171,7 @@ StatusCode RootTrajectorySummaryWriterTool::initialize() {
+ 
+ 
+ StatusCode RootTrajectorySummaryWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -212,52 +212,55 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+ 
+     //loop and write out all SiHits in this event
+     SG::ReadHandle<FaserSiHitCollection> siHitCollection {m_faserSiHitKey, ctx};
+-    ATH_CHECK(siHitCollection.isValid());
+-    for (const FaserSiHit& hit : *siHitCollection) {
+-      int trackNumber = hit.trackNumber();
+-      m_siHitParticleId.push_back(trackNumber);   
+-      m_siHitParticleIsFiducial.push_back(static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
+- 
+-      //the geometry info of the hit
+-      Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
+-      Acts::GeometryIdentifier geoId = identifierMap->at(id);
+-      m_siHitStation.push_back(hit.getStation());   
+-      m_siHitPlane.push_back(hit.getPlane());   
+-      m_siHitRow.push_back(hit.getRow());   
+-      m_siHitModule.push_back(hit.getModule());   
+-      m_siHitSensor.push_back(hit.getSensor());   
+-      m_siHitVolume.push_back(geoId.volume());   
+-      m_siHitLayer.push_back(geoId.layer());   
+-      m_siHitSensitive.push_back(geoId.sensitive());   
+-     
+-      // the position 
+-      auto localStartPos = hit.localStartPosition();
+-      auto localEndPos = hit.localEndPosition();
+-      HepGeom::Point3D<double> localPos = 0.5 * (localEndPos + localStartPos);
+-      m_siHitLocX.push_back(localPos[0]);   
+-      m_siHitLocY.push_back(localPos[1]);   
+-   
+-      const TrackerDD::SiDetectorElement *element = m_detMgr->getDetectorElement(id);
+-      auto globalPos = Amg::EigenTransformToCLHEP(element->transformHit()) * localPos;
+-      m_siHitGloX.push_back(globalPos[0]);   
+-      m_siHitGloY.push_back(globalPos[1]);   
+-      m_siHitGloZ.push_back(globalPos[2]);   
+-      
+-      // the momentum 
+-      float p = NaNfloat; 
+-      float theta = NaNfloat; 
+-      float phi = NaNfloat; 
+-      if(hit.particleLink()){ 
+-        p = hit.particleLink()->momentum().rho();    
+-        auto globalStartPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localStartPos;
+-        auto globalEndPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localEndPos;
+-        HepGeom::Point3D<double> globalDirection = globalEndPosition - globalStartPosition;
+-        theta = std::atan2(std::hypot(globalDirection[0], globalDirection[1]), globalDirection[2]); 
+-        phi = std::atan2(globalDirection[1], globalDirection[0]); 
++    if (!siHitCollection.isValid()) {
++      ATH_MSG_WARNING("FaserSiHitCollection not valid.");
++    } else {
++      for (const FaserSiHit& hit : *siHitCollection) {
++        int trackNumber = hit.trackNumber();
++        m_siHitParticleId.push_back(trackNumber);
++        m_siHitParticleIsFiducial.push_back(static_cast<int>(m_fiducialParticleTool->isFiducial(trackNumber)));
++
++        //the geometry info of the hit
++        Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
++        Acts::GeometryIdentifier geoId = identifierMap->at(id);
++        m_siHitStation.push_back(hit.getStation());
++        m_siHitPlane.push_back(hit.getPlane());
++        m_siHitRow.push_back(hit.getRow());
++        m_siHitModule.push_back(hit.getModule());
++        m_siHitSensor.push_back(hit.getSensor());
++        m_siHitVolume.push_back(geoId.volume());
++        m_siHitLayer.push_back(geoId.layer());
++        m_siHitSensitive.push_back(geoId.sensitive());
++
++        // the position
++        auto localStartPos = hit.localStartPosition();
++        auto localEndPos = hit.localEndPosition();
++        HepGeom::Point3D<double> localPos = 0.5 * (localEndPos + localStartPos);
++        m_siHitLocX.push_back(localPos[0]);
++        m_siHitLocY.push_back(localPos[1]);
++
++        const TrackerDD::SiDetectorElement *element = m_detMgr->getDetectorElement(id);
++        auto globalPos = Amg::EigenTransformToCLHEP(element->transformHit()) * localPos;
++        m_siHitGloX.push_back(globalPos[0]);
++        m_siHitGloY.push_back(globalPos[1]);
++        m_siHitGloZ.push_back(globalPos[2]);
++
++        // the momentum
++        float p = NaNfloat;
++        float theta = NaNfloat;
++        float phi = NaNfloat;
++        if(hit.particleLink()){
++          p = hit.particleLink()->momentum().rho();
++          auto globalStartPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localStartPos;
++          auto globalEndPosition = Amg::EigenTransformToCLHEP(element->transformHit()) * localEndPos;
++          HepGeom::Point3D<double> globalDirection = globalEndPosition - globalStartPosition;
++          theta = std::atan2(std::hypot(globalDirection[0], globalDirection[1]), globalDirection[2]);
++          phi = std::atan2(globalDirection[1], globalDirection[0]);
++        }
++        m_siHitParticleP.push_back(p);
++        m_siHitParticleTheta.push_back(theta);
++        m_siHitParticlePhi.push_back(phi);
+       }
+-      m_siHitParticleP.push_back(p);   
+-      m_siHitParticleTheta.push_back(theta);   
+-      m_siHitParticlePhi.push_back(phi);   
+     }
+   }
+ 
+@@ -270,7 +273,9 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+         const auto& sl = measurement.sourceLink().template get<IndexSourceLink>();
+         const auto& cluster = sl.hit(); 
+         std::vector<ParticleHitCount> clusterParticleHitCounts;
+-        identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++        if (isMC && simData != nullptr) {
++          identifyContributingParticles(*simData, cluster, clusterParticleHitCounts);
++        }
+         for(const auto& [trackId, counts] : clusterParticleHitCounts){
+           if(counts>1) {
+             throw std::runtime_error("More than one hits from a particle contributing to the cluster.");
+@@ -447,41 +452,42 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+           // extrapolate parameters from vertex to reference surface at fitted parameters position.
+           std::optional<const Acts::BoundTrackParameters> truthParameters
+               = extrapolateToReferenceSurface(ctx, particle, fittedParametersZPosition);
+-          if (!truthParameters) {
+-            continue;
+-          }
+-          // Get the truth particle info at vertex
+-          // const HepMC::GenVertex* vertex = particle->production_vertex();
+-          Acts::Vector3 v;
+-          t_p = truthParameters->momentum().norm();
+-          t_charge = truthParameters->charge();
+-          t_time = truthParameters->time();
+-          t_vx = truthParameters->position(geoContext).x();
+-          t_vy = truthParameters->position(geoContext).y();
+-          t_vz = truthParameters->position(geoContext).z();
+-          t_px = truthParameters->momentum().x();
+-          t_py = truthParameters->momentum().y();
+-          t_pz = truthParameters->momentum().z();
+-          t_theta = theta(truthParameters->momentum().normalized());
+-          t_phi = phi(truthParameters->momentum().normalized());
+-          t_eta = eta(truthParameters->momentum().normalized());
+-          t_pT = t_p * perp(truthParameters->momentum().normalized());
+-
+-          auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
+-          auto position = Acts::Vector3 (t_vx, t_vy, t_vz);
+-   
+-          if (pSurface != nullptr) {
+-            auto position = truthParameters->position(geoContext);
+-
+-            // get the truth parameter at the target surface (same as the fitted track parameters)
+-            auto lpResult = pSurface->globalToLocal(geoContext, position,
+-                                                    unitDirection);
+-            if (lpResult.ok()) {
+-              t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
+-              t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
+-            } else {
+-              ATH_MSG_ERROR("Global to local transformation did not succeed.");
++          if (truthParameters) {
++            // Get the truth particle info at vertex
++            // const HepMC::GenVertex* vertex = particle->production_vertex();
++            Acts::Vector3 v;
++            t_p = truthParameters->momentum().norm();
++            t_charge = truthParameters->charge();
++            t_time = truthParameters->time();
++            t_vx = truthParameters->position(geoContext).x();
++            t_vy = truthParameters->position(geoContext).y();
++            t_vz = truthParameters->position(geoContext).z();
++            t_px = truthParameters->momentum().x();
++            t_py = truthParameters->momentum().y();
++            t_pz = truthParameters->momentum().z();
++            t_theta = theta(truthParameters->momentum().normalized());
++            t_phi = phi(truthParameters->momentum().normalized());
++            t_eta = eta(truthParameters->momentum().normalized());
++            t_pT = t_p * perp(truthParameters->momentum().normalized());
++
++            auto unitDirection = Acts::Vector3(t_px, t_py, t_pz).normalized();
++            auto position = Acts::Vector3 (t_vx, t_vy, t_vz);
++
++            if (pSurface != nullptr) {
++              auto position = truthParameters->position(geoContext);
++
++              // get the truth parameter at the target surface (same as the fitted track parameters)
++              auto lpResult = pSurface->globalToLocal(geoContext, position,
++                                                      unitDirection);
++              if (lpResult.ok()) {
++                t_loc0 = lpResult.value()[Acts::BoundIndices::eBoundLoc0];
++                t_loc1 = lpResult.value()[Acts::BoundIndices::eBoundLoc1];
++              } else {
++                ATH_MSG_ERROR("Global to local transformation did not succeed.");
++              }
+             }
++          } else {
++            ATH_MSG_WARNING("Truth extrapolation failed for track " << track.index());
+           }
+ 
+         } else {
+@@ -585,7 +591,9 @@ StatusCode RootTrajectorySummaryWriterTool::write(
+ 
+ 
+   // fill the variables
+-  m_outputTree->Fill();
++  if (m_outputFile != nullptr && m_outputTree != nullptr) {
++    m_outputTree->Fill();
++  }
+ 
+   m_siHitLocX.clear();
+   m_siHitLocY.clear();
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
+index 35788ca4..52942824 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.h
+@@ -57,8 +57,8 @@ private:
+ 
+   const double m_MeV2GeV = 0.001;
+ 
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  TFile* m_outputFile {nullptr};
++  TTree* m_outputTree {nullptr};
+   mutable uint32_t m_eventNr{0};         ///< The event number
+ 
+   // The size of the vectors are the number of SiHit
+diff --git a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
+index 1dd52595..25df4c41 100644
+--- a/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
++++ b/Tracking/Acts/RootWriterTools/RootWriterTools/RootTrajectoryStatesWriterTool.h
+@@ -50,8 +50,8 @@ private:
+   Gaudi::Property<std::string> m_filePath {this, "FilePath", "track_states_ckf.root", "Output root file"};
+   Gaudi::Property<std::string> m_treeName {this, "TreeName", "tree", "Tree name"};
+   Gaudi::Property<bool> m_mc {this, "MC", false};
+-  TFile* m_outputFile;
+-  TTree* m_outputTree;
++  TFile* m_outputFile{nullptr};
++  TTree* m_outputTree{nullptr};
+ 
+   enum ParameterType { ePredicted, eFiltered, eSmoothed, eUnbiased, eSize };
+ 
+diff --git a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+index f1addacc..c4ee3d04 100644
+--- a/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
++++ b/Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx
+@@ -263,7 +263,7 @@ StatusCode RootTrajectoryStatesWriterTool::initialize() {
+ 
+ 
+ StatusCode RootTrajectoryStatesWriterTool::finalize() {
+-  if (!m_noDiagnostics) {
++  if (!m_noDiagnostics && m_outputFile != nullptr && m_outputTree != nullptr) {
+     m_outputFile->cd();
+     m_outputTree->Write();
+     m_outputFile->Close();
+@@ -274,7 +274,7 @@ StatusCode RootTrajectoryStatesWriterTool::finalize() {
+ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gctx, const FaserActsTrackContainer& tracks, bool isMC) const {
+   float nan = std::numeric_limits<float>::quiet_NaN();
+ 
+-  if (m_outputFile == nullptr)
++  if (m_outputFile == nullptr || m_outputTree == nullptr)
+     return StatusCode::SUCCESS;
+ 
+   // Get the event number
+@@ -304,17 +304,20 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+     simData = std::make_shared<TrackerSimDataCollection>(*simDataHandle);
+ 
+     SG::ReadHandle<FaserSiHitCollection> siHitCollection {m_faserSiHitKey, ctx};
+-    ATH_CHECK(siHitCollection.isValid());
+-    for (const FaserSiHit& hit : *siHitCollection) {
+-      int trackNumber = hit.trackNumber();
+-      Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
+-      siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
+-      siHitMapSize[std::make_pair(trackNumber, id)]++;
+-      //@TODO: how to handle multiple hits on one sensor 
+-      //if(siHitMapSize[std::make_pair(trackNumber, id)]>1){
+-      //  std::cout<<"siHitMapSize[std::make_pair(trackNumber, id)] = " << siHitMapSize[std::make_pair(trackNumber, id)] << std::endl;
+-      //  throw std::runtime_error("There are multiple hits on one sensor?");
+-      //}  
++    if (!siHitCollection.isValid()) {
++      ATH_MSG_WARNING("FaserSiHitCollection not valid.");
++    } else {
++      for (const FaserSiHit& hit : *siHitCollection) {
++        int trackNumber = hit.trackNumber();
++        Identifier id = m_idHelper->wafer_id(hit.getStation(), hit.getPlane(), hit.getRow(), hit.getModule(), hit.getSensor());
++        siHitMap[std::make_pair(trackNumber, id)].push_back(&hit);
++        siHitMapSize[std::make_pair(trackNumber, id)]++;
++        //@TODO: how to handle multiple hits on one sensor
++        //if(siHitMapSize[std::make_pair(trackNumber, id)]>1){
++        //  std::cout<<"siHitMapSize[std::make_pair(trackNumber, id)] = " << siHitMapSize[std::make_pair(trackNumber, id)] << std::endl;
++        //  throw std::runtime_error("There are multiple hits on one sensor?");
++        //}
++      }
+     }
+   }
+ 
+@@ -734,7 +737,9 @@ StatusCode RootTrajectoryStatesWriterTool::write(const Acts::GeometryContext& gc
+     }
+  
+     // fill the variables for one track to tree
+-    m_outputTree->Fill();
++    if (m_outputFile != nullptr && m_outputTree != nullptr) {
++      m_outputTree->Fill();
++    }
+ 
+     // now reset
+     m_t_x.clear();
 -- 
 2.52.1
 

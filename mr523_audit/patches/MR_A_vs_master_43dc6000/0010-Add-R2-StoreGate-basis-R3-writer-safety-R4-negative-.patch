@@ -1,0 +1,4264 @@
+From e6134c629718cc364162cb5c0b2804f77b170f1f Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:23:23 +0100
+Subject: [PATCH 10/10] Add R2 StoreGate/basis, R3 writer safety, R4 negative
+ material, R5 loop protection, and R6 /eos-free POCA CTests and update
+ rotation docs
+
+---
+ .../Reconstruction/CMakeLists.txt             |  15 +
+ .../test/test_reconstruction.py               | 125 ++-
+ .../test/test_writer_layer1_safety.py         | 312 ++++++
+ PhysicsAnalysis/NtupleDumper/CMakeLists.txt   |  28 +
+ .../test/test_ntuple_frame_roundtrip.py       | 908 ++++++++++++++++++
+ .../Acts/FaserActsGeometry/CMakeLists.txt     |  20 +
+ .../doc/geometry_rotation.md                  |  95 ++
+ .../src/FaserActsGeometryBoundaryTestAlg.cxx  |  64 +-
+ .../src/FaserActsGeometryBoundaryTestAlg.h    |   8 +-
+ .../test/FaserActsFrameTransforms_test.cxx    | 787 +++++++++++++++
+ .../test/FaserActsGeometryBoundary_test.py    | 258 ++++-
+ .../Acts/FaserActsVertexing/CMakeLists.txt    |  26 +
+ .../src/TrkTrackCovarianceTestAlg.cxx         | 530 ++++++++++
+ .../src/TrkTrackCovarianceTestAlg.h           |  82 ++
+ .../components/FaserActsVertexing_entries.cxx |   4 +-
+ .../test/PocaAndCovarianceBasis_test.cxx      | 381 ++++++++
+ ...test_trk_covariance_storegate_roundtrip.py | 312 ++++++
+ 17 files changed, 3914 insertions(+), 41 deletions(-)
+ create mode 100644 Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py
+ create mode 100644 Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md
+ create mode 100644 Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+ create mode 100644 Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.cxx
+ create mode 100644 Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.h
+ create mode 100644 Tracking/Acts/FaserActsVertexing/test/PocaAndCovarianceBasis_test.cxx
+ create mode 100644 Tracking/Acts/FaserActsVertexing/test/test_trk_covariance_storegate_roundtrip.py
+
+diff --git a/Control/CalypsoExample/Reconstruction/CMakeLists.txt b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+index b2cc7b4e..f0fe415b 100644
+--- a/Control/CalypsoExample/Reconstruction/CMakeLists.txt
++++ b/Control/CalypsoExample/Reconstruction/CMakeLists.txt
+@@ -37,6 +37,13 @@ atlas_add_test( ProdRecoPilotTracks
+     POST_EXEC_SCRIPT nopost.sh
+   )
+ 
++atlas_add_test( ProdRecoPilotTracksRotated
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_reconstruction.py --geom TI12Data --rotateACTS
++    ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-pilot_tracks-filtered.raw
++    PROPERTIES TIMEOUT 300
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
+ # Test of TI12Data02 geometry (should auto-select from run number)
+ atlas_add_test( ProdRecoTI12-02-2022
+     SCRIPT scripts/faser_reco.py ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-006525-filtered.raw
+@@ -50,3 +57,11 @@ atlas_add_test( ProdRecoTI12-03-2022
+     PROPERTIES TIMEOUT 300
+     POST_EXEC_SCRIPT nopost.sh
+   )
++
++atlas_add_test( WriterLayer1Safety_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_writer_layer1_safety.py
++    --raw-file ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++    --hits-file ${CMAKE_CURRENT_SOURCE_DIR}/../rawdata/FaserMC-MC24_PG_muon_fasernu_100GeV-100012-00000-HITS.root
++    PROPERTIES TIMEOUT 600
++    POST_EXEC_SCRIPT nopost.sh
++  )
+diff --git a/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py b/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
+index 1c2ccdb4..d2bd71c9 100644
+--- a/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
++++ b/Control/CalypsoExample/Reconstruction/test/test_reconstruction.py
+@@ -1,6 +1,7 @@
+ """Reconstruct a raw-data test sample and check the objects written to xAOD."""
+ 
+ import argparse
++import math
+ import os
+ from pathlib import Path
+ import subprocess
+@@ -9,34 +10,111 @@ from tempfile import TemporaryDirectory
+ from AthenaPython.PyAthena import Alg, StatusCode
+ 
+ 
++def _is_symmetric_spd_5x5(cov) -> bool:
++    """Validate finite, symmetric, positive-definite 5x5 covariance via Cholesky."""
++    mat = [[float(cov(i, j)) for j in range(5)] for i in range(5)]
++    for i in range(5):
++        for j in range(5):
++            if not math.isfinite(mat[i][j]):
++                return False
++            scale = max(1.0, abs(mat[i][j]), abs(mat[j][i]))
++            if abs(mat[i][j] - mat[j][i]) > 1e-6 * scale:
++                return False
++    # Cholesky decomposition L * L^T = mat
++    L = [[0.0] * 5 for _ in range(5)]
++    for i in range(5):
++        for j in range(i + 1):
++            s = sum(L[i][k] * L[j][k] for k in range(j))
++            if i == j:
++                diag = mat[i][i] - s
++                if not (diag > 0.0):
++                    return False
++                L[i][j] = math.sqrt(diag)
++            else:
++                L[i][j] = (mat[i][j] - s) / L[j][j]
++    return True
++
++
+ class CheckReconstruction(Alg):
+-    def __init__(self, collection_type, collection_name):
++    def __init__(self, checks):
+         super().__init__(name="CheckReconstruction")
+-        self.collection_type = collection_type
+-        self.collection_name = collection_name
++        self.checks = checks  # list of (collection_type, collection_name, required_nonempty)
+         self.events_read = 0
+-        self.events_with_objects = 0
++        self.events_with_objects = {name: 0 for _, name, _ in checks}
+ 
+     def execute(self):
+         self.events_read += 1
+-        if not self.evtStore.contains(self.collection_type, self.collection_name):
+-            self.msg.error("xAOD is missing %s#%s", self.collection_type, self.collection_name)
+-            return StatusCode.Failure
+-
+-        objects = self.evtStore.retrieve(self.collection_type, self.collection_name)
+-        if objects.size() > 0:
+-            self.events_with_objects += 1
++        for collection_type, collection_name, _ in self.checks:
++            if not self.evtStore.contains(collection_type, collection_name):
++                self.msg.error("xAOD is missing %s#%s", collection_type, collection_name)
++                return StatusCode.Failure
++
++            objects = self.evtStore.retrieve(collection_type, collection_name)
++            if objects.size() > 0:
++                self.events_with_objects[collection_name] += 1
++                if collection_type == "TrackCollection":
++                    for trk in objects:
++                        fq = trk.fitQuality()
++                        if not fq:
++                            self.msg.error("Track in %s has null fitQuality", collection_name)
++                            return StatusCode.Failure
++                        chi2 = float(fq.chiSquared())
++                        ndof = float(fq.numberDoF())
++                        if not math.isfinite(chi2) or chi2 < 0.0 or not math.isfinite(ndof) or ndof < 0.0:
++                            self.msg.error(
++                                "Track in %s has invalid fitQuality (chi2=%s, ndof=%s)",
++                                collection_name, chi2, ndof,
++                            )
++                            return StatusCode.Failure
++
++                        params = trk.trackParameters()
++                        if not params or params.size() == 0:
++                            self.msg.error("Track in %s has no trackParameters", collection_name)
++                            return StatusCode.Failure
++                        for tp in params:
++                            pos = tp.position()
++                            mom = tp.momentum()
++                            vals = (pos.x(), pos.y(), pos.z(), mom.x(), mom.y(), mom.z())
++                            if not all(math.isfinite(v) for v in vals):
++                                self.msg.error("Non-finite track parameters in %s", collection_name)
++                                return StatusCode.Failure
++                            if not (-2000.0 <= pos.z() <= 2800.0 and abs(pos.x()) < 500.0 and abs(pos.y()) < 500.0):
++                                self.msg.error(
++                                    "Track position (%.2f, %.2f, %.2f) outside GeoModel bounds in %s",
++                                    pos.x(), pos.y(), pos.z(), collection_name,
++                                )
++                                return StatusCode.Failure
++                            # Require forward GeoModel hemisphere (pz > 0) and |pz| > |px|:
++                            # steep vertical 2021 Pilot Run tracks can have |py| > |pz|, while an
++                            # unrotated rotated-frame x <-> z swap would make |px| dominate |pz|.
++                            if not (mom.z() > 0.0 and abs(mom.z()) > abs(mom.x())):
++                                self.msg.error(
++                                    "Track momentum (%.2f, %.2f, %.2f) inconsistent with forward GeoModel beam axis in %s",
++                                    mom.x(), mom.y(), mom.z(), collection_name,
++                                )
++                                return StatusCode.Failure
++                            cov = tp.covariance()
++                            if not cov or not _is_symmetric_spd_5x5(cov):
++                                self.msg.error(
++                                    "Track in %s has null or non-SPD 5x5 covariance",
++                                    collection_name,
++                                )
++                                return StatusCode.Failure
+         return StatusCode.Success
+ 
+     def check_output(self):
+         if self.events_read == 0:
+             self.msg.error("The xAOD contains no events")
+             return 1
+-        if self.events_with_objects == 0:
+-            self.msg.error("%s is empty in all %d xAOD events", self.collection_name, self.events_read)
+-            return 1
+-        self.msg.info("%d of %d xAOD events have entries in %s",
+-                      self.events_with_objects, self.events_read, self.collection_name)
++        for _, collection_name, required_nonempty in self.checks:
++            count = self.events_with_objects[collection_name]
++            if required_nonempty and count == 0:
++                self.msg.error("%s is empty in all %d xAOD events", collection_name, self.events_read)
++                return 1
++            self.msg.info(
++                "%d of %d xAOD events have entries in %s",
++                count, self.events_read, collection_name,
++            )
+         return 0
+ 
+ 
+@@ -54,15 +132,21 @@ def main(args):
+ 
+     if args.geom == "TestBeamData":
+         geometry, conditions = "FASER-TB01", "OFLCOND-FASER-TB00"
+-        check = CheckReconstruction("xAOD::CalorimeterHitContainer", "CaloHits")
++        check = CheckReconstruction([("xAOD::CalorimeterHitContainer", "CaloHits", True)])
+     else:
+         geometry, conditions = "FASER-01", "OFLCOND-FASER-01"
+         # The pilot sample uses the three-station tracker, without the IFT.
+-        check = CheckReconstruction("TrackCollection", "CKFTrackCollectionWithoutIFT")
++        check = CheckReconstruction([
++            ("TrackCollection", "CKFTrackCollectionWithoutIFT", True),
++            ("TrackCollection", "CKFTrackCollectionBackwardWithoutIFT", True),
++        ])
+ 
+     with TemporaryDirectory(prefix="FaserReconstruction-") as workdir:
+-        subprocess.run(["faser_reco.py", "--geom", args.geom, str(raw_file)],
+-                       cwd=workdir, check=True)
++        reco_cmd = ["faser_reco.py", "--geom", args.geom]
++        if args.rotateACTS:
++            reco_cmd.append("--rotateACTS")
++        reco_cmd.append(str(raw_file))
++        subprocess.run(reco_cmd, cwd=workdir, check=True)
+         xaod_file = Path(workdir) / f"{raw_file.stem}-xAOD.root"
+         if not xaod_file.is_file():
+             raise FileNotFoundError(f"Reconstruction did not write {xaod_file.name}")
+@@ -100,4 +184,5 @@ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("raw_file", type=Path)
+     parser.add_argument("--geom", choices=("TestBeamData", "TI12Data"), required=True)
++    parser.add_argument("--rotateACTS", action="store_true", help="Rotate ACTS geometry frame")
+     raise SystemExit(main(parser.parse_args()))
+diff --git a/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py b/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+new file mode 100644
+index 00000000..d896ec68
+--- /dev/null
++++ b/Control/CalypsoExample/Reconstruction/test/test_writer_layer1_safety.py
+@@ -0,0 +1,312 @@
++#!/usr/bin/env python3
++"""Layer-1 writer crash-safety regression test (R3).
++
++Exercises the three crash-prone diagnostic writer paths on repo-local inputs:
++  Subtest A (Real data with clusters + diagnostics ON):
++    Runs CKF2 on Faser-Physics-007833-00003-TrigMask08.raw with isMC=False,
++    noDiagnostics=False, seedWriter=True, SummaryWriter=True, StatesWriter=True.
++    Verifies exit 0, non-empty ROOT trees, and equal vector branch lengths.
++  Subtest B (MC missing SCT_Hits):
++    Digitizes 3 events of 100012-HITS.root and runs CKF2 with all 3 writers enabled
++    and FaserSiHitCollection='Missing_SCT_Hits'. Verifies warning logged, exit 0,
++    and equal vector branch lengths.
++  Subtest C (Failed truth extrapolation in RootTrajectorySummaryWriterTool):
++    Overrides RootTrajectorySummaryWriterTool.ExtrapolationTool.MaxSteps=1 on MC
++    so extrapolateToReferenceSurface returns std::nullopt. Verifies warning logged,
++    exit 0, and equal vector branch lengths across all per-track summary branches.
++"""
++
++import argparse
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++
++def _check_equal_vector_lengths(root_path: Path, tree_name: str, branches: tuple[str, ...], label: str) -> int:
++    import ROOT
++
++    if not root_path.is_file():
++        raise FileNotFoundError(f"[{label}] Expected writer output file missing: {root_path}")
++    tf = ROOT.TFile.Open(str(root_path))
++    if not tf or tf.IsZombie():
++        raise RuntimeError(f"[{label}] Could not open {root_path}")
++    tree = tf.Get(tree_name)
++    if not tree:
++        raise RuntimeError(f"[{label}] Missing TTree '{tree_name}' in {root_path}")
++    n_entries = int(tree.GetEntries())
++    if n_entries == 0:
++        raise AssertionError(f"[{label}] TTree '{tree_name}' has 0 entries")
++    for bname in branches:
++        if not tree.GetBranch(bname):
++            raise AssertionError(f"[{label}] Missing branch '{bname}' in {root_path}")
++    for i in range(n_entries):
++        tree.GetEntry(i)
++        ref_len = len(getattr(tree, branches[0]))
++        for bname in branches[1:]:
++            cur_len = len(getattr(tree, bname))
++            if cur_len != ref_len:
++                raise AssertionError(
++                    f"[{label}] Entry {i}: len({bname})={cur_len} != len({branches[0]})={ref_len}"
++                )
++    tf.Close()
++    return n_entries
++
++
++def _run_ckf_diagnostics(
++    input_file: Path,
++    mode: str,
++    nevents: int,
++    out_tag: str,
++) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from FaserActsKalmanFilter.CKF2Config import CKF2Cfg
++    from TrackerPrepRawDataFormation.TrackerPrepRawDataFormationConfig import (
++        FaserSCT_ClusterizationCfg,
++    )
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++    from TrackerSegmentFit.TrackerSegmentFitConfig import SegmentFitAlgCfg
++    from TrackerSpacePointFormation.TrackerSpacePointFormationConfig import (
++        TrackerSpacePointFinderCfg,
++    )
++
++    Configurable.configurableRun3Behavior = True
++    is_mc = mode != "real_data"
++
++    flags = initConfigFlags()
++    flags.Input.Files = [str(input_file)]
++    flags.Input.isMC = is_mc
++    flags.IOVDb.DatabaseInstance = "OFLP200" if is_mc else "CONDBR3"
++    if is_mc:
++        flags.GeoModel.FaserVersion = "FASERNU-04"
++        flags.IOVDb.GlobalTag = "OFLCOND-FASER-06"
++        flags.Input.ProjectName = "mc20"
++    else:
++        flags.GeoModel.FaserVersion = "FASERNU-03"
++        flags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
++        flags.Input.ProjectName = "data22"
++        flags.Input.TypedCollections = []
++        flags.Input.MetadataItems = []
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.TrackingGeometry.MaterialSource = (
++        "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++    )
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    if is_mc:
++        from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++        acc.merge(PoolReadCfg(flags))
++    else:
++        from FaserByteStreamCnvSvc.FaserByteStreamCnvSvcConfig import FaserByteStreamCnvSvcCfg
++        acc.merge(FaserByteStreamCnvSvcCfg(flags))
++
++    acc.merge(FaserGeometryCfg(flags))
++    acc.merge(FaserSCT_ClusterizationCfg(flags, DataObjectName="SCT_RDOs", checkBadChannels=True))
++    acc.merge(TrackerSpacePointFinderCfg(flags))
++    acc.merge(
++        SegmentFitAlgCfg(
++            flags,
++            ReducedChi2Cut=25.0,
++            SharedHitFraction=0.61,
++            MinClustersPerFit=5,
++            TanThetaXZCut=0.083,
++        )
++    )
++    acc.merge(GhostBustersCfg(flags))
++    acc.merge(
++        CKF2Cfg(
++            flags,
++            actsOutputTag=out_tag,
++            maskedLayers=[0, 1, 2, 3, 4, 5],
++            name="CKF_WriterSafety",
++            OutputCollection="CKFTrackCollectionWithoutIFT",
++            BackwardPropagation=False,
++            noDiagnostics=False,
++            seedWriter=(mode != "failed_truth_extrap"),
++            SummaryWriter=True,
++            StatesWriter=(mode != "failed_truth_extrap"),
++        )
++    )
++
++    ckf = acc.getEventAlgo("CKF_WriterSafety")
++    if mode == "missing_sihits":
++        ckf.RootSeedWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++        ckf.RootTrajectorySummaryWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++        ckf.RootTrajectoryStatesWriterTool.FaserSiHitCollection = "Missing_SCT_Hits"
++    elif mode == "failed_truth_extrap":
++        failing_extrap = CompFactory.FaserActsExtrapolationTool(
++            "FailingTruthExtrapolationTool",
++            MaxSteps=1,
++            TrackingGeometryTool=ckf.TrackingGeometryTool,
++        )
++        ckf.RootTrajectorySummaryWriterTool.ExtrapolationTool = failing_extrap
++
++    if not is_mc:
++        replica = acc.getService("DBReplicaSvc")
++        replica.COOLSQLiteVetoPattern = ""
++        replica.UseCOOLSQLite = True
++        replica.UseCOOLFrontier = False
++        replica.UseGeomSQLite = True
++
++    sc = acc.run(maxEvents=nevents)
++    return 0 if sc.isSuccess() else 1
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--raw-file", type=Path, default=None)
++    parser.add_argument("--hits-file", type=Path, default=None)
++    parser.add_argument("--run-mode", choices=("real_data", "missing_sihits", "failed_truth_extrap"), default=None)
++    parser.add_argument("--input-file", type=Path, default=None)
++    parser.add_argument("--nevents", type=int, default=5)
++    parser.add_argument("--out-tag", default="writer_safety")
++    args = parser.parse_args()
++
++    if args.run_mode is not None:
++        if args.input_file is None:
++            raise ValueError("--input-file is required with --run-mode")
++        return _run_ckf_diagnostics(args.input_file.resolve(), args.run_mode, args.nevents, args.out_tag)
++
++    if args.raw_file is None or args.hits_file is None:
++        raise ValueError("--raw-file and --hits-file are required")
++
++    this_script = str(Path(__file__).resolve())
++    seed_branches = ("seedIndex", "nClusters", "nMeasurements", "majorityParticleId", "t_p")
++    summary_branches = ("track_nr", "nStates", "majorityParticleId", "t_p", "eLOC0_fit", "hasFittedParams")
++
++    with TemporaryDirectory(prefix="FaserWriterLayer1Safety-") as workdir:
++        wdir = Path(workdir)
++
++        # Subtest A: Real data with clusters + all 3 writers enabled.
++        dir_a = wdir / "subtest_a_real_data"
++        dir_a.mkdir()
++        proc_a = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "real_data",
++                "--input-file", str(args.raw_file.resolve()),
++                "--nevents", "10",
++                "--out-tag", "real_data",
++            ],
++            cwd=dir_a,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_a.returncode != 0:
++            print(proc_a.stdout[-2500:])
++            print(proc_a.stderr[-2500:])
++            raise RuntimeError(f"Subtest A (real data) exited {proc_a.returncode}")
++        n_seed_a = _check_equal_vector_lengths(
++            dir_a / "real_data_seed_summary_circleFitTrackSeedTool.root",
++            "tree",
++            seed_branches,
++            "SubtestA_seed",
++        )
++        n_sum_a = _check_equal_vector_lengths(
++            dir_a / "real_data_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestA_summary",
++        )
++        if not (dir_a / "real_data_track_states_ckf.root").is_file():
++            raise FileNotFoundError("Subtest A missing real_data_track_states_ckf.root")
++        print(f"PASS [Subtest A real_data]: seed_entries={n_seed_a}, summary_entries={n_sum_a}")
++
++        # Digitize 3 MC events for Subtests B and C.
++        digi_dir = wdir / "mc_digi"
++        digi_dir.mkdir()
++        subprocess.run(
++            [
++                "faser_digi.py",
++                "--geom", "TI12MC04",
++                "--legacy-ecal-hit-ids",
++                "-n", "3",
++                str(args.hits_file.resolve()),
++            ],
++            cwd=digi_dir,
++            check=True,
++        )
++        rdo_files = sorted(digi_dir.glob("*-RDO.root"))
++        if not rdo_files:
++            raise FileNotFoundError("Digitization produced no RDO file")
++        mc_rdo = rdo_files[0]
++
++        # Subtest B: MC missing SCT_Hits.
++        dir_b = wdir / "subtest_b_missing_sihits"
++        dir_b.mkdir()
++        proc_b = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "missing_sihits",
++                "--input-file", str(mc_rdo),
++                "--nevents", "3",
++                "--out-tag", "missing_sihits",
++            ],
++            cwd=dir_b,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_b.returncode != 0:
++            print(proc_b.stdout[-2500:])
++            print(proc_b.stderr[-2500:])
++            raise RuntimeError(f"Subtest B (missing SCT_Hits) exited {proc_b.returncode}")
++        if "FaserSiHitCollection not valid." not in (proc_b.stdout + proc_b.stderr):
++            raise AssertionError("Subtest B did not log expected 'FaserSiHitCollection not valid.' warning")
++        _check_equal_vector_lengths(
++            dir_b / "missing_sihits_seed_summary_circleFitTrackSeedTool.root",
++            "tree",
++            seed_branches,
++            "SubtestB_seed",
++        )
++        _check_equal_vector_lengths(
++            dir_b / "missing_sihits_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestB_summary",
++        )
++        print("PASS [Subtest B missing_sihits]: warning logged, clean exit, balanced branches")
++
++        # Subtest C: Forced truth-extrapolation failure in RootTrajectorySummaryWriterTool.
++        dir_c = wdir / "subtest_c_failed_truth_extrap"
++        dir_c.mkdir()
++        proc_c = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--run-mode", "failed_truth_extrap",
++                "--input-file", str(mc_rdo),
++                "--nevents", "3",
++                "--out-tag", "failed_extrap",
++            ],
++            cwd=dir_c,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        if proc_c.returncode != 0:
++            print(proc_c.stdout[-2500:])
++            print(proc_c.stderr[-2500:])
++            raise RuntimeError(f"Subtest C (failed truth extrap) exited {proc_c.returncode}")
++        if "Truth extrapolation failed for track" not in (proc_c.stdout + proc_c.stderr):
++            raise AssertionError("Subtest C did not trigger expected 'Truth extrapolation failed' path")
++        _check_equal_vector_lengths(
++            dir_c / "failed_extrap_track_summary_ckf.root",
++            "tree",
++            summary_branches,
++            "SubtestC_summary",
++        )
++        print("PASS [Subtest C failed_truth_extrap]: warning logged, clean exit, balanced branches")
++
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+index 2ada61ec..0a9e93a1 100644
+--- a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
++++ b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+@@ -32,4 +32,32 @@ atlas_add_component(
+ 
+ atlas_install_python_modules( python/*.py )
+ atlas_install_scripts( scripts/*.py scripts/*.sh )
++
++option(FASER_ENABLE_EOS_TESTS "Enable extended integration CTests requiring /eos/experiment/faser" OFF)
++
++atlas_add_test( NtupleFrameRoundtrip_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ntuple_frame_roundtrip.py
++    --geom TI12Data03
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../Control/CalypsoExample/rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++    PROPERTIES TIMEOUT 900
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
++atlas_add_test( NtupleFrameRoundtripPOCA_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ntuple_frame_roundtrip.py
++    --geom TI12MC04 --isMC --synthesize-poca-from-hits --hits-pair 0,12 --require-poca
++    ${CMAKE_CURRENT_SOURCE_DIR}/../../Control/CalypsoExample/rawdata/FaserMC-MC24_PG_muon_fasernu_100GeV-100012-00000-HITS.root
++    PROPERTIES TIMEOUT 900
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
++if(FASER_ENABLE_EOS_TESTS)
++  atlas_add_test( NtupleFrameRoundtripPOCA_EOS_110038_test
++      SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ntuple_frame_roundtrip.py
++      --geom TI12MC04 --isMC -n 3 --require-poca
++      /eos/experiment/faser/data0/sim/mc24/foresee/110038/rdo/master_dev/FaserMC-MC24_FS_Aee_100MeV_1Em5-110038-00000-00003-master_dev-RDO.root
++      PROPERTIES TIMEOUT 900
++      POST_EXEC_SCRIPT nopost.sh
++    )
++endif()
+  
+diff --git a/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py b/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py
+new file mode 100644
+index 00000000..6d443c61
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py
+@@ -0,0 +1,908 @@
++#!/usr/bin/env python
++"""Verify Option II cross-frame roundtrip: BOTH reco_off and reco_on xAODs read by
++NtupleDumperAlg with ActsGeometryRotation OFF vs ON (with real ACTS material map enabled)."""
++
++import argparse
++import json
++import math
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++DEFAULT_MATERIAL_MAP = (
++    "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++)
++
++KINEMATIC_VEC_BRANCHES = (
++    "Track_x0", "Track_y0", "Track_z0",
++    "Track_px0", "Track_py0", "Track_pz0", "Track_p0",
++    "Track_x1", "Track_y1", "Track_z1",
++    "Track_px1", "Track_py1", "Track_pz1", "Track_p1",
++    "Track_charge", "Track_Chi2", "Track_nDoF",
++)
++
++COMMON_EXTRAP_TARGETS = (
++    "VetoNu",
++    "VetoStation1",
++    "VetoStation2",
++    "Trig",
++    "Calo",
++)
++
++STANDARD_PRESHOWER_TARGETS = (
++    "Preshower1",
++    "Preshower2",
++)
++
++PIXEL_PRESHOWER_TARGETS = (
++    "PixelLayer0",
++    "PixelLayer1",
++    "PixelLayer2",
++    "PixelLayer3",
++    "PreshowerFront",
++    "PreshowerRear",
++)
++
++VERTEX_SCALAR_BRANCHES = (
++    "vertex_x", "vertex_y", "vertex_z", "vertex_chi2",
++    "vertex_px0", "vertex_py0", "vertex_pz0", "vertex_p0",
++    "vertex_px1", "vertex_py1", "vertex_pz1", "vertex_p1",
++)
++
++GEOM_MAP = {
++    "TI12Data05": ("FASERNU-05", "OFLCOND-FASER-06"),
++    "TI12MC05": ("FASERNU-05", "OFLCOND-FASER-06"),
++    "TI12Data04": ("FASERNU-04", "OFLCOND-FASER-06"),
++    "TI12MC04": ("FASERNU-04", "OFLCOND-FASER-06"),
++    "TI12Data03": ("FASERNU-03", "OFLCOND-FASER-04"),
++    "TI12MC03": ("FASERNU-03", "OFLCOND-FASER-03"),
++    "TI12DataCaloNu": ("FASERNU-CALONU", "OFLCOND-FASER-CALONU"),
++    "TI12MCCaloNu": ("FASERNU-CALONU", "OFLCOND-FASER-CALONU"),
++}
++
++EXTRAP_SENTINEL_ABS = 9.0e5
++
++
++def extrap_targets_for_geom(geom: str) -> tuple[str, ...]:
++    if geom in ("TI12Data05", "TI12MC05"):
++        return COMMON_EXTRAP_TARGETS + PIXEL_PRESHOWER_TARGETS
++    return COMMON_EXTRAP_TARGETS + STANDARD_PRESHOWER_TARGETS
++
++
++def extrap_branches_for_target(target: str) -> tuple[str, ...]:
++    return (
++        f"Track_X_at{target}",
++        f"Track_Y_at{target}",
++        f"Track_ThetaX_at{target}",
++        f"Track_ThetaY_at{target}",
++    )
++
++
++def run_ntuple_dumper(
++    xaod_file: Path,
++    outfile: Path,
++    geom: str,
++    is_mc: bool,
++    rotate_acts: bool,
++    material_map: str,
++) -> int:
++    """Invoke NtupleDumperAlgCfg with explicit ACTS material map (m_useMaterialMap=True)."""
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++
++    Configurable.configurableRun3Behavior = True
++
++    if geom not in GEOM_MAP:
++        raise ValueError(f"Unsupported geometry: {geom}")
++    mat_path = Path(material_map)
++    if not mat_path.is_file():
++        raise FileNotFoundError(f"ACTS material map does not exist: {mat_path}")
++
++    configFlags = initConfigFlags()
++    configFlags.Input.Files = [str(xaod_file)]
++    configFlags.GeoModel.FaserVersion, configFlags.IOVDb.GlobalTag = GEOM_MAP[geom]
++    configFlags.Input.isMC = is_mc
++    configFlags.IOVDb.DatabaseInstance = "OFLP200" if is_mc else "CONDBR3"
++    configFlags.Input.ProjectName = "data21"
++    configFlags.Common.isOnline = False
++    configFlags.Beam.NumberOfCollisions = 0.0
++    configFlags.Detector.GeometryFaserSCT = True
++    if configFlags.GeoModel.FaserVersion == "FASERNU-05":
++        configFlags.Detector.GeometryFaserPixel = True
++    configFlags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    configFlags.TrackingGeometry.MaterialSource = str(mat_path)
++    configFlags.lock()
++
++    acc = MainServicesCfg(configFlags)
++    acc.merge(PoolReadCfg(configFlags))
++    acc.merge(GhostBustersCfg(configFlags))
++
++    extra_kwargs = {"TrackType": "forward", "UseIFT": False}
++    if geom in ("TI12Data05", "TI12MC05"):
++        extra_kwargs["UsePixelPreshower"] = True
++
++    if is_mc:
++        acc.merge(
++            NtupleDumperAlgCfg(
++                configFlags,
++                str(outfile),
++                VetoVetoNuTimeDifference=27.21,
++                PreshowerVetoNuTimeDifference=51.41,
++                **extra_kwargs,
++            )
++        )
++    else:
++        acc.merge(
++            NtupleDumperAlgCfg(
++                configFlags,
++                str(outfile),
++                DoBlinding=False,
++                OnlyBlinded=False,
++                DoScintFilter=False,
++                DoTrackFilter=False,
++                DoTrigFilter=False,
++                UseLateTriggers=False,
++                StableOnly=False,
++                CosmicsOnly=False,
++                DoRandomFilter=False,
++                DoRandomOnlyFilter=False,
++                VetoVetoNuTimeDifference=33.165,
++                PreshowerVetoNuTimeDifference=53.625,
++                **extra_kwargs,
++            )
++        )
++
++    event_loop_mgr = CompFactory.AthenaEventLoopMgr()
++    event_loop_mgr.EventPrintoutInterval = 1000
++    acc.addService(event_loop_mgr)
++
++    if not is_mc:
++        replica_svc = acc.getService("DBReplicaSvc")
++        replica_svc.COOLSQLiteVetoPattern = ""
++        replica_svc.UseCOOLSQLite = True
++        replica_svc.UseCOOLFrontier = False
++        replica_svc.UseGeomSQLite = True
++
++    sc = acc.run(maxEvents=-1)
++    return 0 if sc.isSuccess() else 1
++
++
++def compare_ntuples(
++    label: str,
++    unrot_path: Path,
++    rot_path: Path,
++    geom: str,
++    tol: float,
++    require_poca: bool,
++) -> int:
++    import ROOT
++
++    f_unrot = ROOT.TFile.Open(str(unrot_path))
++    f_rot = ROOT.TFile.Open(str(rot_path))
++    if not f_unrot or f_unrot.IsZombie() or not f_rot or f_rot.IsZombie():
++        print(f"FAIL [{label}]: could not open output PHYS ROOT files")
++        return 1
++
++    t_unrot = f_unrot.Get("nt")
++    t_rot = f_rot.Get("nt")
++    if not t_unrot or not t_rot:
++        print(f"FAIL [{label}]: missing 'nt' TTree")
++        return 1
++
++    targets = extrap_targets_for_geom(geom)
++    extrap_branches = tuple(
++        b for target in targets for b in extrap_branches_for_target(target)
++    )
++    required_branches = (
++        ("eventID", "longTracks", "Track_PropagationError")
++        + KINEMATIC_VEC_BRANCHES
++        + extrap_branches
++        + VERTEX_SCALAR_BRANCHES
++    )
++    for bname in required_branches:
++        if not t_unrot.GetBranch(bname) or not t_rot.GetBranch(bname):
++            print(f"FAIL [{label}]: missing expected branch '{bname}' for geom={geom}")
++            return 1
++
++    n_unrot = t_unrot.GetEntries()
++    n_rot = t_rot.GetEntries()
++    if n_unrot == 0 or n_unrot != n_rot:
++        print(f"FAIL [{label}]: entry count mismatch: unrot={n_unrot}, rot={n_rot}")
++        return 1
++
++    total_tracks = 0
++    n_valid_poca = 0
++    valid_extrap_by_target = {target: 0 for target in targets}
++    max_diff = 0.0
++    worst_branch = ""
++
++    for i in range(n_unrot):
++        t_unrot.GetEntry(i)
++        t_rot.GetEntry(i)
++        if t_unrot.eventID != t_rot.eventID:
++            print(f"FAIL [{label}]: event {i} eventID mismatch: {t_unrot.eventID} vs {t_rot.eventID}")
++            return 1
++        if t_unrot.longTracks != t_rot.longTracks:
++            print(f"FAIL [{label}]: event {i} longTracks mismatch: {t_unrot.longTracks} vs {t_rot.longTracks}")
++            return 1
++        if t_unrot.Track_PropagationError != t_rot.Track_PropagationError:
++            print(
++                f"FAIL [{label}]: event {i} Track_PropagationError mismatch: "
++                f"{t_unrot.Track_PropagationError} vs {t_rot.Track_PropagationError}"
++            )
++            return 1
++        total_tracks += int(t_unrot.longTracks)
++
++        for bname in KINEMATIC_VEC_BRANCHES:
++            v0 = getattr(t_unrot, bname)
++            v1 = getattr(t_rot, bname)
++            if len(v0) != len(v1):
++                print(f"FAIL [{label}]: event {i} branch {bname} length mismatch: {len(v0)} vs {len(v1)}")
++                return 1
++            for a, b in zip(v0, v1):
++                if not (math.isfinite(a) and math.isfinite(b)):
++                    print(f"FAIL [{label}]: event {i} branch {bname} non-finite value ({a}, {b})")
++                    return 1
++                diff = abs(float(a) - float(b))
++                if diff > max_diff:
++                    max_diff = diff
++                    worst_branch = bname
++
++        for target in targets:
++            t_branches = extrap_branches_for_target(target)
++            target_valid_mask = None
++            for bname in t_branches:
++                v0 = getattr(t_unrot, bname)
++                v1 = getattr(t_rot, bname)
++                if len(v0) != len(v1):
++                    print(f"FAIL [{label}]: event {i} branch {bname} length mismatch: {len(v0)} vs {len(v1)}")
++                    return 1
++                cur_valid = []
++                for a, b in zip(v0, v1):
++                    fa, fb = float(a), float(b)
++                    valid_a = math.isfinite(fa) and abs(fa) < EXTRAP_SENTINEL_ABS
++                    valid_b = math.isfinite(fb) and abs(fb) < EXTRAP_SENTINEL_ABS
++                    if valid_a != valid_b:
++                        print(
++                            f"FAIL [{label}]: event {i} branch {bname} extrap validity mismatch "
++                            f"({fa} vs {fb})"
++                        )
++                        return 1
++                    cur_valid.append(valid_a)
++                    if valid_a:
++                        diff = abs(fa - fb)
++                        if diff > max_diff:
++                            max_diff = diff
++                            worst_branch = bname
++                if target_valid_mask is None:
++                    target_valid_mask = cur_valid
++                else:
++                    target_valid_mask = [x and y for x, y in zip(target_valid_mask, cur_valid)]
++            if target_valid_mask:
++                valid_extrap_by_target[target] += sum(1 for x in target_valid_mask if x)
++
++        chi2_0 = float(t_unrot.vertex_chi2)
++        chi2_1 = float(t_rot.vertex_chi2)
++        poca_valid_0 = math.isfinite(chi2_0) and chi2_0 > 0.0
++        poca_valid_1 = math.isfinite(chi2_1) and chi2_1 > 0.0
++        if poca_valid_0 != poca_valid_1:
++            print(
++                f"FAIL [{label}]: event {i} POCA validity mismatch: "
++                f"vertex_chi2={chi2_0} vs {chi2_1}"
++            )
++            return 1
++        if poca_valid_0:
++            n_valid_poca += 1
++            for bname in VERTEX_SCALAR_BRANCHES:
++                a = float(getattr(t_unrot, bname))
++                b = float(getattr(t_rot, bname))
++                if not (math.isfinite(a) and math.isfinite(b)):
++                    print(f"FAIL [{label}]: event {i} branch {bname} non-finite value ({a}, {b})")
++                    return 1
++                diff = abs(a - b)
++                if diff > max_diff:
++                    max_diff = diff
++                    worst_branch = bname
++
++    if total_tracks == 0:
++        print(f"FAIL [{label}]: no reconstructed tracks found across {n_unrot} events")
++        return 1
++    # Require >= 1 non-sentinel comparable extrapolation on all spectrometer/decay-volume/downstream
++    # targets unconditionally; require upstream-of-absorber targets (VetoNu behind ~196 X0 emulsion
++    # and VetoStation1 behind the 10 cm Pb veto wall) when --require-poca is set (high-p tracks)
++    # or total_tracks >= 5. Exact OFF vs ON validity-mask and value agreement is always checked
++    # above for every target including VetoNu and VetoStation1.
++    upstream_absorber_targets = ("VetoNu", "VetoStation1")
++    required_nonempty_targets = [
++        target
++        for target in targets
++        if target not in upstream_absorber_targets or require_poca or total_tracks >= 5
++    ]
++    for target in required_nonempty_targets:
++        n_valid = valid_extrap_by_target[target]
++        if n_valid == 0:
++            print(
++                f"FAIL [{label}]: 0 valid non-sentinel extrapolations for target '{target}' "
++                f"(all values were 999999 or non-finite)"
++            )
++            return 1
++    if require_poca and total_tracks < 2:
++        print(f"FAIL [{label}]: require_poca=True but found only {total_tracks} tracks (< 2)")
++        return 1
++    if require_poca and n_valid_poca < 1:
++        print(f"FAIL [{label}]: require_poca=True but found 0 valid POCA vertices (vertex_chi2 > 0)")
++        return 1
++    if max_diff > tol:
++        print(
++            f"FAIL [{label}]: max cross-frame diff {max_diff:.3e} on {worst_branch} "
++            f"exceeds tol {tol:.3e}"
++        )
++        return 1
++
++    min_req_extrap = min(valid_extrap_by_target[t] for t in required_nonempty_targets)
++    print(
++        f"PASS [{label}]: compared {n_unrot} events ({total_tracks} tracks, "
++        f"{n_valid_poca} valid POCA vertices, min_req_extrap={min_req_extrap}, "
++        f"VetoNu_valid={valid_extrap_by_target.get('VetoNu', 0)}, "
++        f"VetoStation1_valid={valid_extrap_by_target.get('VetoStation1', 0)}); "
++        f"max cross-frame diff = {max_diff:.3e} ({worst_branch or 'none'})"
++    )
++    return 0
++
++
++def run_reco_and_roundtrip(
++    raw_file: Path,
++    wdir: Path,
++    geom: str,
++    is_mc: bool,
++    nevents: int,
++    skip: int,
++    reco_rotated: bool,
++    material_map: str,
++    tol: float,
++    require_poca: bool,
++) -> int:
++    tag = "reco_on" if reco_rotated else "reco_off"
++    reco_dir = wdir / tag
++    reco_dir.mkdir()
++
++    reco_cmd = ["faser_reco.py", "--geom", geom]
++    if is_mc:
++        reco_cmd.append("--isMC")
++    if reco_rotated:
++        reco_cmd.append("--rotateACTS")
++    if nevents > 0:
++        reco_cmd += ["-n", str(nevents)]
++    if skip > 0:
++        reco_cmd += ["--skip", str(skip)]
++    reco_cmd.append(str(raw_file))
++    subprocess.run(reco_cmd, cwd=reco_dir, check=True)
++
++    stem = raw_file.stem
++    if stem.endswith("-RDO"):
++        stem = stem[:-4]
++    xaod_file = reco_dir / f"{stem}-xAOD.root"
++    if not xaod_file.is_file():
++        raise FileNotFoundError(f"Reconstruction ({tag}) did not write {xaod_file}")
++
++    this_script = str(Path(__file__).resolve())
++    unrot_dir = reco_dir / "dumper_off"
++    rot_dir = reco_dir / "dumper_on"
++    unrot_dir.mkdir()
++    rot_dir.mkdir()
++    phys_unrot = reco_dir / "phys_off.root"
++    phys_rot = reco_dir / "phys_on.root"
++
++    base_dumper = [
++        sys.executable,
++        this_script,
++        "--run-dumper",
++        "--geom",
++        geom,
++        "--material-map",
++        material_map,
++    ]
++    if is_mc:
++        base_dumper.append("--isMC")
++
++    subprocess.run(
++        base_dumper + ["--outfile", str(phys_unrot), str(xaod_file)],
++        cwd=unrot_dir,
++        check=True,
++    )
++    subprocess.run(
++        base_dumper + ["--rotateACTS", "--outfile", str(phys_rot), str(xaod_file)],
++        cwd=rot_dir,
++        check=True,
++    )
++    return compare_ntuples(tag, phys_unrot, phys_rot, geom, tol, require_poca)
++
++
++def _pick_poca_pair_from_xaod(xaod_file: Path, geom: str, out_json: Path) -> int:
++    """Inspect reconstructed single-muon events and pick a deterministic crossing pair."""
++    from AthenaCommon.Configurable import Configurable
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from AthenaPython.PyAthena import Alg, StatusCode
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++
++    Configurable.configurableRun3Behavior = True
++
++    class CollectGoodTracksAlg(Alg):
++        def __init__(self):
++            super().__init__(name="CollectGoodTracksAlg")
++            self.evt_idx = 0
++            self.tracks = []
++
++        def execute(self):
++            idx = self.evt_idx
++            self.evt_idx += 1
++            if not self.evtStore.contains("TrackCollection", "CKFTrackCollectionWithoutIFT"):
++                return StatusCode.Success
++            tc = self.evtStore.retrieve("TrackCollection", "CKFTrackCollectionWithoutIFT")
++            if tc.size() != 1:
++                return StatusCode.Success
++            trk = tc[0]
++            fq = trk.fitQuality()
++            params = trk.trackParameters()
++            meas = trk.measurementsOnTrack()
++            if not fq or not params or params.size() == 0 or not meas:
++                return StatusCode.Success
++            ndof = float(fq.numberDoF())
++            chi2 = float(fq.chiSquared())
++            if ndof <= 0.0 or (chi2 / ndof) >= 25.0 or meas.size() < 12:
++                return StatusCode.Success
++            max_r = max(math.hypot(float(tp.position().x()), float(tp.position().y())) for tp in params)
++            if max_r >= 95.0:
++                return StatusCode.Success
++            tp0 = params[0]
++            tpN = params[params.size() - 1]
++            pos = tp0.position()
++            posN = tpN.position()
++            mom = tp0.momentum()
++            if float(mom.z()) <= 0.0:
++                return StatusCode.Success
++            self.tracks.append({
++                "idx": idx,
++                "x": float(pos.x()), "y": float(pos.y()), "z": float(pos.z()),
++                "xN": float(posN.x()), "yN": float(posN.y()),
++                "px": float(mom.x()), "py": float(mom.y()), "pz": float(mom.z()),
++                "q": float(tp0.charge()),
++            })
++            return StatusCode.Success
++
++    flags = initConfigFlags()
++    flags.Input.Files = [str(xaod_file)]
++    flags.GeoModel.FaserVersion, flags.IOVDb.GlobalTag = GEOM_MAP[geom]
++    flags.Input.isMC = True
++    flags.IOVDb.DatabaseInstance = "OFLP200"
++    flags.Input.ProjectName = "mc20"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(FaserGeometryCfg(flags))
++    collector = CollectGoodTracksAlg()
++    acc.addEventAlgo(collector)
++    if acc.run(maxEvents=-1).isFailure():
++        return 1
++
++    tracks = collector.tracks
++    if len(tracks) < 2:
++        raise RuntimeError(f"Need >= 2 good single-muon tracks to synthesize POCA, found {len(tracks)}")
++
++    candidates = []
++    for i in range(len(tracks)):
++        for j in range(i + 1, len(tracks)):
++            a, b = tracks[i], tracks[j]
++            d_st1 = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
++            d_st3 = math.hypot(a["xN"] - b["xN"], a["yN"] - b["yN"])
++            if min(d_st1, d_st3) < 15.0:
++                continue
++            txa, tya = a["px"] / a["pz"], a["py"] / a["pz"]
++            txb, tyb = b["px"] / b["pz"], b["py"] / b["pz"]
++            # POCA uses chi2Y (y-crossing in bending plane); check y-crossing z_y in [-1800, -100] mm
++            dty = tya - tyb
++            if abs(dty) > 1e-6:
++                y0a = a["y"] - tya * a["z"]
++                y0b = b["y"] - tyb * b["z"]
++                z_cross = -(y0a - y0b) / dty
++                if -1800.0 <= z_cross <= -100.0:
++                    xa = a["x"] + txa * (z_cross - a["z"])
++                    xb = b["x"] + txb * (z_cross - b["z"])
++                    candidates.append((0, abs(xa - xb), max(a["idx"], b["idx"]), a["idx"], b["idx"], z_cross))
++            # Fallback: general 3D closest approach in [-1900, 300] mm
++            dx0 = (a["x"] - txa * a["z"]) - (b["x"] - txb * b["z"])
++            dy0 = (a["y"] - tya * a["z"]) - (b["y"] - tyb * b["z"])
++            dtx = txa - txb
++            denom = dtx * dtx + dty * dty
++            if denom > 1e-12:
++                z3d = -(dx0 * dtx + dy0 * dty) / denom
++                if -1900.0 <= z3d <= 300.0:
++                    dist = math.hypot(dx0 + dtx * z3d, dy0 + dty * z3d)
++                    candidates.append((1, dist, max(a["idx"], b["idx"]), a["idx"], b["idx"], z3d))
++
++    if not candidates:
++        # Final deterministic fallback: first two good tracks with opposite y slopes or largest |dty|.
++        best_pair = max(
++            ((abs(tracks[i]["py"] / tracks[i]["pz"] - tracks[j]["py"] / tracks[j]["pz"]), tracks[i]["idx"], tracks[j]["idx"])
++             for i in range(len(tracks)) for j in range(i + 1, len(tracks))),
++            key=lambda x: x[0],
++        )
++        pair = [int(best_pair[1]), int(best_pair[2])]
++    else:
++        candidates.sort()
++        pair = [int(candidates[0][3]), int(candidates[0][4])]
++
++    out_json.write_text(json.dumps({"pair": pair, "n_good": len(tracks)}))
++    return 0
++
++
++def _slice_single_event_rdo(
++    digi_rdo: Path,
++    out_rdo: Path,
++    geom: str,
++    event_index: int,
++    prefix: str,
++    keep_mc_context: bool,
++) -> int:
++    """Slice 1 event from a digitized MC RDO and remap SCT_RDOs -> <prefix>SCT_RDOs for OverlayRDOAlg."""
++    from AthenaCommon.Configurable import Configurable
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from AthenaPoolCnvSvc.PoolWriteConfig import PoolWriteCfg
++    from AthenaPython.PyAthena import Alg, StatusCode
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from OutputStreamAthenaPool.OutputStreamConfig import OutputStreamCfg
++    from SGComps.AddressRemappingConfig import AddressRemappingCfg
++    from xAODMetaDataCnv.InfileMetaDataConfig import SetupMetaDataForStreamCfg
++
++    Configurable.configurableRun3Behavior = True
++
++    class EmptyTrackCollectionAlg(Alg):
++        def __init__(self, key: str):
++            super().__init__(name=f"EmptyTrackCollection_{key}")
++            self.key = key
++
++        def execute(self):
++            import ROOT
++            tc = ROOT.TrackCollection()
++            res = self.evtStore.record(tc, self.key)
++            failed = res.isFailure() if hasattr(res, "isFailure") else not bool(res)
++            if failed:
++                return StatusCode.Failure
++            return StatusCode.Success
++
++    flags = initConfigFlags()
++    flags.Input.Files = [str(digi_rdo)]
++    flags.Output.RDOFileName = str(out_rdo)
++    flags.GeoModel.FaserVersion, flags.IOVDb.GlobalTag = GEOM_MAP[geom]
++    flags.Input.isMC = True
++    flags.IOVDb.DatabaseInstance = "OFLP200"
++    flags.Input.ProjectName = "mc20"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.Exec.SkipEvents = int(event_index)
++    flags.Exec.MaxEvents = 1
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(PoolWriteCfg(flags))
++    acc.merge(FaserGeometryCfg(flags))
++    acc.merge(
++        AddressRemappingCfg([
++            f"FaserSCT_RDO_Container#SCT_RDOs->{prefix}SCT_RDOs",
++        ])
++    )
++    track_key = f"{prefix}CKFTrackCollectionWithoutIFT"
++    acc.addEventAlgo(EmptyTrackCollectionAlg(track_key))
++
++    item_list = [
++        "xAOD::EventInfo#EventInfo",
++        "xAOD::EventAuxInfo#EventInfoAux.",
++        f"FaserSCT_RDO_Container#{prefix}SCT_RDOs",
++        f"TrackCollection#{track_key}",
++    ]
++    if keep_mc_context:
++        item_list.extend([
++            "xAOD::FaserEventInfo#*",
++            "xAOD::FaserEventInfoAux#*",
++            "McEventCollection#*",
++            "TrackerSimDataCollection#*",
++            "FaserSiHitCollection#*",
++            "RawWaveformContainer#*",
++            "xAOD::FaserTriggerData#*",
++            "xAOD::FaserTriggerDataAux#*",
++        ])
++
++    acc.merge(OutputStreamCfg(flags, "RDO", ItemList=item_list, disableEventTag=True))
++    acc.merge(SetupMetaDataForStreamCfg(flags, "RDO"))
++    return 0 if acc.run(maxEvents=1).isSuccess() else 1
++
++
++def _overlay_two_mc_rdos(pos_rdo: Path, neg_rdo: Path, out_rdo: Path, geom: str) -> int:
++    """Merge Pos_SCT_RDOs + Neg_SCT_RDOs into a 1-event 2-track MC RDO using untouched OverlayRDOAlg."""
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from AthenaPoolCnvSvc.PoolWriteConfig import PoolWriteCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from OutputStreamAthenaPool.OutputStreamConfig import OutputStreamCfg
++    from xAODMetaDataCnv.InfileMetaDataConfig import SetupMetaDataForStreamCfg
++
++    Configurable.configurableRun3Behavior = True
++
++    flags = initConfigFlags()
++    flags.Overlay.DataOverlay = False
++    flags.Input.Files = [str(pos_rdo)]
++    flags.Input.SecondaryFiles = [str(neg_rdo)]
++    flags.Output.RDOFileName = str(out_rdo)
++    flags.GeoModel.FaserVersion, flags.IOVDb.GlobalTag = GEOM_MAP[geom]
++    flags.Input.isMC = True
++    flags.IOVDb.DatabaseInstance = "OFLP200"
++    flags.Input.ProjectName = "mc20"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.Input.TypedCollections = []
++    flags.Input.MetadataItems = []
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(PoolWriteCfg(flags))
++    acc.merge(FaserGeometryCfg(flags))
++    acc.addEventAlgo(CompFactory.OverlayRDOAlg("OverlayRDOAlg", isMC=True))
++
++    item_list = [
++        "xAOD::EventInfo#EventInfo",
++        "xAOD::EventAuxInfo#EventInfoAux.",
++        "xAOD::FaserEventInfo#*",
++        "xAOD::FaserEventInfoAux#*",
++        "FaserSCT_RDO_Container#SCT_RDOs",
++        "FaserSCT_RDO_Container#SCT_EDGEMODE_RDOs",
++        "TrackCollection#Orig_CKFTrackCollectionWithoutIFT",
++        "McEventCollection#*",
++        "TrackerSimDataCollection#*",
++        "FaserSiHitCollection#*",
++        "RawWaveformContainer#*",
++        "xAOD::FaserTriggerData#*",
++        "xAOD::FaserTriggerDataAux#*",
++    ]
++    acc.merge(OutputStreamCfg(flags, "RDO", ItemList=item_list, disableEventTag=True))
++    acc.merge(SetupMetaDataForStreamCfg(flags, "RDO"))
++    return 0 if acc.run(maxEvents=1).isSuccess() else 1
++
++
++def synthesize_poca_rdo_from_hits(
++    hits_file: Path,
++    wdir: Path,
++    geom: str,
++    hits_pair: str,
++) -> Path:
++    """Digitize repo-local HITS.root and overlay two crossing 100 GeV muons via OverlayRDOAlg."""
++    this_script = str(Path(__file__).resolve())
++    synth_dir = wdir / "synth_poca"
++    synth_dir.mkdir()
++
++    if hits_pair == "auto":
++        n_digi = 15
++        explicit_pair = None
++    else:
++        parts = [int(x.strip()) for x in hits_pair.split(",")]
++        if len(parts) != 2 or parts[0] == parts[1] or min(parts) < 0:
++            raise ValueError(f"Invalid --hits-pair '{hits_pair}': expected 'idx_a,idx_b'")
++        explicit_pair = (parts[0], parts[1])
++        n_digi = max(parts) + 1
++
++    digi_dir = synth_dir / "digi"
++    digi_dir.mkdir()
++    subprocess.run(
++        [
++            "faser_digi.py",
++            "--geom", geom,
++            "--legacy-ecal-hit-ids",
++            "-n", str(n_digi),
++            str(hits_file),
++        ],
++        cwd=digi_dir,
++        check=True,
++    )
++    rdo_files = sorted(digi_dir.glob("*-RDO.root"))
++    if not rdo_files:
++        raise FileNotFoundError(f"faser_digi.py produced no RDO file in {digi_dir}")
++    digi_rdo = rdo_files[0]
++
++    if explicit_pair is None:
++        scan_dir = synth_dir / "scan_reco"
++        scan_dir.mkdir()
++        subprocess.run(
++            [
++                "faser_reco.py",
++                "--geom", geom,
++                "--isMC",
++                "--noIFT",
++                "--noBackward",
++                "-n", str(n_digi),
++                str(digi_rdo),
++            ],
++            cwd=scan_dir,
++            check=True,
++        )
++        scan_xaods = sorted(scan_dir.glob("*-xAOD.root"))
++        if not scan_xaods:
++            raise FileNotFoundError(f"Scan reco produced no xAOD in {scan_dir}")
++        pair_json = synth_dir / "pair.json"
++        pick_dir = synth_dir / "scan_pick"
++        pick_dir.mkdir()
++        subprocess.run(
++            [
++                sys.executable, this_script,
++                "--pick-poca-pair", str(scan_xaods[0]), str(pair_json),
++                "--geom", geom,
++            ],
++            cwd=pick_dir,
++            check=True,
++        )
++        pair_data = json.loads(pair_json.read_text())
++        idx_a, idx_b = int(pair_data["pair"][0]), int(pair_data["pair"][1])
++    else:
++        idx_a, idx_b = explicit_pair
++
++    pos_dir = synth_dir / "slice_pos"
++    neg_dir = synth_dir / "slice_neg"
++    ovl_dir = synth_dir / "overlay"
++    pos_dir.mkdir()
++    neg_dir.mkdir()
++    ovl_dir.mkdir()
++    pos_rdo = pos_dir / "pos-RDO.root"
++    neg_rdo = neg_dir / "neg-RDO.root"
++    out_rdo = ovl_dir / "synth_2track-RDO.root"
++
++    subprocess.run(
++        [
++            sys.executable, this_script,
++            "--slice-rdo", str(digi_rdo), str(pos_rdo), str(idx_a), "Pos_", "1",
++            "--geom", geom,
++        ],
++        cwd=pos_dir,
++        check=True,
++    )
++    subprocess.run(
++        [
++            sys.executable, this_script,
++            "--slice-rdo", str(digi_rdo), str(neg_rdo), str(idx_b), "Neg_", "0",
++            "--geom", geom,
++        ],
++        cwd=neg_dir,
++        check=True,
++    )
++    subprocess.run(
++        [
++            sys.executable, this_script,
++            "--overlay-rdo", str(pos_rdo), str(neg_rdo), str(out_rdo),
++            "--geom", geom,
++        ],
++        cwd=ovl_dir,
++        check=True,
++    )
++    if not out_rdo.is_file():
++        raise FileNotFoundError(f"OverlayRDOAlg did not write {out_rdo}")
++    print(f"Synthesized 2-track MC POCA RDO from HITS pair ({idx_a}, {idx_b}): {out_rdo}")
++    return out_rdo
++
++
++def main(args) -> int:
++    if args.pick_poca_pair is not None:
++        return _pick_poca_pair_from_xaod(
++            Path(args.pick_poca_pair[0]).resolve(), args.geom, Path(args.pick_poca_pair[1]).resolve()
++        )
++    if args.slice_rdo is not None:
++        return _slice_single_event_rdo(
++            Path(args.slice_rdo[0]).resolve(),
++            Path(args.slice_rdo[1]).resolve(),
++            args.geom,
++            int(args.slice_rdo[2]),
++            args.slice_rdo[3],
++            args.slice_rdo[4] == "1",
++        )
++    if args.overlay_rdo is not None:
++        return _overlay_two_mc_rdos(
++            Path(args.overlay_rdo[0]).resolve(),
++            Path(args.overlay_rdo[1]).resolve(),
++            Path(args.overlay_rdo[2]).resolve(),
++            args.geom,
++        )
++    if args.run_dumper:
++        if args.outfile is None:
++            raise ValueError("--outfile is required with --run-dumper")
++        return run_ntuple_dumper(
++            args.raw_file.resolve(),
++            args.outfile.resolve(),
++            args.geom,
++            args.isMC,
++            args.rotateACTS,
++            args.material_map,
++        )
++
++    raw_file = args.raw_file.resolve()
++    if not raw_file.is_file():
++        raise FileNotFoundError(f"Input file does not exist: {raw_file}")
++    if not Path(args.material_map).is_file():
++        raise FileNotFoundError(f"ACTS material map does not exist: {args.material_map}")
++
++    with TemporaryDirectory(prefix="FaserNtupleRoundtrip-") as workdir:
++        wdir = Path(workdir)
++        input_for_reco = raw_file
++        nevents_for_reco = args.nevents
++        skip_for_reco = args.skip
++        if args.synthesize_poca_from_hits:
++            input_for_reco = synthesize_poca_rdo_from_hits(
++                raw_file, wdir, args.geom, args.hits_pair
++            )
++            nevents_for_reco = 1
++            skip_for_reco = 0
++        for reco_rotated in (False, True):
++            rc = run_reco_and_roundtrip(
++                raw_file=input_for_reco,
++                wdir=wdir,
++                geom=args.geom,
++                is_mc=args.isMC,
++                nevents=nevents_for_reco,
++                skip=skip_for_reco,
++                reco_rotated=reco_rotated,
++                material_map=args.material_map,
++                tol=args.tol,
++                require_poca=args.require_poca,
++            )
++            if rc != 0:
++                return rc
++    return 0
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("raw_file", type=Path, nargs="?", default=None)
++    parser.add_argument("--geom", default="TI12Data03", choices=sorted(GEOM_MAP.keys()))
++    parser.add_argument("--isMC", action="store_true", help="Input file is MC RDO")
++    parser.add_argument("-n", "--nevents", type=int, default=20)
++    parser.add_argument("--skip", type=int, default=0)
++    parser.add_argument("--tol", type=float, default=1e-5)
++    parser.add_argument("--material-map", default=DEFAULT_MATERIAL_MAP)
++    parser.add_argument(
++        "--require-poca",
++        action="store_true",
++        help="Require at least one valid 2-track POCA vertex (vertex_chi2 > 0) in BOTH reco_off and reco_on",
++    )
++    parser.add_argument(
++        "--synthesize-poca-from-hits",
++        action="store_true",
++        help="Digitize repo-local HITS.root and overlay 2 crossing tracks via OverlayRDOAlg for /eos-free POCA CI",
++    )
++    parser.add_argument(
++        "--hits-pair",
++        default="auto",
++        help="Event pair 'idx_a,idx_b' from HITS.root to overlay, or 'auto' to pick a deterministic crossing pair",
++    )
++    parser.add_argument("--run-dumper", action="store_true", help=argparse.SUPPRESS)
++    parser.add_argument("--outfile", type=Path, default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--rotateACTS", action="store_true", help=argparse.SUPPRESS)
++    parser.add_argument("--pick-poca-pair", nargs=2, default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--slice-rdo", nargs=5, default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--overlay-rdo", nargs=3, default=None, help=argparse.SUPPRESS)
++    raise SystemExit(main(parser.parse_args()))
+diff --git a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+index 42c4315f..12b07955 100755
+--- a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+@@ -7,6 +7,7 @@ find_package( CLHEP )
+ find_package( Eigen )
+ find_package( Boost )
+ find_package( nlohmann_json )
++find_package( ROOT COMPONENTS Core RIO Tree )
+ 
+ find_package( Acts COMPONENTS Core PluginJson )
+ 
+@@ -97,3 +98,22 @@ atlas_add_test( FaserActsGeometryBoundaryRotated_test
+                 PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                 PROPERTIES TIMEOUT 300
+                 POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( FaserActsGeometryMultiEpochMaterial_test
++                SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py --check-multi-geom
++                PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++                PROPERTIES TIMEOUT 600
++                POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( FaserActsFrameTransforms_test
++                SOURCES test/FaserActsFrameTransforms_test.cxx
++                INCLUDE_DIRS ${CLHEP_INCLUDE_DIRS} ${EIGEN_INCLUDE_DIRS} ${ROOT_INCLUDE_DIRS}
++                LINK_LIBRARIES ${CLHEP_LIBRARIES} ${EIGEN_LIBRARIES} ${ROOT_LIBRARIES}
++                FaserActsGeometryLib
++                ActsInteropLib
++                ActsCore
++                ActsPluginJson
++                MagFieldConditions
++                MagFieldElements
++                nlohmann_json::nlohmann_json
++                POST_EXEC_SCRIPT nopost.sh)
+diff --git a/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md b/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md
+new file mode 100644
+index 00000000..aba7fbc0
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/doc/geometry_rotation.md
+@@ -0,0 +1,95 @@
++# ACTS Geometry Rotation (`--rotateACTS`)
++
++## 1. Coordinate Mapping
++
++When `TrackingGeometry.ActsGeometryRotation` is `True` (default `False`), the
++ACTS internal global frame is rotated by $R_y(+\pi/2)$ relative to GeoModel so
++that the FASER beam axis (`+z_F`) lies along the ACTS equatorial axis (`+x_A`),
++eliminating the polar $\theta \to 0$ coordinate singularity in ACTS tracking:
++
++$$
++(x_A,\, y_A,\, z_A) = (z_F,\, y_F,\, -x_F), \qquad
++R = \begin{pmatrix} 0 & 0 & 1 \\ 0 & 1 & 0 \\ -1 & 0 & 0 \end{pmatrix}.
++$$
++
++`FaserActsGeometryContext::transformation()` returns `Transform3(R)` when
++rotated and `Transform3::Identity()` when unrotated; `beamAxis()` returns
++`binX` or `binZ` accordingly.
++
++## 2. Boundary Persistence Contract (Option II: Local-Preserving GeoModel Compatibility)
++
++All persisted Athena objects (`Trk::Track`, `Trk::CurvilinearParameters`,
++`NtupleDumper` branches, and POCA vertices) remain in the physical **GeoModel**
++frame regardless of `TrackingGeometry.ActsGeometryRotation`:
++
++- Because every ACTS surface transform satisfies $T_S^{\text{active}} = R \cdot T_S^{\text{GeoModel}}$,
++  surface-local coordinates $(\ell_0^S, \ell_1^S)$ are invariant under global rotation $R$.
++- **ACTS $\to$ Athena** (`CreateTrkTrackTool`) and **Athena $\to$ ACTS**
++  (`KalmanFitterTool`, `PointOfClosestApproachSearchTool`) use
++  `localPreservingActsToGeoModelCovariance` / `localPreservingGeoModelToActsCovariance`
++  in `ActsInterop/CurvilinearCovarianceTransforms.h` (transforming $(\phi, \theta)$
++  via exact $J_{\text{ang}}$ and scaling $q/p$ units while preserving invariant
++  $(\ell_0^S, \ell_1^S)$), with an exact `!isRotated` (`R == I`) fast-path.
++- This guarantees simultaneously:
++  1. Bit-exact `0.0` OFF-mode compatibility with upstream `master` (`ActsGeometryRotation=False`);
++  2. Full backward compatibility with existing official `master` xAODs in both OFF and ON `NtupleDumper` jobs;
++  3. Cross-frame OFF $\leftrightarrow$ ON xAOD roundtrip consistency (including POCA vertices).
++- `PointOfClosestApproachSearchTool` enforces full 2×2 symmetric positive-definiteness
++  (`cov_xx > 0`, `cov_yy > 0`, `cov_xx * cov_yy - cov_xy^2 > 0`) on extrapolated
++  transverse covariances and retains the upstream diagonal inverse-variance weighting
++  (`1/cov_xx`, `1/cov_yy`) in `getCenter()` / `chi2Y()` for bit-exact OFF-mode compatibility.
++  Its `UseOriginSurfaceBasis` property (default `false` for `0.0` `master` POCA parity)
++  optionally starts propagation directly on the track front state's true persisted origin
++  surface (`tsos->measurementOnTrack()->associatedSurface().transform()` for silicon wafer
++  states, or `(+y_F, +x_F, -z_F)` target plane for CKF `Hole` states).
++- Callers passing Option II persisted `*tp->covariance()` into
++  `IFaserActsExtrapolationTool::propagateToGeoModelPlane` can set the optional
++  `GeoModelExtrapolationState::covarianceSurfaceTransform` field for exact full B-field
++  transport directly from the origin surface, or convert into Athena `CurvilinearUVT` via
++  `FaserActs::persistedSurfaceLocalToAthenaCurvilinearCovariance(...)`.
++
++## 3. Material Maps, Interface ABI & Extrapolation Facade
++
++- `TransformingJsonMaterialDecorator` rotates unrotated `BinnedSurfaceMaterial`
++  maps in memory via `Acts::BinUtility(geomodelToActs) += bsm->binUtility()`,
++  accepts already-rotated maps idempotently, and rejects duplicate GeometryIdentifiers,
++  mismatched/transposed rotations, compressed `.json.gz` inputs, or non-empty volume
++  material maps in rotated mode. It hard-blocks material attachment to any active detector
++  element (`associatedDetectorElement() != nullptr`) and enforces surface-type
++  (`Disc == hasPolarBinning`) and 3D GeoModel proximity (`<= 10 mm`) checks on passive
++  non-`approach == 1` surfaces.
++- For `approach == 1` active silicon planes, exact GeometryIdentifier hits are verified
++  against unrotated GeoModel beam coordinate (`|z_map - z_srf| <= 5.0 mm`), preventing
++  wrong-station collisions on 3-station `FASER-01`; missed or z-rejected silicon planes
++  fall back to the unique centered non-polar `approach == 1` JSON entry within `5.0 mm`
++  (covering `FASERNU-04` `12/12`, `FASERNU-05` `12/12`, and `FASER-01` `9/9` with `0`
++  active-wafer collisions). `FaserActsTrackingGeometrySvc` performs a mandatory post-build
++  per-station active silicon `approach == 1` slab audit requiring finite non-negative slabs
++  and strictly positive material (`positiveBins > 0`) on every plane, failing `FATAL`
++  if any active silicon plane is undecorated, zeroed, or carries invalid slabs.
++- `FaserActsExtrapolationTool` preserves exact `master` OFF-mode loop protection
++  (`Acts::VectorHelpers::perp(momActive) < PtLoopers * MeV` when `ActsGeometryRotation=False`)
++  and applies the physical B-transverse criterion (`|momActive x bHatActive| < PtLoopers * MeV`)
++  when `ActsGeometryRotation=True`.
++- `IFaserActsExtrapolationTool::propagateToGeoModelPlane` and `propagateToGeoModelZ`
++  are non-virtual inline facade methods on `IFaserActsExtrapolationTool` (keeping the
++  v1.0 vtable layout bit-identical to upstream `master`). `IFaserActsTrackingGeometrySvc`
++  appends `geometryRotation()` with default `false` and bumps its interface version to `(1, 1)`.
++- Mandatory CI tests (`PocaAndCovarianceBasis_test`, `TrkTrackCovarianceStoreGate_test`,
++  `NtupleFrameRoundtripPOCA_test`) are 100% `/eos`-free and zero-binary-blob; the extended
++  `/eos` `110038` POCA test is gated behind CMake option `FASER_ENABLE_EOS_TESTS` (default `OFF`).
++
++## 4. CLI, Equatorial Seed Prior & Unsupported Legacy Tools
++
++Enable rotation with `--rotateACTS` on `faser_reco.py` or `faser_ntuple_maker.py`
++(sets `TrackingGeometry.ActsGeometryRotation = True`). In rotated mode,
++`CKF2Config.py` and `TI12CKF2Config.py` set `sigma_phi = sigma_theta`
++(`2.9e-4 rad`) instead of the unrotated polar `3.3e-2 rad` prior.
++
++Legacy/unadapted tools fail fast when `ActsGeometryRotation=True`:
++- `CKF2Alignment` (`ValueError`) and `RootAlignmentDerivativesWriterTool` (`ATH_MSG_FATAL`)
++  do **not** support `ActsGeometryRotation=True`.
++- `FaserActsKalmanFilterAlg`, `FaserActsPatternRecognition` legacy seeders
++  (`ActsTrackSeedTool`, `ClusterTrackSeedTool`, `MultiTrackFinderTool`,
++  `MyTrackSeedTool`, `ThreeStationTrackSeedTool`), and legacy `TrackFinders`
++  fail with `ATH_MSG_FATAL` if initialized with `ActsGeometryRotation=True`.
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
+index d3958a15..cd1bf5de 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.cxx
+@@ -11,6 +11,10 @@
+ #include "Acts/Geometry/TrackingGeometry.hpp"
+ #include "Acts/Geometry/DetectorElementBase.hpp"
+ #include "Acts/Geometry/TrackingVolume.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++
++#include <cmath>
++#include <iomanip>
+ 
+ 
+ FaserActsGeometryBoundaryTestAlg::FaserActsGeometryBoundaryTestAlg(const std::string &name, ISvcLocator *pSvcLocator)
+@@ -31,16 +35,22 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+   const FaserActsGeometryContext& faserGctx = m_trackingGeometryTool->getGeometryContext(ctx);
+   const Acts::GeometryContext gctx = faserGctx.context();
+   const Acts::BinningValue beamAxis = faserGctx.beamAxis();
++  const Acts::Transform3 trafo = faserGctx.transformation();
++  const Acts::Transform3 invTrafo = trafo.inverse();
++
++  std::size_t nAuditedSiliconPlanes = 0;
+ 
+-  // loop over all tracking layer and check if contained detector elements are insie boundaries
++  // loop over all tracking layer and check if contained detector elements are inside boundaries
+   // return StatusCode::Failure so that test fails, if the edge of any detector element is outside boundaries
+   const Acts::TrackingVolume *trackingVolume = trackingGeometry->highestTrackingVolume();
+   for (auto volume : trackingVolume->confinedVolumes()->arrayObjects()) {
++    const bool isSiliconStation =
++        (volume != nullptr && volume->volumeName().rfind("Station_", 0) == 0);
+     for (const auto& layer : volume->confinedLayers()->arrayObjects()) {
+       if (layer->layerType() == Acts::LayerType::active) {
+         // get inner and outer boundaries from approach descriptor:
+-        // - innerBoundary is approach suface with minimum position along the beam axis
+-        // - outerBoundary is approach suface with maximum position along the beam axis
++        // - innerBoundary is approach surface with minimum position along the beam axis
++        // - outerBoundary is approach surface with maximum position along the beam axis
+         Acts::SurfaceVector approachSurfaces = layer->approachDescriptor()->containedSurfaces();
+         const Acts::Surface *innerApproachSurface = *std::min_element(
+             approachSurfaces.begin(), approachSurfaces.end(),
+@@ -57,16 +67,52 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+         double zInnerBoundary = innerApproachSurface->center(gctx)[beamAxis];
+         double zOuterBoundary = outerApproachSurface->center(gctx)[beamAxis];
+ 
++        if (m_checkMaterialMap && isSiliconStation) {
++          for (const Acts::Surface *appSrf : approachSurfaces) {
++            if (appSrf == nullptr || appSrf->geometryId().approach() != 1) {
++              continue;
++            }
++            const auto *bsm =
++                dynamic_cast<const Acts::BinnedSurfaceMaterial *>(appSrf->surfaceMaterial());
++            if (bsm == nullptr) {
++              ATH_MSG_ERROR("Missing BinnedSurfaceMaterial on " << volume->volumeName()
++                            << " " << appSrf->geometryId());
++              return StatusCode::FAILURE;
++            }
++            const Acts::Vector3 centerFaser = invTrafo * appSrf->center(gctx);
++            const Acts::Vector3 refPointFaser(17.23, -12.34, centerFaser.z());
++            const Acts::Vector3 refPointActive = trafo * refPointFaser;
++            const float tX0 = bsm->materialSlab(refPointActive).thicknessInX0();
++            if (!std::isfinite(tX0) || !(tX0 > 0.0f)) {
++              ATH_MSG_ERROR("Non-positive/non-finite material thicknessInX0=" << tX0
++                            << " on " << volume->volumeName() << " " << appSrf->geometryId());
++              return StatusCode::FAILURE;
++            }
++            ATH_MSG_INFO("SILICON_MATERIAL_AUDIT " << volume->volumeName()
++                         << " layer=" << appSrf->geometryId().layer()
++                         << " gid=" << appSrf->geometryId()
++                         << " zFaser=" << std::fixed << std::setprecision(4) << centerFaser.z()
++                         << " tX0=" << std::setprecision(8) << tX0);
++            ++nAuditedSiliconPlanes;
++          }
++        }
++
+         // loop over surface array and check if all edges are between inner and outer boundary
+         for (const Acts::Surface *surface : layer->surfaceArray()->surfaces()) {
+           auto planeSurface = dynamic_cast<const Acts::PlaneSurface *>(surface);
+-          // make sure surface has a associated detector element (there are other active detector elements 
++          // make sure surface has a associated detector element (there are other active detector elements
+           // e.g. containing material or at the tracking volume boundaries)
+           if (surface->associatedDetectorElement() != nullptr) {
++            if (m_checkMaterialMap && surface->surfaceMaterial() != nullptr) {
++              ATH_MSG_ERROR("Active silicon detector element surface "
++                            << surface->geometryId()
++                            << " unexpectedly has surfaceMaterial attached.");
++              return StatusCode::FAILURE;
++            }
+             auto bounds = dynamic_cast<const Acts::RectangleBounds*>(&surface->bounds());
+             const Acts::Vector2 min = bounds->min();
+             const Acts::Vector2 max = bounds->max();
+-            // create dummpy momentum vector: local to global transformation requires  momentum vector,
++            // create dummy momentum vector: local to global transformation requires momentum vector,
+             // which is ignored for PlaneSurface
+             Acts::Vector3 dummyMomentum {1., 1., 1.};
+             // get global position at all edges of the surface
+@@ -90,6 +136,14 @@ StatusCode FaserActsGeometryBoundaryTestAlg::execute(const EventContext &ctx) co
+     }
+   }
+ 
++  if (m_checkMaterialMap && m_expectedSiliconPlanes > 0 &&
++      nAuditedSiliconPlanes != m_expectedSiliconPlanes) {
++    ATH_MSG_ERROR("Expected " << m_expectedSiliconPlanes
++                  << " active silicon approach==1 planes with material, audited "
++                  << nAuditedSiliconPlanes);
++    return StatusCode::FAILURE;
++  }
++
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.h
+index b2c0bf3c..8eedd9b7 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsGeometryBoundaryTestAlg.h
+@@ -7,7 +7,9 @@
+ 
+ #include "AthenaBaseComps/AthReentrantAlgorithm.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
++#include "Gaudi/Property.h"
+ 
++#include <cstddef>
+ 
+ class FaserActsGeometryBoundaryTestAlg : public AthReentrantAlgorithm {
+ public:
+@@ -19,7 +21,11 @@ public:
+ private:
+   ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool {
+     this, "TrackingGeometryTool", "FaserActsTrackingGeometryTool"};
++  Gaudi::Property<bool> m_checkMaterialMap {
++    this, "CheckMaterialMap", false, "Audit Station_* active silicon approach==1 BinnedSurfaceMaterial"};
++  Gaudi::Property<std::size_t> m_expectedSiliconPlanes {
++    this, "ExpectedSiliconPlanes", 0, "Expected number of active silicon approach==1 planes (0 disables count check)"};
+ };
+ 
+ 
+-#endif // FASERACTSGEOMETRY_FASERACTSGEOMETRYBOUNDARYTESTALG_H
+\ No newline at end of file
++#endif // FASERACTSGEOMETRY_FASERACTSGEOMETRYBOUNDARYTESTALG_H
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+new file mode 100644
+index 00000000..a8cafeef
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+@@ -0,0 +1,787 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
++#include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
++
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/ParticleHypothesis.hpp"
++#include "Acts/EventData/TrackParameters.hpp"
++#include "Acts/Geometry/DetectorElementBase.hpp"
++#include "Acts/MagneticField/ConstantBField.hpp"
++#include "Acts/MagneticField/MagneticFieldContext.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/HomogeneousVolumeMaterial.hpp"
++#include "Acts/Material/Material.hpp"
++#include "Acts/Material/MaterialSlab.hpp"
++#include "Acts/Propagator/EigenStepper.hpp"
++#include "Acts/Propagator/Propagator.hpp"
++#include "Acts/Surfaces/DiscSurface.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Surfaces/RadialBounds.hpp"
++#include "Acts/Surfaces/RectangleBounds.hpp"
++#include "Acts/Utilities/BinUtility.hpp"
++#include "Acts/Utilities/Helpers.hpp"
++#include "CLHEP/Units/SystemOfUnits.h"
++#include "MagFieldConditions/FaserFieldCacheCondObj.h"
++#include "MagFieldElements/FaserFieldMap.h"
++
++#include <Eigen/Cholesky>
++#include <TFile.h>
++#include <TTree.h>
++
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <nlohmann/json.hpp>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++int g_failures = 0;
++
++void expect(bool cond, const std::string& msg) {
++  if (!cond) {
++    std::cerr << "FAIL: " << msg << "\n";
++    ++g_failures;
++  }
++}
++
++struct TempFile {
++  std::filesystem::path path;
++  explicit TempFile(const std::string& tag, const std::string& ext = ".json")
++      : path(std::filesystem::temp_directory_path() /
++             ("faser_frame_test_" + tag + "_" + std::to_string(getpid()) + ext)) {}
++  ~TempFile() {
++    std::error_code ec;
++    std::filesystem::remove(path, ec);
++  }
++};
++
++void writeSyntheticAnisotropicFieldMap(const std::filesystem::path& rootPath) {
++  TFile outFile(rootPath.c_str(), "RECREATE");
++  TTree tree("BFieldMap", "Synthetic anisotropic linear B-field map");
++
++  int id = 1;
++  double xmin = 0.0, xmax = 100.0;
++  double ymin = 0.0, ymax = 100.0;
++  double zmin = 0.0, zmax = 100.0;
++  double bscale = 1.0e-6;  // kT per short unit -> 1 mT per short unit after * 1000 T/kT
++  int nmeshx = 2, nmeshy = 2, nmeshz = 2;
++  int nfield = 8;
++  double meshx[2] = {xmin, xmax};
++  double meshy[2] = {ymin, ymax};
++  double meshz[2] = {zmin, zmax};
++  short fieldx[8] = {};
++  short fieldy[8] = {};
++  short fieldz[8] = {};
++
++  // z changes most rapidly, then y, then x (matches FaserFieldMap.cxx:154 & BFieldCache.h:76).
++  int idx = 0;
++  for (int ix = 0; ix < 2; ++ix) {
++    for (int iy = 0; iy < 2; ++iy) {
++      for (int iz = 0; iz < 2; ++iz) {
++        fieldx[idx] = static_cast<short>(100 + 20 * ix + 30 * iy + 50 * iz);
++        fieldy[idx] = static_cast<short>(-200 + 70 * ix - 10 * iy + 40 * iz);
++        fieldz[idx] = static_cast<short>(300 - 60 * ix + 80 * iy + 90 * iz);
++        ++idx;
++      }
++    }
++  }
++
++  tree.Branch("id", &id, "id/I");
++  tree.Branch("xmin", &xmin, "xmin/D");
++  tree.Branch("xmax", &xmax, "xmax/D");
++  tree.Branch("ymin", &ymin, "ymin/D");
++  tree.Branch("ymax", &ymax, "ymax/D");
++  tree.Branch("zmin", &zmin, "zmin/D");
++  tree.Branch("zmax", &zmax, "zmax/D");
++  tree.Branch("bscale", &bscale, "bscale/D");
++  tree.Branch("nmeshx", &nmeshx, "nmeshx/I");
++  tree.Branch("nmeshy", &nmeshy, "nmeshy/I");
++  tree.Branch("nmeshz", &nmeshz, "nmeshz/I");
++  tree.Branch("nfield", &nfield, "nfield/I");
++  tree.Branch("meshx", meshx, "meshx[nmeshx]/D");
++  tree.Branch("meshy", meshy, "meshy[nmeshy]/D");
++  tree.Branch("meshz", meshz, "meshz[nmeshz]/D");
++  tree.Branch("fieldx", fieldx, "fieldx[nfield]/S");
++  tree.Branch("fieldy", fieldy, "fieldy[nfield]/S");
++  tree.Branch("fieldz", fieldz, "fieldz[nfield]/S");
++  tree.Fill();
++  tree.Write();
++  outFile.Close();
++}
++
++void testContextAndMagneticField() {
++  using namespace Acts::UnitLiterals;
++
++  FaserActsGeometryContext unrot;
++  unrot.geometryRotation = false;
++  expect(unrot.transformation().isApprox(Acts::Transform3::Identity(), 1e-12), "unrot identity");
++  expect(unrot.beamAxis() == Acts::BinningValue::binZ, "unrot beamAxis == binZ");
++
++  FaserActsGeometryContext rot;
++  rot.geometryRotation = true;
++  const Acts::RotationMatrix3 R = rot.rotationMatrix();
++  expect((R.transpose() * R).isApprox(Acts::RotationMatrix3::Identity(), 1e-12), "R orthogonal");
++  expect(std::abs(R.determinant() - 1.0) < 1e-12, "det(R) == +1");
++  expect((R * Acts::Vector3(1.0, 2.0, 3.0)).isApprox(Acts::Vector3(3.0, 2.0, -1.0), 1e-12),
++         "Ry(+pi/2) mapping");
++  expect(rot.beamAxis() == Acts::BinningValue::binX, "rot beamAxis == binX");
++
++  // Translated + rotated transform verifies linear()-only B rotation (no translation leakage).
++  const Acts::Transform3 shifted =
++      Acts::Translation3(120.0, -45.0, 330.0) * rot.transformation();
++  FASERMagneticFieldWrapper wrapper(shifted);
++
++  bool threwNull = false;
++  try {
++    const FaserFieldCacheCondObj* nullObj = nullptr;
++    (void)wrapper.makeCache(Acts::MagneticFieldContext(nullObj));
++  } catch (const std::invalid_argument&) {
++    threwNull = true;
++  }
++  expect(threwNull, "null FaserFieldCacheCondObj rejected");
++
++  // Synthetic anisotropic B-field map with distinct (Bx, By, Bz) and asymmetric non-zero 3x3 gradient.
++  TempFile fMap("aniso_bfield", ".root");
++  writeSyntheticAnisotropicFieldMap(fMap.path);
++  MagField::FaserFieldMap anisoMap;
++  {
++    TFile inFile(fMap.path.c_str(), "READ");
++    expect(!inFile.IsZombie() && anisoMap.initializeMap(&inFile),
++           "synthetic anisotropic FaserFieldMap initialized");
++  }
++  FaserFieldCacheCondObj condObj;
++  condObj.initialize(1.0, &anisoMap);
++  const FaserFieldCacheCondObj* condPtr = &condObj;
++  auto cache = wrapper.makeCache(Acts::MagneticFieldContext(condPtr));
++
++  const Acts::Vector3 posF(40.0, 25.0, 60.0);  // fx=0.4, fy=0.25, fz=0.6 inside [0,100]^3
++  const Acts::Vector3 posA = shifted * posF;
++  const double unitScale = 1.0e-6 * 1000.0 * 1_T;  // bscale [kT] * 1000 T/kT
++  const Acts::Vector3 expectedBF_units(
++      100.0 + 20.0 * 0.4 + 30.0 * 0.25 + 50.0 * 0.6,
++      -200.0 + 70.0 * 0.4 - 10.0 * 0.25 + 40.0 * 0.6,
++      300.0 - 60.0 * 0.4 + 80.0 * 0.25 + 90.0 * 0.6);
++  const Acts::Vector3 expectedBActive = (R * expectedBF_units) * unitScale;
++
++  Acts::ActsMatrix<3, 3> expectedGF;
++  expectedGF << 20.0, 30.0, 50.0,
++                70.0, -10.0, 40.0,
++               -60.0, 80.0, 90.0;
++  expectedGF *= (unitScale / 100.0);
++  const Acts::ActsMatrix<3, 3> expectedGActive = R * expectedGF * R.transpose();
++
++  const auto bRes = wrapper.getField(posA, cache);
++  expect(bRes.ok() && bRes.value().isApprox(expectedBActive, 1e-5),
++         "getField anisotropic linear rotation R*B_F");
++
++  Acts::ActsMatrix<3, 3> grad = Acts::ActsMatrix<3, 3>::Zero();
++  const auto gRes = wrapper.getFieldGradient(posA, grad, cache);
++  expect(gRes.ok() && gRes.value().isApprox(expectedBActive, 1e-5),
++         "getFieldGradient anisotropic B value");
++  expect(grad.isApprox(expectedGActive, 1e-5),
++         "getFieldGradient asymmetric 3x3 tensor rotation R*G*R^T");
++  expect(!grad.isApprox(expectedGF, 1e-2),
++         "getFieldGradient actually rotated relative to GeoModel G_F");
++
++  // Outside-map fallback check.
++  const Acts::Vector3 outsideF(500.0, -300.0, 800.0);
++  const double defaultB = 0.1 * CLHEP::gauss;
++  const Acts::Vector3 expectedOutB =
++      (R * Acts::Vector3(defaultB, defaultB, defaultB)) * (1000.0 * 1_T);
++  const auto outRes = wrapper.getField(shifted * outsideF, cache);
++  expect(outRes.ok() && outRes.value().isApprox(expectedOutB, 1e-12),
++         "outside-map default field rotated");
++
++  const Acts::Vector3 nanPos(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
++  expect(!wrapper.getField(nanPos, cache).ok(), "getField rejects NaN");
++  expect(!wrapper.getFieldGradient(nanPos, grad, cache).ok(), "getFieldGradient rejects NaN");
++}
++
++void testCurvilinearCovarianceTransforms() {
++  FaserActsGeometryContext rotCtx;
++  rotCtx.geometryRotation = true;
++
++  const std::vector<Acts::Transform3> transforms = {
++      Acts::Transform3::Identity(),
++      rotCtx.transformation(),
++      Acts::Transform3(Eigen::AngleAxisd(0.7, Acts::Vector3(1.0, 2.0, 3.0).normalized())),
++  };
++
++  const std::vector<Acts::Vector3> dirs = {
++      Acts::Vector3(0.0, 0.0, 1.0),
++      Acts::Vector3(0.0, 0.0, -1.0),
++      Acts::Vector3(1.0, 0.0, 0.0),
++      Acts::Vector3(-1.0, 0.0, 0.0),
++      Acts::Vector3(1e-8, 0.0, 1.0).normalized(),
++      Acts::Vector3(5.14e-5, 2.0e-5, 1.0).normalized(),
++      Acts::Vector3(0.02, -0.03, 0.99935).normalized(),
++      Acts::Vector3(0.25, -0.35, 0.9028).normalized(),
++      Acts::Vector3(0.30, 0.40, -0.8660).normalized(),
++  };
++
++  // Fixed SPD ACTS 6x6 covariance (mm, rad, GeV^-1).
++  Acts::BoundSquareMatrix seedCov = Acts::BoundSquareMatrix::Identity();
++  seedCov.topLeftCorner<5, 5>() <<
++      4.0,   0.3,  1e-4, -2e-4,  5e-5,
++      0.3,   9.0, -1e-4,  3e-4, -4e-5,
++      1e-4, -1e-4, 2e-6,  4e-7,  1e-7,
++     -2e-4,  3e-4, 4e-7,  3e-6, -2e-7,
++      5e-5, -4e-5, 1e-7, -2e-7,  1e-5;
++
++  const Acts::GeometryContext gctx{};
++  const Acts::Vector3 posF(12.0, -7.0, 150.0);
++
++  auto isSpd5 = [](const Eigen::Matrix<double, 5, 5>& m) {
++    if (!m.allFinite() || !m.isApprox(m.transpose(), 1e-12)) {
++      return false;
++    }
++    Eigen::LLT<Eigen::Matrix<double, 5, 5>> llt(m);
++    return llt.info() == Eigen::Success;
++  };
++
++  for (const auto& trafo : transforms) {
++    const bool isId = trafo.isApprox(Acts::Transform3::Identity(), 1e-12);
++    const auto targetPlane = FaserActs::makeTargetPlaneSurface(posF.z(), trafo);
++    const auto stereoPlane = FaserActs::makeGeoModelPlaneSurface(
++        posF, Acts::Vector3(0.02, -0.015, 0.99969).normalized(), trafo);
++
++    for (const auto& dirF : dirs) {
++      Acts::Vector3 uF, vF;
++      FaserActs::athenaCurvilinearBasis(dirF, uF, vF);
++      expect(uF.cross(vF).isApprox(dirF.normalized(), 1e-12), "Athena basis right-handed");
++
++      const Acts::Vector3 dirA = (trafo.linear() * dirF).normalized();
++      const Eigen::Matrix2d jFA = FaserActs::angularJacobianGeoModelToActs(dirF, trafo);
++      const Eigen::Matrix2d jAF = FaserActs::angularJacobianActsToGeoModel(dirA, trafo);
++      const bool isExactAxisRot = isId || trafo.isApprox(rotCtx.transformation(), 1e-12);
++      const double sinF = std::hypot(dirF.x(), dirF.y());
++      const double sinA = std::hypot(dirA.x(), dirA.y());
++      expect(jFA.allFinite() && jAF.allFinite(), "J_ang finite");
++      if (isExactAxisRot || (sinF > 1e-3 && sinA > 1e-3)) {
++        expect((jAF * jFA).isApprox(Eigen::Matrix2d::Identity(), 1e-12), "J_ang roundtrip I_2");
++      }
++      if (isId) {
++        // Exact R == I short-circuit must produce exact I_2 with 0.0 polar drift even at theta=5.14e-5.
++        expect((jFA - Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff() == 0.0,
++               "J_ang exact bit-identity for R=I");
++        expect((jAF - Eigen::Matrix2d::Identity()).cwiseAbs().maxCoeff() == 0.0,
++               "J_ang inverse exact bit-identity for R=I");
++      }
++
++      // Option II local-preserving covariance roundtrip & SPD check.
++      const auto lpGeo = FaserActs::localPreservingActsToGeoModelCovariance(seedCov, dirA, trafo);
++      const auto lpBack = FaserActs::localPreservingGeoModelToActsCovariance(lpGeo, dirF, trafo);
++      expect(lpGeo.allFinite() && lpBack.allFinite(), "localPreserving finite");
++      if (isId) {
++        // Exact R == I bypass preserves bit-exact (loc0, loc1, phi, theta) entries.
++        expect((lpGeo.topLeftCorner<4, 4>() - seedCov.topLeftCorner<4, 4>()).cwiseAbs().maxCoeff() == 0.0,
++               "localPreserving R=I bit-exact top-left 4x4");
++        expect((lpBack.topLeftCorner<4, 4>() - seedCov.topLeftCorner<4, 4>()).cwiseAbs().maxCoeff() == 0.0,
++               "localPreserving R=I inverse bit-exact top-left 4x4");
++      }
++      if (isExactAxisRot || (sinF > 1e-3 && sinA > 1e-3)) {
++        expect(lpBack.topLeftCorner<5, 5>().isApprox(seedCov.topLeftCorner<5, 5>(), 1e-11),
++               "localPreserving roundtrip");
++      }
++      if (sinF > 1e-3 && sinA > 1e-3) {
++        expect(isSpd5(lpGeo), "localPreserving GeoModel cov SPD");
++        expect(isSpd5(lpBack.topLeftCorner<5, 5>()), "localPreserving ACTS cov SPD");
++      }
++
++      // Overload A roundtrip on matching Athena curvilinear plane.
++      const auto curvPlane = FaserActs::makeAthenaCurvilinearPlaneSurface(posF, dirF, trafo);
++      const Acts::Vector3 posA = trafo * posF;
++      const auto atlasA = FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++          seedCov, gctx, *curvPlane, posA, dirA, trafo);
++      const auto backA = FaserActs::geoModelCurvilinearToActsBoundCovariance(
++          atlasA, dirF, trafo);
++      expect(backA.topLeftCorner<5, 5>().isApprox(seedCov.topLeftCorner<5, 5>(), 1e-11),
++             "curvilinear overload A roundtrip");
++      if (sinF > 1e-3 && sinA > 1e-3) {
++        expect(isSpd5(atlasA), "curvilinear overload A SPD");
++        expect(isSpd5(backA.topLeftCorner<5, 5>()), "curvilinear overload A inverse SPD");
++      }
++
++      // Overload B exact oblique ray roundtrip on target plane and tilted stereo plane.
++      for (const auto& plane : {targetPlane, stereoPlane}) {
++        const Acts::Vector3 nF = trafo.linear().transpose() * plane->normal(gctx);
++        if (std::abs(dirF.dot(nF)) <= 0.1) continue;
++        const auto atlasB = FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            seedCov, gctx, *plane, posA, dirA, trafo);
++        const auto backB = FaserActs::geoModelCurvilinearToActsBoundCovariance(
++            atlasB, gctx, *plane, posA, dirF, trafo);
++        expect(backB.topLeftCorner<5, 5>().isApprox(seedCov.topLeftCorner<5, 5>(), 1e-11),
++               "oblique ray overload B roundtrip");
++      }
++    }
++  }
++
++  // Numerical derivative check of J_ang for Ry(+pi/2) at a general non-polar angle.
++  const double phiF = 0.43;
++  const double thetaF = 0.27;
++  const double eps = 1e-7;
++  auto dirFromAngles = [](double ph, double th) {
++    return Acts::Vector3(std::sin(th) * std::cos(ph),
++                         std::sin(th) * std::sin(ph),
++                         std::cos(th));
++  };
++  const Acts::Vector3 d0 = dirFromAngles(phiF, thetaF);
++  const Eigen::Matrix2d jAnalytic =
++      FaserActs::angularJacobianGeoModelToActs(d0, rotCtx.transformation());
++  auto anglesA = [&](double ph, double th) {
++    const Acts::Vector3 dA = rotCtx.rotationMatrix() * dirFromAngles(ph, th);
++    return Eigen::Vector2d(Acts::VectorHelpers::phi(dA), Acts::VectorHelpers::theta(dA));
++  };
++  Eigen::Matrix2d jNum;
++  jNum.col(0) = (anglesA(phiF + eps, thetaF) - anglesA(phiF - eps, thetaF)) / (2.0 * eps);
++  jNum.col(1) = (anglesA(phiF, thetaF + eps) - anglesA(phiF, thetaF - eps)) / (2.0 * eps);
++  expect((jAnalytic - jNum).cwiseAbs().maxCoeff() < 1e-6, "J_ang finite-difference match");
++
++  // Sign-invariant navigation direction checks: Forward, Backward, rotated +-x_A, and coplanar.
++  const Acts::Vector3 pIft(0.0, 0.0, -1860.0);
++  const Acts::Vector3 momFwd(0.0, 0.0, 100000.0);
++  const Acts::Vector3 momBwd(0.0, 0.0, -100000.0);
++  const Acts::Vector3 veto1(0.0, 0.0, -1769.65);
++  const Acts::Vector3 vetoNu(0.0, 0.0, -3112.0);
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, veto1, Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "IFT -> Veto1 Forward (+z normal)");
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, veto1, -Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "IFT -> Veto1 Forward (-z normal)");
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, vetoNu, Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Backward,
++         "IFT -> VetoNu Backward (+z normal)");
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momBwd, vetoNu, Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "Backward-going track IFT -> VetoNu Forward");
++  expect(FaserActs::signedPlaneNavigationDirection(pIft, momFwd, pIft, Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "Coplanar start == target returns Forward");
++  const Acts::RotationMatrix3 R = rotCtx.rotationMatrix();
++  expect(FaserActs::signedPlaneNavigationDirection(R * pIft, R * momFwd, R * veto1, R * Acts::Vector3::UnitZ()) ==
++             Acts::Direction::Forward,
++         "Rotated +x_A navigation Forward");
++  expect(FaserActs::signedPlaneNavigationDirection(R * pIft, R * momFwd, R * vetoNu, -(R * Acts::Vector3::UnitZ())) ==
++             Acts::Direction::Backward,
++         "Rotated -x_A navigation Backward");
++
++  // POCA 2x2 SPD predicate checks (E-3).
++  expect(FaserActs::isPositiveDefinite2x2(1.0, 1.0, 0.5), "SPD [[1,0.5],[0.5,1]] accepted");
++  expect(!FaserActs::isPositiveDefinite2x2(1.0, 1.0, 2.0), "non-SPD [[1,2],[2,1]] rejected");
++  expect(!FaserActs::isPositiveDefinite2x2(1.0, 1.0, 1.0), "singular [[1,1],[1,1]] rejected");
++  expect(!FaserActs::isPositiveDefinite2x2(-1.0, 1.0, 0.0), "negative diagonal rejected");
++  expect(!FaserActs::isPositiveDefinite2x2(std::numeric_limits<double>::quiet_NaN(), 1.0, 0.0),
++         "NaN covariance rejected");
++}
++
++void testTransformingJsonMaterialDecorator() {
++  FaserActsGeometryContext rotCtx;
++  rotCtx.geometryRotation = true;
++  const Acts::Transform3 rotTrafo = rotCtx.transformation();
++
++  const Acts::GeometryIdentifier gidSt1 =
++      Acts::GeometryIdentifier().setVolume(25).setLayer(2).setApproach(1);
++  const Acts::GeometryIdentifier gidSt2 =
++      Acts::GeometryIdentifier().setVolume(27).setLayer(2).setApproach(1);
++  const Acts::GeometryIdentifier gidSt1Shifted05 =
++      Acts::GeometryIdentifier().setVolume(26).setLayer(2).setApproach(1);
++  const Acts::Material si = Acts::Material::fromMassDensity(93.7f, 465.2f, 28.0855f, 14.0f, 2.329e-3f);
++
++  auto makeMatAtZ = [&](double zMm, float t00, float t01, float t10, float t11) {
++    Acts::MaterialSlabMatrix slabs(2, Acts::MaterialSlabVector(2));
++    slabs[0][0] = Acts::MaterialSlab(si, t00);
++    slabs[0][1] = Acts::MaterialSlab(si, t01);
++    slabs[1][0] = Acts::MaterialSlab(si, t10);
++    slabs[1][1] = Acts::MaterialSlab(si, t11);
++    const Acts::Transform3 baseShift(Acts::Translation3(0.0, 0.0, zMm));
++    Acts::BinUtility bu(2, -100.0f, 100.0f, Acts::open, Acts::binX, baseShift);
++    bu += Acts::BinUtility(2, -100.0f, 100.0f, Acts::open, Acts::binY);
++    return std::make_shared<const Acts::BinnedSurfaceMaterial>(
++        bu, slabs, 1.0, Acts::MappingType::PostMapping);
++  };
++
++  auto unrotMatSt1 = makeMatAtZ(9.36, 0.1f, 0.2f, 0.3f, 0.4f);
++  auto unrotMatSt2 = makeMatAtZ(1199.36, 0.5f, 0.6f, 0.7f, 0.8f);
++
++  auto writeMapJson = [](const std::filesystem::path& p,
++                         const Acts::MaterialMapJsonConverter::SurfaceMaterialMap& smap,
++                         const Acts::MaterialMapJsonConverter::VolumeMaterialMap& vmap,
++                         const Acts::Transform3* explicitRowMajorTransform = nullptr) {
++    Acts::MaterialMapJsonConverter::Config cfg;
++    Acts::MaterialMapJsonConverter conv(cfg, Acts::Logging::WARNING);
++    nlohmann::json j = conv.materialMapsToJson({smap, vmap});
++    if (explicitRowMajorTransform != nullptr) {
++      const Acts::RotationMatrix3 lin = explicitRowMajorTransform->linear();
++      const Acts::Vector3 tr = explicitRowMajorTransform->translation();
++      j["Surfaces"]["entries"].at(0)["value"]["material"]["binUtility"]["transform"] = {
++          {"rotation", {lin(0, 0), lin(0, 1), lin(0, 2),
++                        lin(1, 0), lin(1, 1), lin(1, 2),
++                        lin(2, 0), lin(2, 1), lin(2, 2)}},
++          {"translation", {tr.x(), tr.y(), tr.z()}},
++      };
++    }
++    std::ofstream out(p);
++    out << j.dump(2);
++  };
++
++  Acts::MaterialMapJsonConverter::Config cfg;
++
++  // Case A: FASERNU-04 exact GID match on approach==1 silicon plane (0 fallback, 0 rejected).
++  TempFile fUnrot("unrot");
++  writeMapJson(fUnrot.path, {{gidSt1, unrotMatSt1}, {gidSt2, unrotMatSt2}}, {});
++  TransformingJsonMaterialDecorator decRot(cfg, fUnrot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surfRot = FaserActs::makeTargetPlaneSurface(11.36, rotTrafo);
++  surfRot->assignGeometryId(gidSt1);
++  decRot.decorate(*surfRot);
++  expect(decRot.decoratedSurfaceCount() == 1 && decRot.zFallbackDecoratedCount() == 0 &&
++             decRot.zRejectedExactCount() == 0,
++         "Case A FASERNU-04 direct approach==1 counts");
++  const auto* bsmRot = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surfRot->surfaceMaterial());
++  expect(bsmRot != nullptr, "Case A decorated BinnedSurfaceMaterial");
++  if (bsmRot) {
++    expect(std::abs(bsmRot->factor(Acts::Direction::Positive,
++                                   Acts::MaterialUpdateStage::PostUpdate) - 1.0) < 1e-12,
++           "Case A preserves non-zero splitFactor");
++    for (double xF : {-40.0, 60.0}) {
++      for (double yF : {-70.0, 30.0}) {
++        const Acts::Vector3 pF(xF, yF, 9.36);
++        const Acts::Vector3 pA = rotTrafo * pF;
++        expect(std::abs(bsmRot->materialSlab(pA).thickness() -
++                        unrotMatSt1->materialSlab(pF).thickness()) < 1e-6,
++               "Case A rotated slab lookup matches unrotated");
++      }
++    }
++  }
++
++  // Case F: FASERNU-05 +1 shifted volume ID (vol=26 at z=11.36 mm) -> unique z-fallback to vol=25.
++  TransformingJsonMaterialDecorator dec05(cfg, fUnrot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surf05 = FaserActs::makeTargetPlaneSurface(11.36, rotTrafo);
++  surf05->assignGeometryId(gidSt1Shifted05);
++  dec05.decorate(*surf05);
++  const auto* bsm05 = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surf05->surfaceMaterial());
++  expect(bsm05 != nullptr && dec05.decoratedSurfaceCount() == 1 &&
++             dec05.zFallbackDecoratedCount() == 1 && dec05.zRejectedExactCount() == 0,
++         "Case F FASERNU-05 shifted GID unique z-fallback");
++  if (bsm05) {
++    expect(std::abs(bsm05->materialSlab(rotTrafo * Acts::Vector3(60.0, 30.0, 11.36)).thickness() - 0.4f) < 1e-6,
++           "Case F FASERNU-05 fallback slab matches Station 1");
++  }
++
++  // Case G: FASER-01 Station_2 exact GID collision (vol=25 at z=1199.66 mm collides with St1 map at 9.36 mm!)
++  // Must reject -1200 mm wrong-station exact hit and fall back to St2 (vol=27, z=1199.36 mm, slab 0.8f).
++  TransformingJsonMaterialDecorator dec01(cfg, fUnrot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surf01St2 = FaserActs::makeTargetPlaneSurface(1199.66, rotTrafo);
++  surf01St2->assignGeometryId(gidSt1);  // vol=25 is Station_2 in FASER-01!
++  dec01.decorate(*surf01St2);
++  const auto* bsm01 = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surf01St2->surfaceMaterial());
++  expect(bsm01 != nullptr && dec01.decoratedSurfaceCount() == 1 &&
++             dec01.zRejectedExactCount() == 1 && dec01.zFallbackDecoratedCount() == 1,
++         "Case G FASER-01 wrong-station exact GID rejected & remapped via z-fallback");
++  if (bsm01) {
++    expect(std::abs(bsm01->materialSlab(rotTrafo * Acts::Vector3(60.0, 30.0, 1199.66)).thickness() - 0.8f) < 1e-6,
++           "Case G FASER-01 Station_2 receives Station_2 slab (0.8) not Station_1 (0.4)");
++  }
++
++  // Case B & C: already-rotated JSON is idempotent in rotated mode and rejected in unrotated mode.
++  TempFile fRot("rot");
++  const Acts::Transform3 baseShiftSt1(Acts::Translation3(0.0, 0.0, 9.36));
++  const Acts::Transform3 rotSurfaceTrf = rotTrafo * baseShiftSt1;
++  writeMapJson(fRot.path, {{gidSt1, unrotMatSt1}}, {}, &rotSurfaceTrf);
++  TransformingJsonMaterialDecorator decIdem(cfg, fRot.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surfIdem = FaserActs::makeTargetPlaneSurface(9.36, rotTrafo);
++  surfIdem->assignGeometryId(gidSt1);
++  decIdem.decorate(*surfIdem);
++  const auto* bsmIdem = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(surfIdem->surfaceMaterial());
++  expect(bsmIdem != nullptr &&
++             std::abs(bsmIdem->materialSlab(rotTrafo * Acts::Vector3(60.0, 30.0, 9.36)).thickness() - 0.4f) < 1e-6,
++         "Case B rotated JSON idempotent");
++
++  bool threwRotInUnrot = false;
++  try {
++    TransformingJsonMaterialDecorator decBad(
++        cfg, fRot.path.string(), Acts::Transform3::Identity(), Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwRotInUnrot = true;
++  }
++  expect(threwRotInUnrot, "Case C rotated JSON rejected in unrotated mode");
++
++  // Case D: transposed R^T JSON rejected in rotated mode.
++  TempFile fTrans("trans");
++  const Acts::Transform3 transposedSurfaceTrf = rotTrafo.inverse() * baseShiftSt1;
++  writeMapJson(fTrans.path, {{gidSt1, unrotMatSt1}}, {}, &transposedSurfaceTrf);
++  bool threwTransposed = false;
++  try {
++    TransformingJsonMaterialDecorator decBad(cfg, fTrans.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwTransposed = true;
++  }
++  expect(threwTransposed, "Case D transposed R^T JSON rejected");
++
++  // Case E: non-empty volume material rejected in rotated mode.
++  TempFile fVol("vol");
++  auto volMat = std::make_shared<const Acts::HomogeneousVolumeMaterial>(si);
++  writeMapJson(fVol.path, {{gidSt1, unrotMatSt1}}, {{Acts::GeometryIdentifier().setVolume(1), volMat}});
++  bool threwVol = false;
++  try {
++    TransformingJsonMaterialDecorator decVol(cfg, fVol.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwVol = true;
++  }
++  expect(threwVol, "Case E non-empty Volumes rejected in rotated mode");
++
++  // Case H: gzip-compressed .json.gz and empty path rejected cleanly.
++  TempFile fGz("gzipped", ".json.gz");
++  {
++    std::ofstream gzOut(fGz.path, std::ios::binary);
++    const char gzMagic[4] = {0x1f, static_cast<char>(0x8b), 0x08, 0x00};
++    gzOut.write(gzMagic, sizeof(gzMagic));
++  }
++  bool threwGz = false;
++  try {
++    TransformingJsonMaterialDecorator decGz(cfg, fGz.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwGz = true;
++  }
++  expect(threwGz, "Case H gzip-compressed material map rejected");
++
++  bool threwEmpty = false;
++  try {
++    TransformingJsonMaterialDecorator decEmpty(cfg, "", rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwEmpty = true;
++  }
++  expect(threwEmpty, "Case H empty material map path rejected");
++
++  // Case I: ambiguous z-fallback (two approach==1 entries within 5 mm) must NOT decorate.
++  TempFile fAmb("ambiguous");
++  auto matCloseA = makeMatAtZ(100.0, 0.1f, 0.1f, 0.1f, 0.1f);
++  auto matCloseB = makeMatAtZ(102.0, 0.2f, 0.2f, 0.2f, 0.2f);
++  writeMapJson(fAmb.path, {{gidSt1, matCloseA}, {gidSt2, matCloseB}}, {});
++  TransformingJsonMaterialDecorator decAmb(cfg, fAmb.path.string(), rotTrafo, Acts::Logging::WARNING);
++  auto surfAmb = FaserActs::makeTargetPlaneSurface(101.0, rotTrafo);
++  surfAmb->assignGeometryId(gidSt1Shifted05);
++  decAmb.decorate(*surfAmb);
++  expect(surfAmb->surfaceMaterial() == nullptr && decAmb.decoratedSurfaceCount() == 0,
++         "Case I ambiguous z-fallback stays undecorated");
++
++  // Case J: off-axis approach==1 plane (|x_F| > 1 mm) must NOT trigger silicon z-fallback.
++  auto surfOffAxis = FaserActs::makeGeoModelPlaneSurface(
++      Acts::Vector3(50.0, 0.0, 11.36), Acts::Vector3::UnitZ(), rotTrafo);
++  surfOffAxis->assignGeometryId(gidSt1Shifted05);
++  dec05.decorate(*surfOffAxis);
++  expect(surfOffAxis->surfaceMaterial() == nullptr,
++         "Case J off-axis approach==1 plane does not use silicon z-fallback");
++
++  // Case K (R4): duplicate GID in Surfaces throws std::runtime_error.
++  TempFile fDup("duplicate_gid");
++  {
++    std::ifstream in(fUnrot.path);
++    nlohmann::json jDup;
++    in >> jDup;
++    jDup["Surfaces"]["entries"].push_back(jDup["Surfaces"]["entries"].front());
++    std::ofstream out(fDup.path);
++    out << jDup.dump(2);
++  }
++  bool threwDup = false;
++  try {
++    TransformingJsonMaterialDecorator decDup(cfg, fDup.path.string(), rotTrafo, Acts::Logging::WARNING);
++  } catch (const std::runtime_error&) {
++    threwDup = true;
++  }
++  expect(threwDup, "Case K duplicate GeometryIdentifier throws");
++
++  // Case L (R4): active detector element (associatedDetectorElement() != nullptr) is HARD-BLOCKED
++  // from receiving material even on exact GID match (prevents FASERNU-05 vol=26/28 wafer collision).
++  struct TestDetectorElement final : public Acts::DetectorElementBase {
++    Acts::Transform3 trf{Acts::Transform3::Identity()};
++    std::shared_ptr<Acts::Surface> srf;
++    const Acts::Transform3& transform(const Acts::GeometryContext&) const override { return trf; }
++    const Acts::Surface& surface() const override { return *srf; }
++    Acts::Surface& surface() override { return *srf; }
++    double thickness() const override { return 0.3; }
++  };
++  const Acts::GeometryIdentifier gidDipole =
++      Acts::GeometryIdentifier().setVolume(26).setLayer(2).setSensitive(1);
++  Acts::BinUtility polarBu(1, -M_PI, M_PI, Acts::closed, Acts::binPhi);
++  polarBu += Acts::BinUtility(2, 0.0, 100.0, Acts::open, Acts::binR);
++  polarBu += Acts::Transform3(Acts::Translation3(0.0, 0.0, 600.0));
++  Acts::MaterialSlabMatrix polarSlabs(2, Acts::MaterialSlabVector(1, Acts::MaterialSlab(si, 0.5f)));
++  auto polarMat = std::make_shared<const Acts::BinnedSurfaceMaterial>(polarBu, polarSlabs);
++
++  const Acts::GeometryIdentifier gidPassivePlane =
++      Acts::GeometryIdentifier().setVolume(7).setLayer(1).setSensitive(1);
++  auto passivePlaneMat = makeMatAtZ(-500.0, 0.2f, 0.2f, 0.2f, 0.2f);
++
++  TempFile fPassive("passive_and_wafer");
++  writeMapJson(fPassive.path, {{gidDipole, polarMat}, {gidPassivePlane, passivePlaneMat}}, {});
++  TransformingJsonMaterialDecorator decGuard(
++      cfg, fPassive.path.string(), rotTrafo, Acts::Logging::WARNING);
++
++  TestDetectorElement waferDetEl;
++  waferDetEl.trf = rotTrafo * Acts::Translation3(0.0, 0.0, 600.0);
++  waferDetEl.srf = Acts::Surface::makeShared<Acts::PlaneSurface>(
++      std::make_shared<const Acts::RectangleBounds>(50.0, 50.0), waferDetEl);
++  waferDetEl.srf->assignGeometryId(gidDipole);
++  decGuard.decorate(*waferDetEl.srf);
++  expect(waferDetEl.srf->surfaceMaterial() == nullptr &&
++             decGuard.rejectedWaferCollisionCount() == 1,
++         "Case L active detector element hard-blocked from receiving material");
++
++  // Case M (R4): passive non-approach==1 surface-type & 3D GeoModel proximity checks.
++  // M1: PlaneSurface vs polar Disc material rejected.
++  auto passiveWrongType = FaserActs::makeTargetPlaneSurface(600.0, rotTrafo);
++  passiveWrongType->assignGeometryId(gidDipole);
++  decGuard.decorate(*passiveWrongType);
++  expect(passiveWrongType->surfaceMaterial() == nullptr &&
++             decGuard.rejectedPassiveMismatchCount() == 1,
++         "Case M1 passive PlaneSurface rejects polar Disc material");
++
++  // M2: 3D-shifted passive PlaneSurface (dz = 25 mm > 10 mm) rejected.
++  auto passiveShifted = FaserActs::makeTargetPlaneSurface(-475.0, rotTrafo);
++  passiveShifted->assignGeometryId(gidPassivePlane);
++  decGuard.decorate(*passiveShifted);
++  expect(passiveShifted->surfaceMaterial() == nullptr &&
++             decGuard.rejectedPassiveMismatchCount() == 2,
++         "Case M2 passive PlaneSurface shifted by 25 mm rejected");
++
++  // M3: matching passive DiscSurface (dz = 0.001 mm <= 10 mm, polar binning) decorated cleanly.
++  auto matchingDisc = Acts::Surface::makeShared<Acts::DiscSurface>(
++      rotTrafo * Acts::Translation3(0.0, 0.0, 600.001),
++      std::make_shared<const Acts::RadialBounds>(0.0, 100.0));
++  matchingDisc->assignGeometryId(gidDipole);
++  decGuard.decorate(*matchingDisc);
++  expect(matchingDisc->surfaceMaterial() != nullptr,
++         "Case M3 matching passive DiscSurface (dz=0.001 mm) decorated cleanly");
++}
++
++void testLoopProtection() {
++  using namespace Acts::UnitLiterals;
++
++  FaserActsGeometryContext offCtx;
++  offCtx.geometryRotation = false;
++  FaserActsGeometryContext onCtx;
++  onCtx.geometryRotation = true;
++  const Acts::Transform3 T_off = offCtx.transformation();
++  const Acts::Transform3 T_on = onCtx.transformation();
++  const Acts::Vector3 zeroField = Acts::Vector3::Zero();
++
++  // 1. 110038_f00:780 exact kinematics: hypot(px,py)=271.21 MeV (<300), |p x x_hat|=795484.56 MeV (>300).
++  const Acts::Vector3 p780F(210.0 * 1_MeV, 171.69 * 1_MeV, 795484.54 * 1_MeV);
++  expect(FaserActs::evaluateLoopProtection(p780F, false, false, zeroField, T_off, 300.0),
++         "R5 780 kinematics: OFF preserves legacy master perp(p) < 300 MeV -> true");
++  expect(!FaserActs::evaluateLoopProtection(T_on.linear() * p780F, true, false, zeroField, T_on, 300.0),
++         "R5 780 kinematics: ON uses physical |p x bHat| >= 300 MeV -> false");
++
++  // 2. Threshold boundary in ON (FASER +x_F field, 300 MeV): 299.9 -> true, 300.1 -> false.
++  const Acts::Vector3 pBelowF(50.0 * 1_MeV, 0.0, 299.9 * 1_MeV);
++  const Acts::Vector3 pAboveF(50.0 * 1_MeV, 0.0, 300.1 * 1_MeV);
++  expect(FaserActs::evaluateLoopProtection(T_on.linear() * pBelowF, true, false, zeroField, T_on, 300.0),
++         "R5 ON threshold 299.9 MeV -> true");
++  expect(!FaserActs::evaluateLoopProtection(T_on.linear() * pAboveF, true, false, zeroField, T_on, 300.0),
++         "R5 ON threshold 300.1 MeV -> false");
++
++  // Track nearly parallel to +x_F: p_F=(500, 60, 80) MeV -> |p x x_hat| = 100 MeV < 300 -> true.
++  const Acts::Vector3 pParXF(500.0 * 1_MeV, 60.0 * 1_MeV, 80.0 * 1_MeV);
++  expect(FaserActs::evaluateLoopProtection(T_on.linear() * pParXF, true, false, zeroField, T_on, 300.0),
++         "R5 ON track nearly parallel to +x_F (|p x x_hat|=100 MeV) -> true");
++
++  // 3. Constant tilted field (0.3, -0.4, 0.5) T and zero field (0, 0, 0) T.
++  const Acts::Vector3 bTiltedF(0.3 * 1_T, -0.4 * 1_T, 0.5 * 1_T);
++  const Acts::Vector3 bTiltedA = T_on.linear() * bTiltedF;
++  const Acts::Vector3 bHatF = bTiltedF.normalized();
++  const Acts::Vector3 ePerpF = bHatF.cross(Acts::Vector3::UnitX()).normalized();
++  const Acts::Vector3 pTiltLowA = T_on.linear() * (1000.0 * 1_MeV * bHatF + 250.0 * 1_MeV * ePerpF);
++  const Acts::Vector3 pTiltHighA = T_on.linear() * (1000.0 * 1_MeV * bHatF + 350.0 * 1_MeV * ePerpF);
++  expect(FaserActs::evaluateLoopProtection(pTiltLowA, true, true, bTiltedA, T_on, 300.0),
++         "R5 constant tilted field |p x bHat|=250 MeV -> true");
++  expect(!FaserActs::evaluateLoopProtection(pTiltHighA, true, true, bTiltedA, T_on, 300.0),
++         "R5 constant tilted field |p x bHat|=350 MeV -> false");
++  expect(!FaserActs::evaluateLoopProtection(pTiltLowA, true, true, zeroField, T_on, 300.0),
++         "R5 constant zero field -> false");
++
++  // 4. Actual EigenStepper + ConstantBField propagation:
++  //    (a) 50 MeV looper terminates cleanly with loopProtection=true (<< maxSteps).
++  //    (b) 200 GeV track over 10 m agrees OFF == ON <= 1e-13.
++  const Acts::Vector3 bDipoleF(0.57 * 1_T, 0.0, 0.0);
++  auto propOff = Acts::Propagator<Acts::EigenStepper<>>(
++      Acts::EigenStepper<>(std::make_shared<Acts::ConstantBField>(bDipoleF)));
++  auto propOn = Acts::Propagator<Acts::EigenStepper<>>(
++      Acts::EigenStepper<>(std::make_shared<Acts::ConstantBField>(T_on.linear() * bDipoleF)));
++  Acts::MagneticFieldContext mctx;
++
++  const Acts::Vector3 pLoopF(0.0, 0.0, 50.0 * 1_MeV);
++  const Acts::Vector3 pLoopA = T_on.linear() * pLoopF;
++  const bool loopEnabled =
++      FaserActs::evaluateLoopProtection(pLoopA, true, true, T_on.linear() * bDipoleF, T_on, 300.0);
++  expect(loopEnabled, "R5 50 MeV looper enables loopProtection in ON");
++  auto loopStart = Acts::CurvilinearTrackParameters(
++      Acts::Vector4(0.0, 0.0, 0.0, 0.0), pLoopA.normalized(),
++      1.0 / pLoopA.norm(), std::nullopt, Acts::ParticleHypothesis::muon());
++  Acts::PropagatorOptions<> loopOpt(onCtx.context(), mctx);
++  loopOpt.loopProtection = loopEnabled;
++  loopOpt.maxSteps = 4000;
++  loopOpt.pathLimit = 100.0 * 1_m;
++  const auto loopRes = propOn.propagate(loopStart, loopOpt);
++  expect(loopRes.ok() && loopRes->steps < 500 && loopRes->pathLength < 5.0 * 1_m,
++         "R5 50 MeV looper terminates cleanly via loopProtection (steps=" +
++             std::to_string(loopRes.ok() ? loopRes->steps : 99999) + ")");
++
++  // Long-path (10 m) high-p (200 GeV) track in OFF vs ON.
++  const Acts::Vector3 pHighF(0.5 * 1_GeV, -0.3 * 1_GeV, 200.0 * 1_GeV);
++  const Acts::Vector3 pHighA = T_on.linear() * pHighF;
++  auto highOff = Acts::CurvilinearTrackParameters(
++      Acts::Vector4(0.0, 0.0, 0.0, 0.0), pHighF.normalized(),
++      1.0 / pHighF.norm(), std::nullopt, Acts::ParticleHypothesis::muon());
++  auto highOn = Acts::CurvilinearTrackParameters(
++      Acts::Vector4(0.0, 0.0, 0.0, 0.0), pHighA.normalized(),
++      1.0 / pHighA.norm(), std::nullopt, Acts::ParticleHypothesis::muon());
++  Acts::PropagatorOptions<> hiOptOff(offCtx.context(), mctx);
++  hiOptOff.loopProtection =
++      FaserActs::evaluateLoopProtection(pHighF, false, true, bDipoleF, T_off, 300.0);
++  hiOptOff.pathLimit = 10.0 * 1_m;
++  Acts::PropagatorOptions<> hiOptOn(onCtx.context(), mctx);
++  hiOptOn.loopProtection =
++      FaserActs::evaluateLoopProtection(pHighA, true, true, T_on.linear() * bDipoleF, T_on, 300.0);
++  hiOptOn.pathLimit = 10.0 * 1_m;
++  const auto hiResOff = propOff.propagate(highOff, hiOptOff);
++  const auto hiResOn = propOn.propagate(highOn, hiOptOn);
++  expect(hiResOff.ok() && hiResOn.ok() && hiResOff->endParameters && hiResOn->endParameters,
++         "R5 10 m 200 GeV propagation succeeds in OFF and ON");
++  if (hiResOff.ok() && hiResOn.ok() && hiResOff->endParameters && hiResOn->endParameters) {
++    const Acts::Vector3 posOff = hiResOff->endParameters->position(offCtx.context());
++    const Acts::Vector3 posOnF = T_on.inverse() * hiResOn->endParameters->position(onCtx.context());
++    const Acts::Vector3 momOff = hiResOff->endParameters->momentum();
++    const Acts::Vector3 momOnF = T_on.inverse().linear() * hiResOn->endParameters->momentum();
++    expect((posOnF - posOff).norm() <= 1e-13 * std::max(1.0, posOff.norm()),
++           "R5 10 m 200 GeV position OFF == ON <= 1e-13 rel");
++    expect((momOnF - momOff).norm() <= 1e-13 * std::max(1.0, momOff.norm()),
++           "R5 10 m 200 GeV momentum OFF == ON <= 1e-13 rel");
++  }
++}
++
++}  // namespace
++
++int main() {
++  testContextAndMagneticField();
++  testCurvilinearCovarianceTransforms();
++  testTransformingJsonMaterialDecorator();
++  testLoopProtection();
++  if (g_failures > 0) {
++    std::cerr << "FaserActsFrameTransforms_test FAILED with " << g_failures << " error(s).\n";
++    return 1;
++  }
++  std::cout << "FaserActsFrameTransforms_test PASSED.\n";
++  return 0;
++}
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+index 3e7e4e12..d692827c 100644
+--- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+@@ -3,6 +3,20 @@
+ Copyright (C) 2002-2023 CERN for the benefit of the ATLAS and FASER collaboration
+ """
+ 
++DEFAULT_MATERIAL_MAP = (
++    "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++)
++
++# Use OFLCOND-FASER-04 for FASERNU-04/05 here so MR A tests Option 2B-Slim silicon material
++# coverage (12/12 + 12/12 + 9/9) in both OFF and ON without tripping master's pre-existing
++# +/-2 mm IFT layer envelope on TRACKER-ALIGN-05/06 (fixed separately by MR C2).
++GEOMETRY_CONFIGS = {
++    "FASER-01": ("OFLCOND-FASER-01", 9, False),
++    "FASERNU-03": ("OFLCOND-FASER-04", 12, False),
++    "FASERNU-04": ("OFLCOND-FASER-04", 12, False),
++    "FASERNU-05": ("OFLCOND-FASER-04", 12, True),
++}
++
+ 
+ def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestAlg", **kwargs):
+ 
+@@ -21,33 +35,40 @@ def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestA
+     return acc
+ 
+ 
+-if __name__ == "__main__":
+-    import argparse
+-    import sys
+-
+-    parser = argparse.ArgumentParser(description="Check the ACTS tracking layer boundaries")
+-    parser.add_argument("--rotateACTS", action="store_true", help="Rotate the ACTS geometry frame")
+-    args = parser.parse_args()
+-
++def run_single_geometry(geom: str, rotate_acts: bool, material_map: str) -> int:
+     from AthenaCommon.Configurable import Configurable
+     from CalypsoConfiguration.AllConfigFlags import initConfigFlags
+     from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
+     from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
+ 
++    if geom not in GEOMETRY_CONFIGS:
++        raise ValueError(f"Unsupported geometry: {geom}")
++    global_tag, expected_planes, enable_pixel = GEOMETRY_CONFIGS[geom]
++
+     Configurable.configurableRun3Behavior = True
+     configFlags = initConfigFlags()
+     configFlags.Input.isMC = False
+-    #configFlags.GeoModel.Align.Dynamic = False
+     configFlags.IOVDb.DatabaseInstance = "CONDBR3"
+-    configFlags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
+-    configFlags.GeoModel.FaserVersion = "FASERNU-03"
++    configFlags.IOVDb.GlobalTag = global_tag
++    configFlags.GeoModel.FaserVersion = geom
+     configFlags.Detector.GeometryFaserSCT = True
+-    configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", args.rotateACTS)
++    if enable_pixel:
++        configFlags.Detector.GeometryFaserPixel = True
++    configFlags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    check_mat = bool(material_map)
++    if check_mat:
++        configFlags.TrackingGeometry.MaterialSource = material_map
+     configFlags.lock()
+ 
+     acc = MainServicesCfg(configFlags)
+     acc.merge(FaserGeometryCfg(configFlags))
+-    acc.merge(FaserActsGeometryBoundaryTestCfg(configFlags))
++    acc.merge(
++        FaserActsGeometryBoundaryTestCfg(
++            configFlags,
++            CheckMaterialMap=check_mat,
++            ExpectedSiliconPlanes=expected_planes if check_mat else 0,
++        )
++    )
+ 
+     replicaSvc = acc.getService("DBReplicaSvc")
+     replicaSvc.COOLSQLiteVetoPattern = ""
+@@ -55,4 +76,213 @@ if __name__ == "__main__":
+     replicaSvc.UseCOOLFrontier = False
+     replicaSvc.UseGeomSQLite = True
+ 
+-    sys.exit(int(acc.run(maxEvents=1).isFailure()))
++    return int(acc.run(maxEvents=1).isFailure())
++
++
++def run_r4_negative_material_checks(material_map: str) -> int:
++    """Verify R4 fail-closed material hardening on BOTH negative counterexamples:
++    1. Zeroed Station 1 layer 2 approach==1 + non-zero vol=26|lay=2|sen=1 -> ATH_MSG_FATAL (rc != 0).
++    2. Non-zero vol=26|lay=2|sen=1 only (silicon planes intact) -> FASERNU-05 ON initializes cleanly
++       with 12/12 silicon planes audited and 0 active wafer attachments.
++    """
++    import copy
++    import json
++    from pathlib import Path
++    import subprocess
++    import sys
++    from tempfile import TemporaryDirectory
++
++    mat_path = Path(material_map)
++    base_data = json.loads(mat_path.read_text())
++    this_script = str(Path(__file__).resolve())
++
++    def _zero_entry(entry):
++        mat = entry.get("value", {}).get("material", {})
++        data = mat.get("data")
++        if isinstance(data, list):
++            for row in data:
++                for cell in row:
++                    cell["material"] = None
++                    cell["thickness"] = 0.0
++
++    def _fill_entry_with_silicon(entry):
++        mat = entry.get("value", {}).get("material", {})
++        data = mat.get("data")
++        if isinstance(data, list):
++            for row in data:
++                for cell in row:
++                    cell["material"] = [93.7, 465.2, 28.085, 14.0, 0.083]
++                    cell["thickness"] = 1.0
++
++    with TemporaryDirectory(prefix="FaserR4NegMat-") as tmpdir:
++        tdir = Path(tmpdir)
++
++        # Negative 1: zero Station 1 layer 2 approach==1 (vol=25, lay=2, app=1) + fill vol=26|lay=2|sen=1.
++        neg1 = copy.deepcopy(base_data)
++        found_st1_l2 = False
++        found_vol26_sen1 = False
++        for entry in neg1.get("Surfaces", {}).get("entries", []):
++            vol = entry.get("volume", 0)
++            lay = entry.get("layer", 0)
++            app = entry.get("approach", 0)
++            sen = entry.get("sensitive", 0)
++            if vol == 25 and lay == 2 and app == 1:
++                _zero_entry(entry)
++                found_st1_l2 = True
++            elif vol == 26 and lay == 2 and sen == 1:
++                _fill_entry_with_silicon(entry)
++                found_vol26_sen1 = True
++        if not (found_st1_l2 and found_vol26_sen1):
++            print(
++                f"FAIL [R4]: expected vol=25/lay=2/app=1 ({found_st1_l2}) and "
++                f"vol=26/lay=2/sen=1 ({found_vol26_sen1}) in {mat_path}"
++            )
++            return 1
++        neg1_path = tdir / "negative_zeroed_and_wafer.json"
++        neg1_path.write_text(json.dumps(neg1))
++
++        proc1 = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--geom", "FASERNU-05",
++                "--rotateACTS",
++                "--material-map", str(neg1_path),
++            ],
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        combined1 = proc1.stdout + "\n" + proc1.stderr
++        if proc1.returncode == 0:
++            print("FAIL [R4 neg1]: zeroed silicon approach==1 plane did NOT fail closed!")
++            return 1
++        if "Active silicon material coverage audit failed" not in combined1:
++            print("FAIL [R4 neg1]: non-zero exit lacked expected fatal material audit diagnostic")
++            print(combined1[-2000:])
++            return 1
++        print("PASS [R4 neg1]: zeroed silicon approach==1 triggered ATH_MSG_FATAL as required")
++
++        # Negative 2: vol=26|lay=2|sen=1 filled with non-zero slab ONLY (silicon planes intact).
++        neg2 = copy.deepcopy(base_data)
++        for entry in neg2.get("Surfaces", {}).get("entries", []):
++            if entry.get("volume", 0) == 26 and entry.get("layer", 0) == 2 and entry.get("sensitive", 0) == 1:
++                _fill_entry_with_silicon(entry)
++        neg2_path = tdir / "negative_wafer_only.json"
++        neg2_path.write_text(json.dumps(neg2))
++
++        proc2 = subprocess.run(
++            [
++                sys.executable, this_script,
++                "--geom", "FASERNU-05",
++                "--rotateACTS",
++                "--material-map", str(neg2_path),
++            ],
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        combined2 = proc2.stdout + "\n" + proc2.stderr
++        if proc2.returncode != 0:
++            print(f"FAIL [R4 neg2]: FASERNU-05 ON exited {proc2.returncode} on passive-on-wafer map")
++            print(combined2[-2000:])
++            return 1
++        if "active-wafer GID collision(s)" not in combined2:
++            print("FAIL [R4 neg2]: expected active-wafer collision rejection log missing")
++            print(combined2[-2000:])
++            return 1
++        print("PASS [R4 neg2]: FASERNU-05 ON blocked vol=26|lay=2|sen=1 wafer attachment (0 wafer attachments)")
++
++    return 0
++
++
++def run_multi_geometry_material_audit(material_map: str) -> int:
++    from pathlib import Path
++    import re
++    import subprocess
++    import sys
++
++    mat_path = Path(material_map)
++    if not mat_path.is_file():
++        print(f"FAIL: material map not found: {mat_path}")
++        return 1
++
++    this_script = str(Path(__file__).resolve())
++    audit_re = re.compile(
++        r"SILICON_MATERIAL_AUDIT\s+(Station_\d+)\s+layer=(\d+)\s+gid=\S+\s+"
++        r"zFaser=([-+0-9.eE]+)\s+tX0=([-+0-9.eE]+)"
++    )
++
++    for geom in ("FASERNU-04", "FASERNU-05", "FASER-01"):
++        expected_planes = GEOMETRY_CONFIGS[geom][1]
++        slabs = {}
++        for rot in (False, True):
++            cmd = [sys.executable, this_script, "--geom", geom, "--material-map", str(mat_path)]
++            if rot:
++                cmd.append("--rotateACTS")
++            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
++            if proc.returncode != 0:
++                print(f"FAIL: {geom} rotateACTS={rot} exited {proc.returncode}")
++                print(proc.stdout[-2000:])
++                print(proc.stderr[-2000:])
++                return 1
++            found = {}
++            for line in proc.stdout.splitlines():
++                m = audit_re.search(line)
++                if m:
++                    key = (m.group(1), int(m.group(2)))
++                    found[key] = (float(m.group(3)), float(m.group(4)))
++            if len(found) != expected_planes:
++                print(
++                    f"FAIL: {geom} rotateACTS={rot} audited {len(found)} planes "
++                    f"(expected {expected_planes})"
++                )
++                return 1
++            slabs[rot] = found
++
++        if set(slabs[False].keys()) != set(slabs[True].keys()):
++            print(f"FAIL: {geom} OFF vs ON audited plane keys differ")
++            return 1
++        max_dt = 0.0
++        max_dz = 0.0
++        for key in sorted(slabs[False].keys()):
++            z_off, t_off = slabs[False][key]
++            z_on, t_on = slabs[True][key]
++            max_dz = max(max_dz, abs(z_on - z_off))
++            max_dt = max(max_dt, abs(t_on - t_off))
++        if max_dz > 1e-3 or max_dt > 1e-6:
++            print(
++                f"FAIL: {geom} OFF vs ON material mismatch: "
++                f"max|dz|={max_dz:.3e} mm, max|dtX0|={max_dt:.3e}"
++            )
++            return 1
++        print(
++            f"PASS: {geom} ({expected_planes}/{expected_planes} silicon planes) "
++            f"OFF==ON max|dz|={max_dz:.3e} mm, max|dtX0|={max_dt:.3e}"
++        )
++
++    return run_r4_negative_material_checks(str(mat_path))
++
++
++if __name__ == "__main__":
++    import argparse
++    from pathlib import Path
++    import sys
++
++    parser = argparse.ArgumentParser(description="Check the ACTS tracking layer boundaries and material map")
++    parser.add_argument("--geom", default="FASERNU-03", choices=sorted(GEOMETRY_CONFIGS.keys()))
++    parser.add_argument("--rotateACTS", action="store_true", help="Rotate the ACTS geometry frame")
++    parser.add_argument(
++        "--material-map",
++        default=DEFAULT_MATERIAL_MAP if Path(DEFAULT_MATERIAL_MAP).is_file() else "",
++        help="Path to ACTS JSON material map (empty disables material check)",
++    )
++    parser.add_argument(
++        "--check-multi-geom",
++        action="store_true",
++        help="Audit FASERNU-04, FASERNU-05, and FASER-01 in OFF and ON modes with material map",
++    )
++    args = parser.parse_args()
++
++    if args.check_multi_geom:
++        sys.exit(run_multi_geometry_material_audit(args.material_map or DEFAULT_MATERIAL_MAP))
++    sys.exit(run_single_geometry(args.geom, args.rotateACTS, args.material_map))
+diff --git a/Tracking/Acts/FaserActsVertexing/CMakeLists.txt b/Tracking/Acts/FaserActsVertexing/CMakeLists.txt
+index 81248b0a..b295639f 100644
+--- a/Tracking/Acts/FaserActsVertexing/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsVertexing/CMakeLists.txt
+@@ -27,20 +27,46 @@ atlas_add_component(
+         FaserActsVertexing/IVertexingTool.h
+         src/PointOfClosestApproachSearchTool.h
+         src/PointOfClosestApproachSearchTool.cxx
++        src/TrkTrackCovarianceTestAlg.h
++        src/TrkTrackCovarianceTestAlg.cxx
+         src/components/FaserActsVertexing_entries.cxx
+         INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS}
+         LINK_LIBRARIES ${EIGEN_LIBRARIES}
+         ActsCore
++        ActsInteropLib
+         AthenaBaseComps
++        FaserActsGeometryInterfacesLib
+         FaserActsGeometryLib
++        FaserActsmanVertexingLib
+         # FaserActsKalmanFilter
+         FaserActsToolInterfacesLib
+         MagFieldConditions
+         StoreGateLib
++        TrackerIdentifier
+         TrackerPrepRawData
+         TrackerRIO_OnTrack
++        TrackerReadoutGeometry
+         TrackerSimEvent
+         TrackerSpacePoint
++        TrkEventPrimitives
++        TrkParameters
+         TrkTrack
+         xAODTruth
+ )
++
++atlas_add_test( PocaAndCovarianceBasis_test
++        SOURCES test/PocaAndCovarianceBasis_test.cxx
++        INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS}
++        LINK_LIBRARIES ${EIGEN_LIBRARIES}
++        ActsCore
++        ActsInteropLib
++        FaserActsGeometryLib
++        POST_EXEC_SCRIPT nopost.sh
++)
++
++atlas_add_test( TrkTrackCovarianceStoreGate_test
++        SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_trk_covariance_storegate_roundtrip.py
++        ${CMAKE_CURRENT_SOURCE_DIR}/../../../Control/CalypsoExample/rawdata/Faser-Physics-007833-00003-TrigMask08.raw
++        PROPERTIES TIMEOUT 600
++        POST_EXEC_SCRIPT nopost.sh
++)
+diff --git a/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.cxx b/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.cxx
+new file mode 100644
+index 00000000..50897195
+--- /dev/null
++++ b/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.cxx
+@@ -0,0 +1,530 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "TrkTrackCovarianceTestAlg.h"
++
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/ParticleHypothesis.hpp"
++#include "Acts/EventData/TrackParameters.hpp"
++#include "Acts/EventData/detail/TransformationFreeToBound.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "TrackerIdentifier/FaserSCT_ID.h"
++#include "TrackerPrepRawData/FaserSCT_Cluster.h"
++#include "TrackerPrepRawData/FaserSCT_ClusterCollection.h"
++#include "TrackerPrepRawData/FaserSiWidth.h"
++#include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
++#include "TrackerReadoutGeometry/SCT_DetectorManager.h"
++#include "TrackerReadoutGeometry/SiDetectorElement.h"
++#include "TrkEventPrimitives/FitQuality.h"
++#include "TrkEventPrimitives/FitQualityOnSurface.h"
++#include "TrkEventPrimitives/LocalParameters.h"
++#include "TrkMeasurementBase/MeasurementBase.h"
++#include "TrkParameters/TrackParameters.h"
++#include "TrkTrack/Track.h"
++#include "TrkTrack/TrackStateOnSurface.h"
++
++#include <Eigen/Cholesky>
++#include <bitset>
++#include <cmath>
++#include <fstream>
++#include <iomanip>
++#include <map>
++#include <memory>
++#include <sstream>
++#include <vector>
++
++namespace {
++
++bool isSpd5x5(const Eigen::Matrix<double, 5, 5>& m) {
++  if (!m.allFinite() || !m.isApprox(m.transpose(), 1e-10)) {
++    return false;
++  }
++  Eigen::LLT<Eigen::Matrix<double, 5, 5>> llt(m);
++  return llt.info() == Eigen::Success;
++}
++
++Eigen::Matrix<double, 5, 5> makeDenseSpdActsCov5() {
++  Eigen::Matrix<double, 5, 5> L = Eigen::Matrix<double, 5, 5>::Zero();
++  L(0, 0) = 2.0e-2;
++  L(1, 0) = 5.0e-3;  L(1, 1) = 7.5e-1;
++  L(2, 0) = -2.0e-5; L(2, 1) = 1.5e-5;  L(2, 2) = 3.5e-4;
++  L(3, 0) = 1.4e-5;  L(3, 1) = -2.4e-5; L(3, 2) = 9.0e-5;  L(3, 3) = 2.8e-4;
++  L(4, 0) = -3.0e-6; L(4, 1) = 4.2e-6;  L(4, 2) = -1.5e-6; L(4, 3) = 2.1e-6; L(4, 4) = 1.2e-4;
++  Eigen::Matrix<double, 5, 5> C = L * L.transpose();
++  return 0.5 * (C + C.transpose());
++}
++
++const Trk::TrackStateOnSurface* findFrontTrackState(const Trk::Track* track) {
++  if (track == nullptr || track->trackStateOnSurfaces() == nullptr) {
++    return nullptr;
++  }
++  for (const Trk::TrackStateOnSurface* tsos : *track->trackStateOnSurfaces()) {
++    if (tsos != nullptr && tsos->trackParameters() != nullptr) {
++      return tsos;
++    }
++  }
++  return nullptr;
++}
++
++std::string mat5ToJson(const Eigen::Matrix<double, 5, 5>& m) {
++  std::ostringstream os;
++  os << std::setprecision(17) << "[";
++  for (int i = 0; i < 5; ++i) {
++    for (int j = 0; j < 5; ++j) {
++      if (i > 0 || j > 0) {
++        os << ",";
++      }
++      os << m(i, j);
++    }
++  }
++  os << "]";
++  return os.str();
++}
++
++std::string mat2ToJson(const Eigen::Matrix2d& m) {
++  std::ostringstream os;
++  os << std::setprecision(17) << "[" << m(0, 0) << "," << m(0, 1) << ","
++     << m(1, 0) << "," << m(1, 1) << "]";
++  return os.str();
++}
++
++std::string vec3ToJson(const Acts::Vector3& v) {
++  std::ostringstream os;
++  os << std::setprecision(17) << "[" << v.x() << "," << v.y() << "," << v.z() << "]";
++  return os.str();
++}
++
++}  // namespace
++
++namespace FaserTracking {
++
++TrkTrackCovarianceTestAlg::TrkTrackCovarianceTestAlg(const std::string& name,
++                                                     ISvcLocator* pSvcLocator)
++    : AthReentrantAlgorithm(name, pSvcLocator) {}
++
++StatusCode TrkTrackCovarianceTestAlg::initialize() {
++  ATH_CHECK(detStore()->retrieve(m_sctHelper, "FaserSCT_ID"));
++  ATH_CHECK(detStore()->retrieve(m_detMgr, "SCT"));
++  ATH_CHECK(m_trackingGeometryTool.retrieve());
++  ATH_CHECK(m_extrapolationTool.retrieve());
++  const bool isSynthetic = (m_mode.value() == "Synthetic");
++  ATH_CHECK(m_inputTrackKey.initialize(!isSynthetic));
++  ATH_CHECK(m_synthTrackWriteKey.initialize(isSynthetic));
++  ATH_CHECK(m_synthClusterWriteKey.initialize(isSynthetic));
++  if (isSynthetic) {
++    ATH_CHECK(m_pocaLegacyTool.retrieve());
++    ATH_CHECK(m_pocaOriginTool.retrieve());
++  }
++  return StatusCode::SUCCESS;
++}
++
++StatusCode TrkTrackCovarianceTestAlg::execute(const EventContext& ctx) const {
++  if (m_mode.value() == "Synthetic") {
++    return executeSynthetic(ctx);
++  }
++  if (m_mode.value() == "Readback") {
++    return executeReadback(ctx);
++  }
++  ATH_MSG_ERROR("Unsupported Mode '" << m_mode.value() << "' (expected Synthetic or Readback)");
++  return StatusCode::FAILURE;
++}
++
++StatusCode TrkTrackCovarianceTestAlg::executeSynthetic(const EventContext& ctx) const {
++  using namespace Acts::UnitLiterals;
++
++  const FaserActsGeometryContext& fgctx = m_trackingGeometryTool->getGeometryContext(ctx);
++  const Acts::Transform3 trafo = fgctx.transformation();
++
++  // Retrieve two real tilted SiDetectorElements in Station 1 (side 0 and side 1, +/-20 mrad stereo).
++  const TrackerDD::SiDetectorElement* waferSide0 = nullptr;
++  const TrackerDD::SiDetectorElement* waferSide1 = nullptr;
++  for (const TrackerDD::SiDetectorElement* el : *m_detMgr->getDetectorElementCollection()) {
++    if (el == nullptr) {
++      continue;
++    }
++    const Identifier id = el->identify();
++    if (m_sctHelper->station(id) != 1 || m_sctHelper->layer(id) != 0) {
++      continue;
++    }
++    if (m_sctHelper->side(id) == 0 && waferSide0 == nullptr) {
++      waferSide0 = el;
++    } else if (m_sctHelper->side(id) == 1 && waferSide1 == nullptr) {
++      waferSide1 = el;
++    }
++    if (waferSide0 != nullptr && waferSide1 != nullptr) {
++      break;
++    }
++  }
++  if (waferSide0 == nullptr || waferSide1 == nullptr) {
++    ATH_MSG_ERROR("Could not locate Station 1 side 0/1 SiDetectorElements");
++    return StatusCode::FAILURE;
++  }
++
++  // Construct two opposite-sign tracks converging near V_F = (0, 0, -1215) mm onto waferSide0/1
++  // (offset from the 50 mm POCA search grid so chi2 > 0 strictly with a unique minimum near -1200 mm).
++  const Acts::Vector3 vtxTrue(0.0, 0.0, -1215.0);
++  const Acts::Vector3 dir0F = Acts::Vector3(-0.002, +0.025, 1.0).normalized();
++  const Acts::Vector3 dir1F = Acts::Vector3(+0.002, -0.025, 1.0).normalized();
++  const Acts::Vector3 dirHoleF = Acts::Vector3(0.008, -0.012, 1.0).normalized();
++
++  auto intersectPlane = [](const Acts::Vector3& orig,
++                           const Acts::Vector3& dir,
++                           const Acts::Transform3& planeT) -> Acts::Vector3 {
++    const Acts::Vector3 c = planeT.translation();
++    const Acts::Vector3 n = planeT.linear().col(2);
++    const double s = (c - orig).dot(n) / dir.dot(n);
++    return orig + s * dir;
++  };
++
++  const Acts::Transform3 wafer0T = waferSide0->transform();
++  const Acts::Transform3 wafer1T = waferSide1->transform();
++  const Acts::Vector3 pos0F = intersectPlane(vtxTrue, dir0F, wafer0T);
++  const Acts::Vector3 pos1F = intersectPlane(vtxTrue, dir1F, wafer1T);
++  const double zHoleF = 10.0;
++  const Acts::Transform3 holeT = FaserActs::makeTargetPlaneTransformFaser(zHoleF);
++  const Acts::Vector3 posHoleF = intersectPlane(vtxTrue, dirHoleF, holeT);
++
++  // Build Option II persisted 5x5 covariance from R-conjugate ACTS bound covariance.
++  Acts::BoundSquareMatrix actsCovOff = Acts::BoundSquareMatrix::Identity();
++  actsCovOff.topLeftCorner<5, 5>() = makeDenseSpdActsCov5();
++
++  auto makePersistedCov = [&](const Acts::Vector3& dirF) -> Eigen::Matrix<double, 5, 5> {
++    const Eigen::Matrix<double, 5, 5> covOff =
++        FaserActs::localPreservingActsToGeoModelCovariance(
++            actsCovOff, dirF, Acts::Transform3::Identity());
++    if (!fgctx.geometryRotation) {
++      return covOff;
++    }
++    const Acts::BoundSquareMatrix actsCovOn =
++        FaserActs::localPreservingGeoModelToActsCovariance(covOff, dirF, trafo);
++    const Acts::Vector3 dirA = (trafo.linear() * dirF).normalized();
++    return FaserActs::localPreservingActsToGeoModelCovariance(actsCovOn, dirA, trafo);
++  };
++
++  auto outClusters =
++      std::make_unique<Tracker::FaserSCT_ClusterContainer>(m_sctHelper->wafer_hash_max());
++  std::map<IdentifierHash, std::unique_ptr<Tracker::FaserSCT_ClusterCollection>> synthColls;
++
++  auto makeWaferTrack = [&](const TrackerDD::SiDetectorElement* detEl,
++                            const Acts::Vector3& posF,
++                            const Acts::Vector3& dirF,
++                            double pMeV,
++                            double charge) -> Trk::Track* {
++    const Identifier waferId = detEl->identify();
++    const IdentifierHash waferHash = m_sctHelper->wafer_hash(waferId);
++    const Identifier stripId = m_sctHelper->strip_id(waferId, 100);
++    auto& coll = synthColls[waferHash];
++    if (!coll) {
++      coll = std::make_unique<Tracker::FaserSCT_ClusterCollection>(waferHash);
++      coll->setIdentifier(waferId);
++    }
++    Amg::MatrixX clusCov = Amg::MatrixX::Identity(2, 2);
++    auto* clus = new Tracker::FaserSCT_Cluster(
++        stripId,
++        Amg::Vector2D(0.0, 0.0),
++        std::vector<Identifier>{stripId},
++        Tracker::FaserSiWidth(Amg::Vector2D(1.0, 1.0)),
++        detEl,
++        clusCov);
++    coll->push_back(clus);
++
++    auto cot = std::make_unique<Tracker::FaserSCT_ClusterOnTrack>(
++        clus,
++        Trk::LocalParameters{
++            Trk::DefinedParameter{0.0, Trk::loc1},
++            Trk::DefinedParameter{0.0, Trk::loc2},
++        },
++        Amg::MatrixX::Identity(2, 2),
++        waferHash,
++        Amg::Vector3D(posF.x(), posF.y(), posF.z()));
++
++    const AmgSymMatrix(5) cov5 = makePersistedCov(dirF);
++    auto tp = std::make_unique<Trk::CurvilinearParameters>(
++        Amg::Vector3D(posF.x(), posF.y(), posF.z()),
++        Amg::Vector3D(dirF.x() * pMeV, dirF.y() * pMeV, dirF.z() * pMeV),
++        charge,
++        std::optional<AmgSymMatrix(5)>(cov5));
++
++    std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> typePattern;
++    typePattern.set(Trk::TrackStateOnSurface::Measurement);
++    auto states = std::make_unique<DataVector<const Trk::TrackStateOnSurface>>();
++    states->push_back(new Trk::TrackStateOnSurface(
++        Trk::FitQualityOnSurface(1.0, 1.0),
++        std::move(cot),
++        std::move(tp),
++        nullptr,
++        typePattern));
++    return new Trk::Track(
++        Trk::TrackInfo(Trk::TrackInfo::TrackFitter::KalmanFitter,
++                       Trk::ParticleHypothesis::muon),
++        std::move(states),
++        std::make_unique<Trk::FitQuality>(1.0, 1.0));
++  };
++
++  auto makeHoleTrack = [&](const Acts::Vector3& posF,
++                           const Acts::Vector3& dirF,
++                           double pMeV,
++                           double charge) -> Trk::Track* {
++    const AmgSymMatrix(5) cov5 = makePersistedCov(dirF);
++    auto tp = std::make_unique<Trk::CurvilinearParameters>(
++        Amg::Vector3D(posF.x(), posF.y(), posF.z()),
++        Amg::Vector3D(dirF.x() * pMeV, dirF.y() * pMeV, dirF.z() * pMeV),
++        charge,
++        std::optional<AmgSymMatrix(5)>(cov5));
++    std::bitset<Trk::TrackStateOnSurface::NumberOfTrackStateOnSurfaceTypes> typePattern;
++    typePattern.set(Trk::TrackStateOnSurface::Hole);
++    auto states = std::make_unique<DataVector<const Trk::TrackStateOnSurface>>();
++    states->push_back(new Trk::TrackStateOnSurface(
++        Trk::FitQualityOnSurface(-99.0, 0.0),
++        nullptr,
++        std::move(tp),
++        nullptr,
++        typePattern));
++    return new Trk::Track(
++        Trk::TrackInfo(Trk::TrackInfo::TrackFitter::KalmanFitter,
++                       Trk::ParticleHypothesis::muon),
++        std::move(states),
++        std::make_unique<Trk::FitQuality>(1.0, 1.0));
++  };
++
++  auto synthTracks = std::make_unique<TrackCollection>();
++  synthTracks->push_back(makeWaferTrack(waferSide0, pos0F, dir0F, 120000.0, +1.0));
++  synthTracks->push_back(makeWaferTrack(waferSide1, pos1F, dir1F, 180000.0, -1.0));
++  synthTracks->push_back(makeHoleTrack(posHoleF, dirHoleF, 150000.0, +1.0));
++
++  for (auto& [hash, coll] : synthColls) {
++    ATH_CHECK(outClusters->getWriteHandle(hash).addOrDelete(std::move(coll)));
++  }
++
++  SG::WriteHandle<Tracker::FaserSCT_ClusterContainer> clusHandle{m_synthClusterWriteKey, ctx};
++  ATH_CHECK(clusHandle.record(std::move(outClusters)));
++
++  SG::WriteHandle<TrackCollection> trkWriteHandle{m_synthTrackWriteKey, ctx};
++  ATH_CHECK(trkWriteHandle.record(std::move(synthTracks)));
++
++  // Live StoreGate readback!
++  const TrackCollection* readTracks = nullptr;
++  ATH_CHECK(evtStore()->retrieve(readTracks, m_synthTrackWriteKey.key()));
++  if (readTracks == nullptr || readTracks->size() != 3) {
++    ATH_MSG_ERROR("StoreGate readback failed for synthetic TrackCollection");
++    return StatusCode::FAILURE;
++  }
++
++  const Trk::Track* trk0 = readTracks->at(0);
++  const Trk::Track* trk1 = readTracks->at(1);
++  const Trk::Track* trkHole = readTracks->at(2);
++
++  // Verify persisted 5x5 covariance on readback (SPD & MeV^-1 units).
++  const auto* tp0 = trk0->trackParameters()->front();
++  const auto* tpHole = trkHole->trackParameters()->front();
++  if (tp0 == nullptr || tp0->covariance() == nullptr ||
++      tpHole == nullptr || tpHole->covariance() == nullptr) {
++    ATH_MSG_ERROR("Missing persisted covariance on StoreGate readback");
++    return StatusCode::FAILURE;
++  }
++  const Eigen::Matrix<double, 5, 5> persisted0 = *tp0->covariance();
++  const Eigen::Matrix<double, 5, 5> persistedHole = *tpHole->covariance();
++  if (!isSpd5x5(persisted0) || !isSpd5x5(persistedHole)) {
++    ATH_MSG_ERROR("Persisted 5x5 covariance failed SPD check on StoreGate readback");
++    return StatusCode::FAILURE;
++  }
++  // Check MeV^-1 scale on (4,4): ~ (1.2e-4 GeV^-1)^2 * 1e-6 = 1.44e-14 MeV^-2 << 1e-10.
++  if (!(persisted0(4, 4) > 0.0 && persisted0(4, 4) < 1e-10)) {
++    ATH_MSG_ERROR("Persisted cov(4,4)=" << persisted0(4, 4) << " inconsistent with MeV^-2 units");
++    return StatusCode::FAILURE;
++  }
++
++  // Extrapolate wafer state & target-plane Hole state via live IFaserActsExtrapolationTool
++  // to z_F = -500 mm with +z_F, -z_F, and tilted normals.
++  auto extrapState = [&](const Trk::Track* trk,
++                         const Acts::Vector3& planeNormal) -> std::optional<GeoModelExtrapolationState> {
++    const Trk::TrackStateOnSurface* front = findFrontTrackState(trk);
++    if (front == nullptr || front->trackParameters() == nullptr ||
++        front->trackParameters()->covariance() == nullptr) {
++      return std::nullopt;
++    }
++    const Trk::TrackParameters* tp = front->trackParameters();
++    GeoModelExtrapolationState st;
++    st.position = Acts::Vector3(tp->position().x(), tp->position().y(), tp->position().z());
++    st.momentum = Acts::Vector3(tp->momentum().x(), tp->momentum().y(), tp->momentum().z());
++    st.charge = tp->charge();
++    st.covariance = *tp->covariance();
++    if (front->measurementOnTrack() != nullptr) {
++      st.covarianceSurfaceTransform = front->measurementOnTrack()->associatedSurface().transform();
++    } else {
++      st.covarianceSurfaceTransform =
++          FaserActs::makeTargetPlaneTransformFaser(tp->associatedSurface().center().z());
++    }
++    return m_extrapolationTool->propagateToGeoModelPlane(
++        ctx, st, Acts::Vector3(0.0, 0.0, -500.0), planeNormal);
++  };
++
++  const auto exWaferPlusZ = extrapState(trk0, Acts::Vector3(0.0, 0.0, 1.0));
++  const auto exWaferMinusZ = extrapState(trk0, Acts::Vector3(0.0, 0.0, -1.0));
++  const auto exWaferTilted = extrapState(trk0, Acts::Vector3(0.05, -0.03, 1.0).normalized());
++  const auto exHolePlusZ = extrapState(trkHole, Acts::Vector3(0.0, 0.0, 1.0));
++
++  for (const auto* ex : {&exWaferPlusZ, &exWaferMinusZ, &exWaferTilted, &exHolePlusZ}) {
++    if (!ex->has_value() || !(*ex)->covariance.has_value() || !(*ex)->transverseXYCov.has_value() ||
++        !isSpd5x5(*(*ex)->covariance)) {
++      ATH_MSG_ERROR("Live IFaserActsExtrapolationTool failed or produced non-SPD covariance");
++      return StatusCode::FAILURE;
++    }
++  }
++
++  // Run live PointOfClosestApproachSearchTool under BOTH UseOriginSurfaceBasis=false and true.
++  const std::vector<const Trk::Track*> pairTracks{trk0, trk1};
++  auto runPoca = [&](const ToolHandle<IVertexingTool>& tool, const std::string& label,
++                     std::string& jsonOut) -> StatusCode {
++    const auto vtx = tool->getVertex(pairTracks);
++    if (!vtx.has_value() || !std::isfinite(vtx->chi2) || !(vtx->chi2 >= 0.0)) {
++      ATH_MSG_ERROR("POCA " << label << " did not return a valid vertex");
++      return StatusCode::FAILURE;
++    }
++    if (std::abs(vtx->position.z() - (-1200.0)) > 100.0) {
++      ATH_MSG_ERROR("POCA " << label << " z=" << vtx->position.z()
++                    << " outside +/-100 mm of -1200 mm");
++      return StatusCode::FAILURE;
++    }
++    const auto ex0 = tool->extrapolateTrack(trk0, vtx->position.z());
++    const auto ex1 = tool->extrapolateTrack(trk1, vtx->position.z());
++    if (!ex0.has_value() || !ex1.has_value() ||
++        !ex0->covariance().has_value() || !ex1->covariance().has_value()) {
++      ATH_MSG_ERROR("POCA " << label << " extrapolateTrack failed");
++      return StatusCode::FAILURE;
++    }
++    const Acts::GeometryContext nomCtx;
++    const auto& c0 = *ex0->covariance();
++    const auto& c1 = *ex1->covariance();
++    const double covXX0 = c0(Acts::eBoundLoc1, Acts::eBoundLoc1);
++    const double covYY0 = c0(Acts::eBoundLoc0, Acts::eBoundLoc0);
++    const double covXX1 = c1(Acts::eBoundLoc1, Acts::eBoundLoc1);
++    const double covYY1 = c1(Acts::eBoundLoc0, Acts::eBoundLoc0);
++    if (!(covXX0 > 0.0 && covYY0 > 0.0 && covXX1 > 0.0 && covYY1 > 0.0)) {
++      ATH_MSG_ERROR("POCA " << label << " non-positive transverse variances");
++      return StatusCode::FAILURE;
++    }
++    std::ostringstream os;
++    os << std::setprecision(17)
++       << "{"
++       << "\"vertex\":" << vec3ToJson(vtx->position) << ","
++       << "\"chi2\":" << vtx->chi2 << ","
++       << "\"w0\":[" << (1.0 / covXX0) << "," << (1.0 / covYY0) << "],"
++       << "\"w1\":[" << (1.0 / covXX1) << "," << (1.0 / covYY1) << "],"
++       << "\"pos0\":" << vec3ToJson(ex0->position(nomCtx)) << ","
++       << "\"mom0\":" << vec3ToJson(ex0->momentum()) << ","
++       << "\"pos1\":" << vec3ToJson(ex1->position(nomCtx)) << ","
++       << "\"mom1\":" << vec3ToJson(ex1->momentum())
++       << "}";
++    jsonOut = os.str();
++    return StatusCode::SUCCESS;
++  };
++
++  std::string pocaLegacyJson;
++  std::string pocaOriginJson;
++  ATH_CHECK(runPoca(m_pocaLegacyTool, "legacy", pocaLegacyJson));
++  ATH_CHECK(runPoca(m_pocaOriginTool, "origin_surface", pocaOriginJson));
++
++  std::ofstream out(m_outputJson.value());
++  if (!out.is_open()) {
++    ATH_MSG_ERROR("Cannot open OutputJson: " << m_outputJson.value());
++    return StatusCode::FAILURE;
++  }
++  out << "{\n"
++      << "  \"geometryRotation\": " << (fgctx.geometryRotation ? "true" : "false") << ",\n"
++      << "  \"persisted_wafer0_cov5\": " << mat5ToJson(persisted0) << ",\n"
++      << "  \"persisted_hole_cov5\": " << mat5ToJson(persistedHole) << ",\n"
++      << "  \"extrap_wafer_plusZ_cov5\": " << mat5ToJson(*exWaferPlusZ->covariance) << ",\n"
++      << "  \"extrap_wafer_plusZ_xy\": " << mat2ToJson(*exWaferPlusZ->transverseXYCov) << ",\n"
++      << "  \"extrap_wafer_minusZ_cov5\": " << mat5ToJson(*exWaferMinusZ->covariance) << ",\n"
++      << "  \"extrap_wafer_minusZ_xy\": " << mat2ToJson(*exWaferMinusZ->transverseXYCov) << ",\n"
++      << "  \"extrap_wafer_tilted_cov5\": " << mat5ToJson(*exWaferTilted->covariance) << ",\n"
++      << "  \"extrap_wafer_tilted_xy\": " << mat2ToJson(*exWaferTilted->transverseXYCov) << ",\n"
++      << "  \"extrap_hole_plusZ_cov5\": " << mat5ToJson(*exHolePlusZ->covariance) << ",\n"
++      << "  \"extrap_hole_plusZ_xy\": " << mat2ToJson(*exHolePlusZ->transverseXYCov) << ",\n"
++      << "  \"poca_legacy\": " << pocaLegacyJson << ",\n"
++      << "  \"poca_origin\": " << pocaOriginJson << "\n"
++      << "}\n";
++  return StatusCode::SUCCESS;
++}
++
++StatusCode TrkTrackCovarianceTestAlg::executeReadback(const EventContext& ctx) const {
++  SG::ReadHandle<TrackCollection> tracks{m_inputTrackKey, ctx};
++  ATH_CHECK(tracks.isValid());
++
++  std::ofstream out(m_outputJson.value(), std::ios::app);
++  if (!out.is_open()) {
++    ATH_MSG_ERROR("Cannot open OutputJson: " << m_outputJson.value());
++    return StatusCode::FAILURE;
++  }
++
++  for (std::size_t itrk = 0; itrk < tracks->size(); ++itrk) {
++    const Trk::Track* trk = tracks->at(itrk);
++    if (trk == nullptr || trk->trackParameters() == nullptr) {
++      continue;
++    }
++    std::size_t nCovStates = 0;
++    for (const Trk::TrackParameters* tp : *trk->trackParameters()) {
++      if (tp == nullptr || tp->covariance() == nullptr) {
++        continue;
++      }
++      const Eigen::Matrix<double, 5, 5> cov5 = *tp->covariance();
++      if (!isSpd5x5(cov5)) {
++        ATH_MSG_ERROR("POOL readback track " << itrk << " has non-SPD 5x5 covariance");
++        return StatusCode::FAILURE;
++      }
++      // Verify MeV^-1 units (cov(q/p, q/p) << 1 MeV^-2 for physical tracks).
++      if (!(cov5(4, 4) > 0.0 && cov5(4, 4) < 1e-4)) {
++        ATH_MSG_ERROR("POOL readback track " << itrk << " cov(4,4)=" << cov5(4, 4)
++                      << " inconsistent with MeV^-2 units");
++        return StatusCode::FAILURE;
++      }
++      ++nCovStates;
++    }
++    if (nCovStates == 0) {
++      ATH_MSG_ERROR("POOL readback track " << itrk << " has 0 states with covariance");
++      return StatusCode::FAILURE;
++    }
++
++    const Trk::TrackStateOnSurface* front = findFrontTrackState(trk);
++    if (front == nullptr || front->trackParameters() == nullptr ||
++        front->trackParameters()->covariance() == nullptr) {
++      continue;
++    }
++    const Trk::TrackParameters* tp = front->trackParameters();
++    GeoModelExtrapolationState st;
++    st.position = Acts::Vector3(tp->position().x(), tp->position().y(), tp->position().z());
++    st.momentum = Acts::Vector3(tp->momentum().x(), tp->momentum().y(), tp->momentum().z());
++    st.charge = tp->charge();
++    st.covariance = *tp->covariance();
++    if (front->measurementOnTrack() != nullptr) {
++      st.covarianceSurfaceTransform = front->measurementOnTrack()->associatedSurface().transform();
++    } else {
++      st.covarianceSurfaceTransform =
++          FaserActs::makeTargetPlaneTransformFaser(tp->associatedSurface().center().z());
++    }
++    const auto ex = m_extrapolationTool->propagateToGeoModelPlane(
++        ctx, st, Acts::Vector3(0.0, 0.0, -500.0), Acts::Vector3(0.0, 0.0, 1.0));
++    if (!ex.has_value() || !ex->covariance.has_value() || !ex->transverseXYCov.has_value() ||
++        !isSpd5x5(*ex->covariance)) {
++      continue;
++    }
++    out << "{\"event\":" << ctx.eventID().event_number()
++        << ",\"track\":" << itrk
++        << ",\"n_cov_states\":" << nCovStates
++        << ",\"cov5\":" << mat5ToJson(*ex->covariance)
++        << ",\"xy\":" << mat2ToJson(*ex->transverseXYCov)
++        << "}\n";
++  }
++
++  return StatusCode::SUCCESS;
++}
++
++StatusCode TrkTrackCovarianceTestAlg::finalize() {
++  return StatusCode::SUCCESS;
++}
++
++}  // namespace FaserTracking
+diff --git a/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.h b/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.h
+new file mode 100644
+index 00000000..d923b0cf
+--- /dev/null
++++ b/Tracking/Acts/FaserActsVertexing/src/TrkTrackCovarianceTestAlg.h
+@@ -0,0 +1,82 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef FASERACTSVERTEXING_TRKTRACKCOVARIANCETESTALG_H
++#define FASERACTSVERTEXING_TRKTRACKCOVARIANCETESTALG_H
++
++// Ensure Athena Eigen plugin loads before any Acts/Eigen headers
++#include "EventPrimitives/EventPrimitives.h"
++#include "GeoPrimitives/GeoPrimitives.h"
++
++#include "AthenaBaseComps/AthReentrantAlgorithm.h"
++#include "FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
++#include "FaserActsVertexing/IVertexingTool.h"
++#include "Gaudi/Property.h"
++#include "GaudiKernel/ToolHandle.h"
++#include "StoreGate/ReadHandleKey.h"
++#include "StoreGate/WriteHandleKey.h"
++#include "TrackerPrepRawData/FaserSCT_ClusterContainer.h"
++#include "TrkTrack/TrackCollection.h"
++
++#include <string>
++
++class FaserSCT_ID;
++namespace TrackerDD {
++class SCT_DetectorManager;
++}
++
++namespace FaserTracking {
++
++/// Live StoreGate + GeoModel + ACTS covariance & POCA roundtrip verification algorithm.
++/// Mode="Synthetic": builds real tilted-wafer and target-plane Trk::Tracks with dense SPD
++///   5x5 Option II covariances, stores/retrieves via StoreGateSvc, extrapolates through live
++///   IFaserActsExtrapolationTool (with covarianceSurfaceTransform) to common physical planes,
++///   and runs live PointOfClosestApproachSearchTool under both UseOriginSurfaceBasis=false/true.
++/// Mode="Readback": reads a POOL-persisted TrackCollection from StoreGateSvc, verifies SPD 5x5
++///   covariances and MeV^-1 units, and projects each track's front state onto z_F = -500 mm.
++class TrkTrackCovarianceTestAlg final : public AthReentrantAlgorithm {
++ public:
++  TrkTrackCovarianceTestAlg(const std::string& name, ISvcLocator* pSvcLocator);
++  ~TrkTrackCovarianceTestAlg() override = default;
++
++  StatusCode initialize() override;
++  StatusCode execute(const EventContext& ctx) const override;
++  StatusCode finalize() override;
++
++ private:
++  StatusCode executeSynthetic(const EventContext& ctx) const;
++  StatusCode executeReadback(const EventContext& ctx) const;
++
++  const FaserSCT_ID* m_sctHelper{nullptr};
++  const TrackerDD::SCT_DetectorManager* m_detMgr{nullptr};
++
++  ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool{
++      this, "TrackingGeometryTool", "FaserActsTrackingGeometryTool"};
++  ToolHandle<IFaserActsExtrapolationTool> m_extrapolationTool{
++      this, "ExtrapolationTool", "FaserActsExtrapolationTool"};
++  ToolHandle<IVertexingTool> m_pocaLegacyTool{
++      this, "PocaLegacyTool", "FaserTracking::PointOfClosestApproachSearchTool/PocaLegacyTool"};
++  ToolHandle<IVertexingTool> m_pocaOriginTool{
++      this, "PocaOriginTool", "FaserTracking::PointOfClosestApproachSearchTool/PocaOriginTool"};
++
++  Gaudi::Property<std::string> m_mode{
++      this, "Mode", "Synthetic", "Execution mode: 'Synthetic' or 'Readback'"};
++  Gaudi::Property<std::string> m_outputJson{
++      this, "OutputJson", "trk_cov_storegate.json", "Path to compact JSON verification output"};
++
++  SG::ReadHandleKey<TrackCollection> m_inputTrackKey{
++      this, "InputTrackCollection", "CKFTrackCollectionWithoutIFT",
++      "Input TrackCollection key for Readback mode"};
++  SG::WriteHandleKey<TrackCollection> m_synthTrackWriteKey{
++      this, "SyntheticTrackCollection", "SyntheticCovTestTracks",
++      "StoreGate key for Synthetic mode TrackCollection write/readback"};
++  SG::WriteHandleKey<Tracker::FaserSCT_ClusterContainer> m_synthClusterWriteKey{
++      this, "SyntheticClusterContainer", "SyntheticCovTestClusters",
++      "StoreGate key for Synthetic mode FaserSCT_ClusterContainer"};
++};
++
++}  // namespace FaserTracking
++
++#endif
+diff --git a/Tracking/Acts/FaserActsVertexing/src/components/FaserActsVertexing_entries.cxx b/Tracking/Acts/FaserActsVertexing/src/components/FaserActsVertexing_entries.cxx
+index 4f27a5a3..37549468 100644
+--- a/Tracking/Acts/FaserActsVertexing/src/components/FaserActsVertexing_entries.cxx
++++ b/Tracking/Acts/FaserActsVertexing/src/components/FaserActsVertexing_entries.cxx
+@@ -1,3 +1,5 @@
+ #include "../PointOfClosestApproachSearchTool.h"
++#include "../TrkTrackCovarianceTestAlg.h"
+ 
+-DECLARE_COMPONENT(FaserTracking::PointOfClosestApproachSearchTool)
+\ No newline at end of file
++DECLARE_COMPONENT(FaserTracking::PointOfClosestApproachSearchTool)
++DECLARE_COMPONENT(FaserTracking::TrkTrackCovarianceTestAlg)
+\ No newline at end of file
+diff --git a/Tracking/Acts/FaserActsVertexing/test/PocaAndCovarianceBasis_test.cxx b/Tracking/Acts/FaserActsVertexing/test/PocaAndCovarianceBasis_test.cxx
+new file mode 100644
+index 00000000..315f9f3d
+--- /dev/null
++++ b/Tracking/Acts/FaserActsVertexing/test/PocaAndCovarianceBasis_test.cxx
+@@ -0,0 +1,381 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/EventData/ParticleHypothesis.hpp"
++#include "Acts/EventData/TrackParameters.hpp"
++#include "Acts/EventData/detail/TransformationFreeToBound.hpp"
++#include "Acts/MagneticField/ConstantBField.hpp"
++#include "Acts/MagneticField/MagneticFieldContext.hpp"
++#include "Acts/Propagator/EigenStepper.hpp"
++#include "Acts/Propagator/Propagator.hpp"
++#include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Utilities/Helpers.hpp"
++
++#include <Eigen/Cholesky>
++#include <cmath>
++#include <iostream>
++#include <string>
++#include <vector>
++
++namespace {
++
++int g_failures = 0;
++
++void expect(bool cond, const std::string& msg) {
++  if (!cond) {
++    std::cerr << "FAIL: " << msg << "\n";
++    ++g_failures;
++  }
++}
++
++bool isSpd5x5(const Eigen::Matrix<double, 5, 5>& m) {
++  if (!m.allFinite()) {
++    return false;
++  }
++  if (!m.isApprox(m.transpose(), 1e-12)) {
++    return false;
++  }
++  Eigen::LLT<Eigen::Matrix<double, 5, 5>> llt(m);
++  return llt.info() == Eigen::Success;
++}
++
++/// Dense symmetric positive-definite 5x5 covariance in ACTS units (mm, rad, GeV^-1)
++/// with ALL 10 off-diagonal cross-terms strictly non-zero.
++Eigen::Matrix<double, 5, 5> makeDenseSpdActsCov5() {
++  Eigen::Matrix<double, 5, 5> L = Eigen::Matrix<double, 5, 5>::Zero();
++  L(0, 0) = 1.8e-2;
++  L(1, 0) = 4.5e-3;  L(1, 1) = 8.5e-1;
++  L(2, 0) = -2.2e-5; L(2, 1) = 1.9e-5;  L(2, 2) = 4.2e-4;
++  L(3, 0) = 1.6e-5;  L(3, 1) = -2.8e-5; L(3, 2) = 1.1e-4;  L(3, 3) = 3.1e-4;
++  L(4, 0) = -3.4e-6; L(4, 1) = 5.1e-6;  L(4, 2) = -1.7e-6; L(4, 3) = 2.3e-6; L(4, 4) = 1.5e-4;
++  Eigen::Matrix<double, 5, 5> C = L * L.transpose();
++  return 0.5 * (C + C.transpose());
++}
++
++/// Construct a realistic GeoModel silicon wafer transform: +/-20 mrad stereo rotation
++/// around (+y_F, +x_F, -z_F) plus small 3D pitch/yaw alignment tilt (5 mrad).
++Acts::Transform3 makeTiltedWaferTransformFaser(double zMm, double stereoRad,
++                                               double tiltXRad, double tiltYRad) {
++  const Acts::RotationMatrix3 base = FaserActs::makeTargetPlaneRotationFaser();
++  const Acts::AngleAxis3 stereo(stereoRad, Acts::Vector3::UnitZ());
++  const Acts::AngleAxis3 pitch(tiltXRad, Acts::Vector3::UnitX());
++  const Acts::AngleAxis3 yaw(tiltYRad, Acts::Vector3::UnitY());
++  const Acts::RotationMatrix3 rot = (pitch * yaw * stereo).toRotationMatrix() * base;
++  return Acts::Transform3(Acts::Translation3(0.0, 0.0, zMm) * rot);
++}
++
++void testUnitScalingAndRoundtrip() {
++  using namespace Acts::UnitLiterals;
++
++  FaserActsGeometryContext offCtx;
++  offCtx.geometryRotation = false;
++  FaserActsGeometryContext onCtx;
++  onCtx.geometryRotation = true;
++  const Acts::Transform3 T_off = offCtx.transformation();
++  const Acts::Transform3 T_on = onCtx.transformation();
++
++  const Eigen::Matrix<double, 5, 5> C_acts_5 = makeDenseSpdActsCov5();
++  expect(isSpd5x5(C_acts_5), "Input dense 5x5 covariance is SPD");
++  for (int i = 0; i < 5; ++i) {
++    for (int j = i + 1; j < 5; ++j) {
++      expect(std::abs(C_acts_5(i, j)) > 0.0,
++             "Input cov off-diagonal (" + std::to_string(i) + "," + std::to_string(j) + ") non-zero");
++    }
++  }
++
++  Acts::BoundSquareMatrix C_acts_6 = Acts::BoundSquareMatrix::Identity();
++  C_acts_6.topLeftCorner<5, 5>() = C_acts_5;
++
++  // Test forward, backward-ordered forward, and upstream-moving directions.
++  const std::vector<Acts::Vector3> dirsFaser = {
++      Acts::Vector3(0.014, -0.021, 0.99968).normalized(),
++      Acts::Vector3(-0.008, 0.032, 0.99945).normalized(),
++      Acts::Vector3(0.018, 0.015, -0.99972).normalized(),
++  };
++
++  for (std::size_t idx = 0; idx < dirsFaser.size(); ++idx) {
++    const Acts::Vector3& dF = dirsFaser[idx];
++    const Acts::Vector3 dA = (T_on.linear() * dF).normalized();
++
++    // Exact 1e-3 GeV^-1 -> MeV^-1 scaling on OFF write and 1e+3 on OFF readback.
++    const Eigen::Matrix<double, 5, 5> persistedOff =
++        FaserActs::localPreservingActsToGeoModelCovariance(C_acts_6, dF, T_off);
++    expect(isSpd5x5(persistedOff), "Persisted OFF 5x5 SPD dir=" + std::to_string(idx));
++    for (int i = 0; i < 4; ++i) {
++      expect(std::abs(persistedOff(i, 4) - C_acts_5(i, 4) * 1e-3) <= 1e-18,
++             "OFF write row/col 4 scaled by 1e-3");
++      expect(std::abs(persistedOff(4, i) - C_acts_5(4, i) * 1e-3) <= 1e-18,
++             "OFF write col/row 4 scaled by 1e-3");
++    }
++    expect(std::abs(persistedOff(4, 4) - C_acts_5(4, 4) * 1e-6) <= 1e-22,
++           "OFF write (4,4) scaled by 1e-6");
++
++    // R-conjugate ACTS state in ON mode produces bit-consistent persisted 5x5.
++    const Acts::BoundSquareMatrix C_acts_on =
++        FaserActs::localPreservingGeoModelToActsCovariance(persistedOff, dF, T_on);
++    const Eigen::Matrix<double, 5, 5> persistedOn =
++        FaserActs::localPreservingActsToGeoModelCovariance(C_acts_on, dA, T_on);
++    expect(isSpd5x5(persistedOn), "Persisted ON 5x5 SPD dir=" + std::to_string(idx));
++    const double persistDiff = (persistedOn - persistedOff).cwiseAbs().maxCoeff();
++    expect(persistDiff <= 1e-12,
++           "Persisted 5x5 OFF == ON <= 1e-12 (diff=" + std::to_string(persistDiff) + ")");
++
++    // Readback scaling back to ACTS GeV^-1 matches input C_acts_5.
++    const Acts::BoundSquareMatrix readbackOff =
++        FaserActs::localPreservingGeoModelToActsCovariance(persistedOff, dF, T_off);
++    const double rbDiff = (readbackOff.topLeftCorner<5, 5>() - C_acts_5).cwiseAbs().maxCoeff();
++    expect(rbDiff <= 1e-12, "OFF write->readback roundtrip <= 1e-12");
++  }
++}
++
++void testPersistedSurfaceBasisConversion() {
++  FaserActsGeometryContext offCtx;
++  offCtx.geometryRotation = false;
++  FaserActsGeometryContext onCtx;
++  onCtx.geometryRotation = true;
++  const Acts::Transform3 T_off = offCtx.transformation();
++  const Acts::Transform3 T_on = onCtx.transformation();
++
++  // Check exact 12-digit state_bases.csv wafer projection benchmark:
++  // On a +20 mrad stereo wafer with diagonal cov(loc0)=1.87e-4 mm^2, cov(loc1)=0.241 mm^2,
++  // projecting onto Athena CurvilinearUVT(+z_F) gives cov_u = cos^2(20mrad)*cov0 + sin^2(20mrad)*cov1.
++  const double alpha = 0.020;
++  const Acts::Transform3 wafer20 = makeTiltedWaferTransformFaser(10.0, alpha, 0.0, 0.0);
++  Eigen::Matrix<double, 5, 5> diagWaferCov = Eigen::Matrix<double, 5, 5>::Identity();
++  diagWaferCov(0, 0) = 1.87e-4;
++  diagWaferCov(1, 1) = 0.241;
++  diagWaferCov(2, 2) = 1e-6;
++  diagWaferCov(3, 3) = 1e-6;
++  diagWaferCov(4, 4) = 1e-12;
++  const Eigen::Matrix<double, 5, 5> curvProj =
++      FaserActs::persistedSurfaceLocalToAthenaCurvilinearCovariance(
++          diagWaferCov, Acts::Vector3::UnitZ(), wafer20.linear());
++  const double expectedU =
++      std::cos(alpha) * std::cos(alpha) * 1.87e-4 +
++      std::sin(alpha) * std::sin(alpha) * 0.241;
++  expect(std::abs(curvProj(0, 0) - expectedU) <= 1e-12,
++         "Stereo +/-20 mrad wafer projection onto CurvilinearUVT matches analytical formula to 1e-12");
++
++  // Compare persistedSurfaceLocalToAthenaCurvilinearCovariance directly against
++  // actsBoundToGeoModelCurvilinearCovariance on BOTH tilted wafers (+/-20 mrad + 5 mrad tilt)
++  // and target planes (+y_F, +x_F, -z_F) in OFF and ON with all 10 off-diagonals non-zero.
++  const std::vector<Acts::Transform3> originSurfaces = {
++      makeTiltedWaferTransformFaser(10.0, -0.020, 0.005, -0.005),
++      makeTiltedWaferTransformFaser(15.0, +0.020, -0.005, 0.005),
++      FaserActs::makeTargetPlaneTransformFaser(0.0),
++  };
++  const std::vector<Acts::Vector3> dirsFaser = {
++      Acts::Vector3(0.014, -0.021, 0.99968).normalized(),
++      Acts::Vector3(-0.012, 0.019, -0.99975).normalized(),
++  };
++
++  const Eigen::Matrix<double, 5, 5> C_acts_5 = makeDenseSpdActsCov5();
++  Acts::BoundSquareMatrix C_acts_off = Acts::BoundSquareMatrix::Identity();
++  C_acts_off.topLeftCorner<5, 5>() = C_acts_5;
++
++  for (const auto& S_F : originSurfaces) {
++    auto surfOff = Acts::Surface::makeShared<Acts::PlaneSurface>(T_off * S_F);
++    auto surfOn = Acts::Surface::makeShared<Acts::PlaneSurface>(T_on * S_F);
++    const Acts::Vector3 posF = S_F.translation();
++    for (const auto& dF : dirsFaser) {
++      const Acts::Vector3 dA = (T_on.linear() * dF).normalized();
++      const Eigen::Matrix<double, 5, 5> persisted =
++          FaserActs::localPreservingActsToGeoModelCovariance(C_acts_off, dF, T_off);
++      const Acts::BoundSquareMatrix C_acts_on =
++          FaserActs::localPreservingGeoModelToActsCovariance(persisted, dF, T_on);
++
++      const Eigen::Matrix<double, 5, 5> fromHelper =
++          FaserActs::persistedSurfaceLocalToAthenaCurvilinearCovariance(
++              persisted, dF, S_F.linear());
++      const Eigen::Matrix<double, 5, 5> fromActsOff =
++          FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++              C_acts_off, offCtx.context(), *surfOff, posF, dF, T_off);
++      const Eigen::Matrix<double, 5, 5> fromActsOn =
++          FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++              C_acts_on, onCtx.context(), *surfOn, T_on * posF, dA, T_on);
++
++      expect(isSpd5x5(fromHelper), "Helper curvilinear 5x5 is SPD");
++      const double diffOff = (fromHelper - fromActsOff).cwiseAbs().maxCoeff();
++      const double diffOn = (fromHelper - fromActsOn).cwiseAbs().maxCoeff();
++      expect(diffOff <= 1e-12,
++             "persistedSurfaceLocalToAthenaCurvilinearCovariance == actsBoundToGeoModel(OFF) (diff=" +
++                 std::to_string(diffOff) + ")");
++      expect(diffOn <= 1e-12,
++             "persistedSurfaceLocalToAthenaCurvilinearCovariance == actsBoundToGeoModel(ON) (diff=" +
++                 std::to_string(diffOn) + ")");
++    }
++  }
++}
++
++void testBFieldPropagationFromTiltedWaferAndPocaWeights() {
++  using namespace Acts::UnitLiterals;
++
++  FaserActsGeometryContext offCtx;
++  offCtx.geometryRotation = false;
++  FaserActsGeometryContext onCtx;
++  onCtx.geometryRotation = true;
++  const Acts::Transform3 T_off = offCtx.transformation();
++  const Acts::Transform3 T_on = onCtx.transformation();
++
++  // FASER dipole field: 0.57 T along GeoModel +x_F.
++  const Acts::Vector3 bFieldFaser(0.57 * 1_T, 0.0, 0.0);
++  auto propOff = Acts::Propagator<Acts::EigenStepper<>>(
++      Acts::EigenStepper<>(std::make_shared<Acts::ConstantBField>(bFieldFaser)));
++  auto propOn = Acts::Propagator<Acts::EigenStepper<>>(
++      Acts::EigenStepper<>(std::make_shared<Acts::ConstantBField>(T_on.linear() * bFieldFaser)));
++
++  const Acts::Transform3 waferF = makeTiltedWaferTransformFaser(10.0, -0.020, 0.005, -0.004);
++  const Acts::Vector3 posF = waferF * Acts::Vector3(12.5, -8.3, 0.0);
++  const Acts::Vector3 dirF = Acts::Vector3(0.015, -0.022, 1.0).normalized();
++  const double pGeV = 120.0;
++  const double charge = 1.0;
++
++  const Eigen::Matrix<double, 5, 5> C_acts_5 = makeDenseSpdActsCov5();
++  Acts::BoundSquareMatrix C_acts_off = Acts::BoundSquareMatrix::Identity();
++  C_acts_off.topLeftCorner<5, 5>() = C_acts_5;
++  const Eigen::Matrix<double, 5, 5> persisted =
++      FaserActs::localPreservingActsToGeoModelCovariance(C_acts_off, dirF, T_off);
++  const Acts::BoundSquareMatrix C_acts_on =
++      FaserActs::localPreservingGeoModelToActsCovariance(persisted, dirF, T_on);
++
++  auto startOff = Acts::Surface::makeShared<Acts::PlaneSurface>(T_off * waferF);
++  auto startOn = Acts::Surface::makeShared<Acts::PlaneSurface>(T_on * waferF);
++  const auto bOff = Acts::detail::transformFreeToBoundParameters(
++      posF, 0.0, dirF, charge / (pGeV * 1_GeV), *startOff, offCtx.context());
++  const auto bOn = Acts::detail::transformFreeToBoundParameters(
++      T_on * posF, 0.0, (T_on.linear() * dirF).normalized(), charge / (pGeV * 1_GeV),
++      *startOn, onCtx.context());
++  expect(bOff.ok() && bOn.ok(), "Free-to-bound on tilted wafer succeeds in OFF and ON");
++
++  const Acts::BoundTrackParameters startParamsOff(
++      startOff, bOff.value(), C_acts_off, Acts::ParticleHypothesis::muon());
++  const Acts::BoundTrackParameters startParamsOn(
++      startOn, bOn.value(), C_acts_on, Acts::ParticleHypothesis::muon());
++
++  // Propagate backward to common physical plane at z_F = -500 mm with BOTH normals (+z_F, -z_F)
++  // and a tilted physical plane, verifying full 5x5 covariance, 2x2 (x_F, y_F) covariance,
++  // and POCA inverse-variance weights agree OFF == ON <= 1e-11.
++  const std::vector<Acts::Vector3> targetNormals = {
++      Acts::Vector3(0.0, 0.0, 1.0),
++      Acts::Vector3(0.0, 0.0, -1.0),
++      Acts::Vector3(0.05, -0.04, 1.0).normalized(),
++  };
++  const Acts::Vector3 targetCenter(0.0, 0.0, -500.0);
++
++  Acts::MagneticFieldContext mctx;
++  Eigen::Matrix2d xyCovPlusZ = Eigen::Matrix2d::Zero();
++  Eigen::Matrix2d xyCovMinusZ = Eigen::Matrix2d::Zero();
++
++  for (std::size_t nIdx = 0; nIdx < targetNormals.size(); ++nIdx) {
++    const Acts::Vector3& nF = targetNormals[nIdx];
++    auto tgtOff = FaserActs::makeGeoModelPlaneSurface(targetCenter, nF, T_off);
++    auto tgtOn = FaserActs::makeGeoModelPlaneSurface(targetCenter, nF, T_on);
++    const Acts::Direction navDir = FaserActs::signedPlaneNavigationDirection(
++        posF, dirF * (pGeV * 1000.0), targetCenter, nF);
++
++    Acts::PropagatorOptions<> optOff(offCtx.context(), mctx);
++    optOff.direction = navDir;
++    optOff.loopProtection = false;
++    Acts::PropagatorOptions<> optOn(onCtx.context(), mctx);
++    optOn.direction = navDir;
++    optOn.loopProtection = false;
++
++    const auto resOff = propOff.propagate(startParamsOff, *tgtOff, optOff);
++    const auto resOn = propOn.propagate(startParamsOn, *tgtOn, optOn);
++    expect(resOff.ok() && resOn.ok() && resOff->endParameters.has_value() &&
++               resOn->endParameters.has_value(),
++           "Full B-field propagation from tilted wafer succeeds (normal #" +
++               std::to_string(nIdx) + ")");
++    if (!resOff.ok() || !resOn.ok()) {
++      continue;
++    }
++
++    const auto& epOff = *resOff->endParameters;
++    const auto& epOn = *resOn->endParameters;
++    const Acts::Vector3 endPosOff = epOff.position(offCtx.context());
++    const Acts::Vector3 endPosOnF = T_on.inverse() * epOn.position(onCtx.context());
++    expect((endPosOnF - endPosOff).norm() <= 1e-11,
++           "B-field propagated position OFF == ON <= 1e-11");
++
++    const Eigen::Matrix<double, 5, 5> covOff =
++        FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            *epOff.covariance(), offCtx.context(), *tgtOff,
++            epOff.position(offCtx.context()), epOff.direction(), T_off);
++    const Eigen::Matrix<double, 5, 5> covOn =
++        FaserActs::actsBoundToGeoModelCurvilinearCovariance(
++            *epOn.covariance(), onCtx.context(), *tgtOn,
++            epOn.position(onCtx.context()), epOn.direction(), T_on);
++    expect(isSpd5x5(covOff) && isSpd5x5(covOn), "Propagated 5x5 covariance is SPD");
++    const double maxCovDiff = (covOn - covOff).cwiseAbs().maxCoeff();
++    expect(maxCovDiff <= 1e-11,
++           "Propagated 5x5 covariance OFF == ON <= 1e-11 (diff=" +
++               std::to_string(maxCovDiff) + ")");
++
++    auto projectXY = [](const Acts::BoundTrackParameters& ep,
++                        const Acts::GeometryContext& gctx,
++                        const Acts::Surface& surf,
++                        const Acts::Transform3& invT) {
++      const Acts::RotationMatrix3 frame =
++          surf.referenceFrame(gctx, ep.position(gctx), ep.direction());
++      Eigen::Matrix2d proj;
++      proj.col(0) = (invT.linear() * frame.col(0)).head<2>();
++      proj.col(1) = (invT.linear() * frame.col(1)).head<2>();
++      const Eigen::Matrix2d xy =
++          proj * ep.covariance()->topLeftCorner<2, 2>() * proj.transpose();
++      return (0.5 * (xy + xy.transpose())).eval();
++    };
++
++    const Eigen::Matrix2d xyOff =
++        projectXY(epOff, offCtx.context(), *tgtOff, T_off.inverse());
++    const Eigen::Matrix2d xyOn =
++        projectXY(epOn, onCtx.context(), *tgtOn, T_on.inverse());
++    const double xyDiff = (xyOn - xyOff).cwiseAbs().maxCoeff();
++    expect(xyDiff <= 1e-11,
++           "Propagated 2x2 physical (x_F,y_F) cov OFF == ON <= 1e-11 (diff=" +
++               std::to_string(xyDiff) + ")");
++    expect(FaserActs::isPositiveDefinite2x2(xyOff(0, 0), xyOff(1, 1), xyOff(0, 1)) &&
++               FaserActs::isPositiveDefinite2x2(xyOn(0, 0), xyOn(1, 1), xyOn(0, 1)),
++           "Propagated 2x2 physical (x_F,y_F) cov is SPD");
++
++    // Verify POCA inverse-variance weights (1/covXX, 1/covYY) agree OFF == ON <= 1e-11.
++    const double wXDiff = std::abs(1.0 / xyOn(0, 0) - 1.0 / xyOff(0, 0));
++    const double wYDiff = std::abs(1.0 / xyOn(1, 1) - 1.0 / xyOff(1, 1));
++    expect(wXDiff <= 1e-11 && wYDiff <= 1e-11,
++           "POCA weights (1/covXX, 1/covYY) OFF == ON <= 1e-11");
++
++    if (nIdx == 0) {
++      xyCovPlusZ = xyOn;
++    } else if (nIdx == 1) {
++      xyCovMinusZ = xyOn;
++    }
++  }
++
++  // Common physical z = -500 mm plane must give identical 2x2 (x_F, y_F) covariance
++  // regardless of plane normal sign (+z_F vs -z_F).
++  const double normalSignDiff = (xyCovPlusZ - xyCovMinusZ).cwiseAbs().maxCoeff();
++  expect(normalSignDiff <= 1e-11,
++         "Common physical plane +z_F vs -z_F normal gives identical 2x2 (x_F,y_F) cov (diff=" +
++             std::to_string(normalSignDiff) + ")");
++}
++
++}  // namespace
++
++int main() {
++  testUnitScalingAndRoundtrip();
++  testPersistedSurfaceBasisConversion();
++  testBFieldPropagationFromTiltedWaferAndPocaWeights();
++  if (g_failures > 0) {
++    std::cerr << "PocaAndCovarianceBasis_test FAILED with " << g_failures << " error(s).\n";
++    return 1;
++  }
++  std::cout << "PocaAndCovarianceBasis_test PASSED.\n";
++  return 0;
++}
+diff --git a/Tracking/Acts/FaserActsVertexing/test/test_trk_covariance_storegate_roundtrip.py b/Tracking/Acts/FaserActsVertexing/test/test_trk_covariance_storegate_roundtrip.py
+new file mode 100644
+index 00000000..13f9819b
+--- /dev/null
++++ b/Tracking/Acts/FaserActsVertexing/test/test_trk_covariance_storegate_roundtrip.py
+@@ -0,0 +1,312 @@
++#!/usr/bin/env python3
++"""Live Athena StoreGate + POOL 5x5 covariance & POCA roundtrip verification (R2, /eos-free).
++
++Part A (CVMFS-only synthetic StoreGate roundtrip, OFF vs ON on FASERNU-04 + OFLCOND-FASER-04):
++  - Builds real tilted Station-1 silicon wafer and target-plane Hole Trk::Tracks with dense SPD
++    5x5 Option II covariances (all 10 off-diagonals non-zero), records and retrieves via live
++    StoreGateSvc, extrapolates via IFaserActsExtrapolationTool (with covarianceSurfaceTransform)
++    to z_F = -500 mm under +z_F, -z_F, and tilted plane normals, and runs live
++    PointOfClosestApproachSearchTool under BOTH UseOriginSurfaceBasis=false and true.
++  - Asserts OFF == ON <= 1e-12 on persisted 5x5 covariance and <= 1e-11 on extrapolated 5x5,
++    2x2 physical (x_F, y_F) covariance, POCA weights (1/covXX, 1/covYY), vertex, and momenta.
++
++Part B (Live CreateTrkTrackTool POOL xAOD write & readback on repo-local 007833.raw):
++  - Reconstructs Faser-Physics-007833-00003-TrigMask08.raw in OFF and ON, reads back
++    CKFTrackCollectionWithoutIFT via live StoreGateSvc + GhostBusters in OFF and ON, and
++    asserts n_cov_states > 0, SPD 5x5, MeV^-1 units, and same-xAOD OFF vs ON projection onto
++    z_F = -500 mm agrees to <= 1e-11.
++"""
++
++import argparse
++import json
++import math
++from pathlib import Path
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++
++DEFAULT_MATERIAL_MAP = (
++    "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++)
++
++
++def _max_scaled_diff(a, b) -> float:
++    """Return max |a - b| / max(1.0, |a|, |b|) so O(1) checks enforce absolute tol and
++    large extrapolated variances enforce the same relative precision."""
++    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
++        fa, fb = float(a), float(b)
++        if not (math.isfinite(fa) and math.isfinite(fb)):
++            raise AssertionError(f"Non-finite value encountered: {fa} vs {fb}")
++        return abs(fa - fb) / max(1.0, abs(fa), abs(fb))
++    if isinstance(a, list) and isinstance(b, list):
++        if len(a) != len(b):
++            raise AssertionError(f"List length mismatch: {len(a)} vs {len(b)}")
++        return max((_max_scaled_diff(x, y) for x, y in zip(a, b)), default=0.0)
++    if isinstance(a, dict) and isinstance(b, dict):
++        if set(a.keys()) != set(b.keys()):
++            raise AssertionError(f"Dict key mismatch: {a.keys()} vs {b.keys()}")
++        return max((_max_scaled_diff(a[k], b[k]) for k in a), default=0.0)
++    raise AssertionError(f"Incompatible types: {type(a)} vs {type(b)}")
++
++
++def _max_abs_diff(a, b) -> float:
++    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
++        fa, fb = float(a), float(b)
++        if not (math.isfinite(fa) and math.isfinite(fb)):
++            raise AssertionError(f"Non-finite value encountered: {fa} vs {fb}")
++        return abs(fa - fb)
++    if isinstance(a, list) and isinstance(b, list):
++        if len(a) != len(b):
++            raise AssertionError(f"List length mismatch: {len(a)} vs {len(b)}")
++        return max((_max_abs_diff(x, y) for x, y in zip(a, b)), default=0.0)
++    if isinstance(a, dict) and isinstance(b, dict):
++        if set(a.keys()) != set(b.keys()):
++            raise AssertionError(f"Dict key mismatch: {a.keys()} vs {b.keys()}")
++        return max((_max_abs_diff(a[k], b[k]) for k in a), default=0.0)
++    raise AssertionError(f"Incompatible types: {type(a)} vs {type(b)}")
++
++
++def _run_synthetic(rotate_acts: bool, material_map: str, out_json: Path) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometryToolCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from FaserSCT_GeoModel.FaserSCT_GeoModelConfig import FaserSCT_GeometryCfg
++    from MagFieldServices.MagFieldServicesConfig import MagneticFieldSvcCfg
++
++    Configurable.configurableRun3Behavior = True
++    flags = initConfigFlags()
++    # Align conditions with FaserActsGeometryBoundary_test.py (CONDBR3 + OFLCOND-FASER-04)
++    # to avoid CONDBR3 run-0 / TRACKER-ALIGN-06 IFT-envelope hazards in Layer 1.
++    flags.Input.isMC = False
++    flags.IOVDb.DatabaseInstance = "CONDBR3"
++    flags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
++    flags.GeoModel.FaserVersion = "FASERNU-04"
++    flags.Detector.GeometryFaserSCT = True
++    flags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    flags.TrackingGeometry.MaterialSource = material_map
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(FaserGeometryCfg(flags))
++    acc.merge(FaserSCT_GeometryCfg(flags))
++    acc.merge(MagneticFieldSvcCfg(flags))
++    tg_acc, tg_tool = ActsTrackingGeometryToolCfg(flags)
++    acc.merge(tg_acc)
++
++    extrap = CompFactory.FaserActsExtrapolationTool(
++        "FaserActsExtrapolationTool",
++        MaxSteps=10000,
++        TrackingGeometryTool=tg_tool,
++    )
++    poca_legacy = CompFactory.FaserTracking.PointOfClosestApproachSearchTool(
++        "PocaLegacyTool",
++        TrackingGeometryTool=tg_tool,
++        ExtrapolationTool=extrap,
++        UseOriginSurfaceBasis=False,
++    )
++    poca_origin = CompFactory.FaserTracking.PointOfClosestApproachSearchTool(
++        "PocaOriginTool",
++        TrackingGeometryTool=tg_tool,
++        ExtrapolationTool=extrap,
++        UseOriginSurfaceBasis=True,
++    )
++    alg = CompFactory.FaserTracking.TrkTrackCovarianceTestAlg(
++        "TrkTrackCovarianceTestAlg",
++        Mode="Synthetic",
++        OutputJson=str(out_json),
++        TrackingGeometryTool=tg_tool,
++        ExtrapolationTool=extrap,
++        PocaLegacyTool=poca_legacy,
++        PocaOriginTool=poca_origin,
++    )
++    acc.addEventAlgo(alg)
++
++    replica = acc.getService("DBReplicaSvc")
++    replica.COOLSQLiteVetoPattern = ""
++    replica.UseCOOLSQLite = True
++    replica.UseCOOLFrontier = False
++    replica.UseGeomSQLite = True
++
++    return 0 if acc.run(maxEvents=1).isSuccess() else 1
++
++
++def _run_readback(xaod_path: Path, rotate_acts: bool, material_map: str, out_json: Path) -> int:
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.ComponentFactory import CompFactory
++    from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++    from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
++    from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometryToolCfg
++    from FaserGeoModel.FaserGeoModelConfig import FaserGeometryCfg
++    from MagFieldServices.MagFieldServicesConfig import MagneticFieldSvcCfg
++    from TrackerSegmentFit.GhostBustersConfig import GhostBustersCfg
++
++    Configurable.configurableRun3Behavior = True
++    if out_json.exists():
++        out_json.unlink()
++
++    flags = initConfigFlags()
++    flags.Input.Files = [str(xaod_path)]
++    flags.Input.isMC = False
++    flags.IOVDb.DatabaseInstance = "CONDBR3"
++    flags.IOVDb.GlobalTag = "OFLCOND-FASER-04"
++    flags.GeoModel.FaserVersion = "FASERNU-03"
++    flags.Input.ProjectName = "data21"
++    flags.Common.isOnline = False
++    flags.Beam.NumberOfCollisions = 0.0
++    flags.Detector.GeometryFaserSCT = True
++    flags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    flags.TrackingGeometry.MaterialSource = material_map
++    flags.lock()
++
++    acc = MainServicesCfg(flags)
++    acc.merge(PoolReadCfg(flags))
++    acc.merge(FaserGeometryCfg(flags))
++    acc.merge(MagneticFieldSvcCfg(flags))
++    acc.merge(GhostBustersCfg(flags))
++    tg_acc, tg_tool = ActsTrackingGeometryToolCfg(flags)
++    acc.merge(tg_acc)
++
++    extrap = CompFactory.FaserActsExtrapolationTool(
++        "FaserActsExtrapolationTool",
++        MaxSteps=10000,
++        TrackingGeometryTool=tg_tool,
++    )
++    alg = CompFactory.FaserTracking.TrkTrackCovarianceTestAlg(
++        "TrkTrackCovarianceTestAlg",
++        Mode="Readback",
++        OutputJson=str(out_json),
++        InputTrackCollection="CKFTrackCollectionWithoutIFT",
++        TrackingGeometryTool=tg_tool,
++        ExtrapolationTool=extrap,
++    )
++    acc.addEventAlgo(alg)
++
++    replica = acc.getService("DBReplicaSvc")
++    replica.COOLSQLiteVetoPattern = ""
++    replica.UseCOOLSQLite = True
++    replica.UseCOOLFrontier = False
++    replica.UseGeomSQLite = True
++
++    return 0 if acc.run(maxEvents=-1).isSuccess() else 1
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("raw_file", type=Path, nargs="?", default=None)
++    parser.add_argument("--material-map", default=DEFAULT_MATERIAL_MAP)
++    parser.add_argument("--run-synthetic", type=Path, default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--run-readback", nargs=2, metavar=("XAOD", "OUT"), default=None, help=argparse.SUPPRESS)
++    parser.add_argument("--rotateACTS", action="store_true", help=argparse.SUPPRESS)
++    args = parser.parse_args()
++
++    if args.run_synthetic is not None:
++        return _run_synthetic(args.rotateACTS, args.material_map, args.run_synthetic)
++    if args.run_readback is not None:
++        return _run_readback(
++            Path(args.run_readback[0]), args.rotateACTS, args.material_map, Path(args.run_readback[1])
++        )
++
++    if args.raw_file is None or not args.raw_file.is_file():
++        raise FileNotFoundError(f"Raw input file missing: {args.raw_file}")
++    if not Path(args.material_map).is_file():
++        raise FileNotFoundError(f"ACTS material map missing: {args.material_map}")
++
++    this_script = str(Path(__file__).resolve())
++    with TemporaryDirectory(prefix="FaserTrkCovStoreGate-") as workdir:
++        wdir = Path(workdir)
++
++        # Part A: CVMFS-only synthetic StoreGate roundtrip in OFF vs ON.
++        synth_off = wdir / "synth_off.json"
++        synth_on = wdir / "synth_on.json"
++        for rot, out_p in ((False, synth_off), (True, synth_on)):
++            sdir = wdir / ("synth_on" if rot else "synth_off")
++            sdir.mkdir()
++            cmd = [
++                sys.executable, this_script,
++                "--material-map", args.material_map,
++                "--run-synthetic", str(out_p),
++            ]
++            if rot:
++                cmd.append("--rotateACTS")
++            subprocess.run(cmd, cwd=sdir, check=True)
++
++        d_off = json.loads(synth_off.read_text())
++        d_on = json.loads(synth_on.read_text())
++        for key in ("persisted_wafer0_cov5", "persisted_hole_cov5"):
++            diff = _max_abs_diff(d_off[key], d_on[key])
++            if diff > 1e-12:
++                raise AssertionError(f"[Part A] {key} OFF vs ON diff={diff:.3e} > 1e-12")
++        for key in (
++            "extrap_wafer_plusZ_cov5", "extrap_wafer_plusZ_xy",
++            "extrap_wafer_minusZ_cov5", "extrap_wafer_minusZ_xy",
++            "extrap_wafer_tilted_cov5", "extrap_wafer_tilted_xy",
++            "extrap_hole_plusZ_cov5", "extrap_hole_plusZ_xy",
++            "poca_legacy", "poca_origin",
++        ):
++            diff = _max_scaled_diff(d_off[key], d_on[key])
++            if diff > 1e-11:
++                raise AssertionError(f"[Part A] {key} OFF vs ON diff={diff:.3e} > 1e-11")
++        # Also verify +z_F vs -z_F normal sign invariance on the common physical plane z = -500 mm.
++        norm_diff = _max_abs_diff(d_on["extrap_wafer_plusZ_xy"], d_on["extrap_wafer_minusZ_xy"])
++        if norm_diff > 1e-11:
++            raise AssertionError(f"[Part A] +z_F vs -z_F normal 2x2 xy cov diff={norm_diff:.3e} > 1e-11")
++        print("PASS [Part A synthetic StoreGate]: persisted<=1e-12, extrap/POCA(legacy+origin)<=1e-11")
++
++        # Part B: Live CreateTrkTrackTool POOL xAOD write/readback on repo-local 007833.raw.
++        for reco_rot in (False, True):
++            tag = "reco_on" if reco_rot else "reco_off"
++            rdir = wdir / tag
++            rdir.mkdir()
++            reco_cmd = ["faser_reco.py", "--geom", "TI12Data03", "-n", "20"]
++            if reco_rot:
++                reco_cmd.append("--rotateACTS")
++            reco_cmd.append(str(args.raw_file.resolve()))
++            subprocess.run(reco_cmd, cwd=rdir, check=True)
++            xaod = rdir / f"{args.raw_file.stem}-xAOD.root"
++            if not xaod.is_file():
++                raise FileNotFoundError(f"[Part B {tag}] Missing xAOD {xaod}")
++
++            rb_off = rdir / "rb_off.jsonl"
++            rb_on = rdir / "rb_on.jsonl"
++            for read_rot, out_p in ((False, rb_off), (True, rb_on)):
++                rb_dir = rdir / ("readback_on" if read_rot else "readback_off")
++                rb_dir.mkdir()
++                cmd = [
++                    sys.executable, this_script,
++                    "--material-map", args.material_map,
++                    "--run-readback", str(xaod), str(out_p),
++                ]
++                if read_rot:
++                    cmd.append("--rotateACTS")
++                subprocess.run(cmd, cwd=rb_dir, check=True)
++
++            rows_off = [json.loads(ln) for ln in rb_off.read_text().splitlines() if ln.strip()]
++            rows_on = [json.loads(ln) for ln in rb_on.read_text().splitlines() if ln.strip()]
++            if not rows_off or len(rows_off) != len(rows_on):
++                raise AssertionError(
++                    f"[Part B {tag}] Readback row count invalid: off={len(rows_off)}, on={len(rows_on)}"
++                )
++            max_diff = 0.0
++            for r0, r1 in zip(rows_off, rows_on):
++                if r0["event"] != r1["event"] or r0["track"] != r1["track"]:
++                    raise AssertionError(f"[Part B {tag}] Track alignment mismatch: {r0} vs {r1}")
++                max_diff = max(
++                    max_diff,
++                    _max_scaled_diff(r0["cov5"], r1["cov5"]),
++                    _max_scaled_diff(r0["xy"], r1["xy"]),
++                )
++            if max_diff > 1e-11:
++                raise AssertionError(
++                    f"[Part B {tag}] Same-xAOD OFF vs ON 5x5/2x2 cov diff={max_diff:.3e} > 1e-11"
++                )
++            print(f"PASS [Part B {tag}]: {len(rows_off)} POOL tracks, max OFF vs ON cov diff={max_diff:.3e}")
++
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+-- 
+2.52.1
+

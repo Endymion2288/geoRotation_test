@@ -1,19 +1,20 @@
-From 6cea44b9685186bfcc6159d3e2fdec2a75d2a058 Mon Sep 17 00:00:00 2001
+From 5fcf75542490712c42aeb63fee5db4f74eaedc9b Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:16:59 +0100
-Subject: [PATCH 1/4] Register ActsGeometryRotation flag, add Option 2B-Slim
- material coverage, bump TrackingGeometrySvc ABI, and guard unadapted tools
+Subject: [PATCH 07/10] Register ActsGeometryRotation flag, harden Option
+ 2B-Slim material coverage/audit (R4), bump TrackingGeometrySvc ABI, and guard
+ unadapted tools
 
 ---
- .../python/AllConfigFlags.py                  |  30 +--
+ .../python/AllConfigFlags.py                  |  30 +-
  .../Reconstruction/scripts/faser_reco.py      |   7 +-
  .../Acts/FaserActsGeometry/CMakeLists.txt     |   2 +-
- .../FASERMagneticFieldWrapper.h               | 101 +++++----
- .../TransformingJsonMaterialDecorator.h       | 208 ++++++++++++++++++
- .../python/ActsGeometryConfig.py              |  30 ++-
+ .../FASERMagneticFieldWrapper.h               | 101 +++---
+ .../TransformingJsonMaterialDecorator.h       | 296 ++++++++++++++++++
+ .../python/ActsGeometryConfig.py              |  30 +-
  .../python/FaserActsGeometryConfigFlags.py    |  10 +
  .../src/FaserActsAlignmentCondAlg.cxx         |   5 +-
- .../src/FaserActsTrackingGeometrySvc.cxx      | 112 ++++++++--
+ .../src/FaserActsTrackingGeometrySvc.cxx      | 175 ++++++++++-
  .../src/FaserActsTrackingGeometryTool.cxx     |   2 +
  .../src/FaserNominalAlignmentCondAlg.cxx      |   1 -
  .../IFaserActsTrackingGeometrySvc.h           |   4 +-
@@ -28,7 +29,7 @@ Subject: [PATCH 1/4] Register ActsGeometryRotation flag, add Option 2B-Slim
  .../src/TruthBasedInitialParameterTool.cxx    |   7 -
  .../src/TruthSeededTrackFinderTool.cxx        |   4 +
  .../TrackFinders/src/TruthTrackFinderTool.cxx |   4 +
- 23 files changed, 458 insertions(+), 101 deletions(-)
+ 23 files changed, 609 insertions(+), 101 deletions(-)
  create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
  create mode 100644 Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
 
@@ -270,10 +271,10 @@ index a134c96b..fc06212e 100644
    }
 diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
 new file mode 100644
-index 00000000..98e19cb6
+index 00000000..804a72d0
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,296 @@
 +/*
 +  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +*/
@@ -303,6 +304,7 @@ index 00000000..98e19cb6
 +#include <fstream>
 +#include <map>
 +#include <memory>
++#include <set>
 +#include <stdexcept>
 +#include <string>
 +#include <tuple>
@@ -312,6 +314,8 @@ index 00000000..98e19cb6
 + public:
 +  static constexpr double kMaxApproach1ZMatchMm = 5.0;
 +  static constexpr double kMaxTransverseOffsetMm = 1.0;
++  static constexpr double kMaxPassiveZMatchMm = 10.0;
++  static constexpr double kMaxPassiveTransverseMatchMm = 10.0;
 +
 +  TransformingJsonMaterialDecorator(
 +      const Acts::MaterialMapJsonConverter::Config& rConfig,
@@ -338,6 +342,37 @@ index 00000000..98e19cb6
 +
 +    nlohmann::json j;
 +    ifj >> j;
++
++    auto checkUniqueGids = [&](const char* sectionName) {
++      if (!j.contains(sectionName) || !j[sectionName].is_object() ||
++          !j[sectionName].contains("entries") || !j[sectionName]["entries"].is_array()) {
++        return;
++      }
++      std::set<std::tuple<int, int, int, int, int>> seenGids;
++      for (const auto& entry : j[sectionName]["entries"]) {
++        if (!entry.is_object()) {
++          continue;
++        }
++        const auto gidTuple = std::make_tuple(
++            entry.value("volume", 0),
++            entry.value("boundary", 0),
++            entry.value("layer", 0),
++            entry.value("approach", 0),
++            entry.value("sensitive", 0));
++        if (!seenGids.insert(gidTuple).second) {
++          throw std::runtime_error(
++              std::string("Duplicate GeometryIdentifier in ACTS material map section ") +
++              sectionName + " (vol=" + std::to_string(std::get<0>(gidTuple)) +
++              ", bnd=" + std::to_string(std::get<1>(gidTuple)) +
++              ", lay=" + std::to_string(std::get<2>(gidTuple)) +
++              ", app=" + std::to_string(std::get<3>(gidTuple)) +
++              ", sen=" + std::to_string(std::get<4>(gidTuple)) + "): " + jsonFileName);
++        }
++      }
++    };
++    checkUniqueGids("Surfaces");
++    checkUniqueGids("Volumes");
++
 +    Acts::MaterialMapJsonConverter converter(rConfig, level);
 +    std::tie(m_surfaceMaterialMap, m_volumeMaterialMap) =
 +        converter.jsonToMaterialMaps(j);
@@ -372,19 +407,29 @@ index 00000000..98e19cb6
 +              "Material map rotation mismatch or invalid rotation matrix in: " + jsonFileName);
 +        }
 +      }
-+      // Index centered approach==1 silicon BinnedSurfaceMaterial entries by unrotated GeoModel z.
-+      if (gid.approach() == 1) {
-+        const Acts::Vector3 mapPosFaser =
-+            m_invGeomodelToActs * bsm->binUtility().transform().translation();
-+        if (mapPosFaser.allFinite()) {
-+          const double xMm = mapPosFaser.x() / Acts::UnitConstants::mm;
-+          const double yMm = mapPosFaser.y() / Acts::UnitConstants::mm;
-+          const double zMm = mapPosFaser.z() / Acts::UnitConstants::mm;
-+          m_approach1ZByGid.emplace(gid, zMm);
-+          if (std::abs(xMm) <= kMaxTransverseOffsetMm &&
-+              std::abs(yMm) <= kMaxTransverseOffsetMm) {
-+            m_approach1Entries.push_back(Approach1Entry{gid, zMm, matPtr});
-+          }
++      bool hasPolarBinning = false;
++      for (const auto& bd : bsm->binUtility().binningData()) {
++        if (bd.binvalue == Acts::binR || bd.binvalue == Acts::binPhi) {
++          hasPolarBinning = true;
++          break;
++        }
++      }
++      const Acts::Vector3 mapPosFaser =
++          m_invGeomodelToActs * bsm->binUtility().transform().translation();
++      const bool validPos = mapPosFaser.allFinite();
++      const Acts::Vector3 mapPosFaserMm =
++          validPos ? Acts::Vector3(mapPosFaser / Acts::UnitConstants::mm) : Acts::Vector3::Zero();
++      m_binnedMetaByGid.emplace(gid, BinnedSurfaceMeta{mapPosFaserMm, hasPolarBinning, validPos});
++
++      // Index centered non-polar approach==1 silicon BinnedSurfaceMaterial entries by unrotated GeoModel z.
++      if (gid.approach() == 1 && !hasPolarBinning && validPos) {
++        const double xMm = mapPosFaserMm.x();
++        const double yMm = mapPosFaserMm.y();
++        const double zMm = mapPosFaserMm.z();
++        m_approach1ZByGid.emplace(gid, zMm);
++        if (std::abs(xMm) <= kMaxTransverseOffsetMm &&
++            std::abs(yMm) <= kMaxTransverseOffsetMm) {
++          m_approach1Entries.push_back(Approach1Entry{gid, zMm, matPtr});
 +        }
 +      }
 +    }
@@ -393,8 +438,16 @@ index 00000000..98e19cb6
 +  void decorate(Acts::Surface& surface) const override {
 +    surface.assignSurfaceMaterial(nullptr);
 +    const Acts::GeometryIdentifier gid = surface.geometryId();
-+    const bool isApproach1Plane =
-+        (gid.approach() == 1) && (surface.associatedDetectorElement() == nullptr);
++    // Hard-block material attachment to active detector elements (e.g. FASERNU-05
++    // silicon wafers at vol=26/28|lay=2|sen=1 colliding with FASERNU-04 dipole GIDs).
++    if (surface.associatedDetectorElement() != nullptr) {
++      if (m_surfaceMaterialMap.find(gid) != m_surfaceMaterialMap.end()) {
++        m_rejectedWaferCollisionCount.fetch_add(1, std::memory_order_relaxed);
++      }
++      return;
++    }
++
++    const bool isApproach1Plane = (gid.approach() == 1);
 +
 +    if (isApproach1Plane) {
 +      const Acts::Vector3 posFaser =
@@ -439,6 +492,25 @@ index 00000000..98e19cb6
 +    }
 +
 +    if (auto it = m_surfaceMaterialMap.find(gid); it != m_surfaceMaterialMap.end()) {
++      if (auto metaIt = m_binnedMetaByGid.find(gid); metaIt != m_binnedMetaByGid.end()) {
++        const BinnedSurfaceMeta& meta = metaIt->second;
++        const bool isDiscSurface = (surface.type() == Acts::Surface::Disc);
++        const Acts::Vector3 surfPosFaser =
++            m_invGeomodelToActs * surface.center(Acts::GeometryContext{});
++        const bool surfPosValid = surfPosFaser.allFinite();
++        const Acts::Vector3 surfPosFaserMm =
++            surfPosValid ? Acts::Vector3(surfPosFaser / Acts::UnitConstants::mm) : Acts::Vector3::Zero();
++        const bool typeMatches = (isDiscSurface == meta.hasPolarBinning);
++        const bool posMatches =
++            meta.validPos && surfPosValid &&
++            std::abs(surfPosFaserMm.z() - meta.posFaserMm.z()) <= kMaxPassiveZMatchMm &&
++            std::hypot(surfPosFaserMm.x() - meta.posFaserMm.x(),
++                       surfPosFaserMm.y() - meta.posFaserMm.y()) <= kMaxPassiveTransverseMatchMm;
++        if (!typeMatches || !posMatches) {
++          m_rejectedPassiveMismatchCount.fetch_add(1, std::memory_order_relaxed);
++          return;
++        }
++      }
 +      surface.assignSurfaceMaterial(it->second);
 +      m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
 +    }
@@ -456,6 +528,14 @@ index 00000000..98e19cb6
 +    return m_zRejectedExactCount.load(std::memory_order_relaxed);
 +  }
 +
++  std::size_t rejectedWaferCollisionCount() const {
++    return m_rejectedWaferCollisionCount.load(std::memory_order_relaxed);
++  }
++
++  std::size_t rejectedPassiveMismatchCount() const {
++    return m_rejectedPassiveMismatchCount.load(std::memory_order_relaxed);
++  }
++
 +  void decorate(Acts::TrackingVolume& volume) const override {
 +    volume.assignVolumeMaterial(nullptr);
 +    if (auto it = m_volumeMaterialMap.find(volume.geometryId());
@@ -465,6 +545,12 @@ index 00000000..98e19cb6
 +  }
 +
 + private:
++  struct BinnedSurfaceMeta {
++    Acts::Vector3 posFaserMm{Acts::Vector3::Zero()};
++    bool hasPolarBinning{false};
++    bool validPos{false};
++  };
++
 +  struct Approach1Entry {
 +    Acts::GeometryIdentifier gid;
 +    double zFaserMm{0.0};
@@ -474,11 +560,14 @@ index 00000000..98e19cb6
 +  Acts::Transform3 m_invGeomodelToActs{Acts::Transform3::Identity()};
 +  Acts::MaterialMapJsonConverter::SurfaceMaterialMap m_surfaceMaterialMap;
 +  Acts::MaterialMapJsonConverter::VolumeMaterialMap m_volumeMaterialMap;
++  std::map<Acts::GeometryIdentifier, BinnedSurfaceMeta> m_binnedMetaByGid;
 +  std::map<Acts::GeometryIdentifier, double> m_approach1ZByGid;
 +  std::vector<Approach1Entry> m_approach1Entries;
 +  mutable std::atomic<std::size_t> m_decoratedSurfaceCount{0};
 +  mutable std::atomic<std::size_t> m_zFallbackDecoratedCount{0};
 +  mutable std::atomic<std::size_t> m_zRejectedExactCount{0};
++  mutable std::atomic<std::size_t> m_rejectedWaferCollisionCount{0};
++  mutable std::atomic<std::size_t> m_rejectedPassiveMismatchCount{0};
 +};
 +
 +#endif
@@ -568,7 +657,7 @@ index c0cf96a8..94b58afb 100644
        return StatusCode::FAILURE;
      }
 diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
-index f28b5892..88b9db49 100644
+index f28b5892..d2048c55 100644
 --- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
 +++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
 @@ -15,8 +15,11 @@
@@ -583,15 +672,19 @@ index f28b5892..88b9db49 100644
  #include "Acts/Geometry/ITrackingVolumeBuilder.hpp"
  #include "Acts/Geometry/LayerArrayCreator.hpp"
  #include "Acts/Geometry/SurfaceArrayCreator.hpp"
-@@ -29,7 +32,6 @@
+@@ -29,14 +32,18 @@
  #include "FaserActsGeometry/CuboidVolumeBuilder.h"
  #include "Acts/ActsVersion.hpp"
  #include "Acts/Definitions/Units.hpp"
 -#include <Acts/Plugins/Json/JsonMaterialDecorator.hpp>
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/HomogeneousSurfaceMaterial.hpp"
  #include <Acts/Plugins/Json/MaterialMapJsonConverter.hpp>
  
++#include <cmath>
++
  // PACKAGE
-@@ -37,6 +39,7 @@
+ #include "FaserActsGeometry/FaserActsLayerBuilder.h"
  #include "FaserActsGeometry/FaserActsDetectorElement.h"
  #include "FaserActsGeometry/FaserActsAlignmentStore.h"
  #include "FaserActsGeometry/FaserActsGeometryContext.h"
@@ -599,7 +692,7 @@ index f28b5892..88b9db49 100644
  #include "ActsInterop/IdentityHelper.h"
  #include "ActsInterop/Logger.h"
  
-@@ -87,18 +90,30 @@ FaserActsTrackingGeometrySvc::initialize()
+@@ -87,18 +94,30 @@ FaserActsTrackingGeometrySvc::initialize()
  
    Acts::TrackingGeometryBuilder::Config tgbConfig;
  
@@ -639,7 +732,7 @@ index f28b5892..88b9db49 100644
    }
  
    try {
-@@ -119,12 +134,6 @@ FaserActsTrackingGeometrySvc::initialize()
+@@ -119,12 +138,6 @@ FaserActsTrackingGeometrySvc::initialize()
      = std::make_shared<const Acts::TrackingGeometryBuilder>(tgbConfig,
  	makeActsAthenaLogger(this, std::string("TrkGeomBldr"), std::string("ActsTGSvc")));
  
@@ -652,7 +745,7 @@ index f28b5892..88b9db49 100644
    m_trackingGeometry = trackingGeometryBuilder
      ->trackingGeometry(constructionContext.context());
  
-@@ -134,7 +143,76 @@ FaserActsTrackingGeometrySvc::initialize()
+@@ -134,7 +147,135 @@ FaserActsTrackingGeometrySvc::initialize()
        auto rotation = surface->transform(constructionContext.context()).rotation();
        ATH_MSG_VERBOSE("ACTS surface " <<  surface->geometryId() << " has center " << center.transpose() << ", local X axis at " << rotation.col(0).transpose() <<", local Z axis at " << rotation.col(2).transpose());
      } 
@@ -660,11 +753,44 @@ index f28b5892..88b9db49 100644
 +  );
 +
 +  if (m_useMaterialMap && jsonMatDeco != nullptr) {
++    auto auditSurfaceMaterial = [](const Acts::ISurfaceMaterial* sm,
++                                   std::size_t& positiveBins,
++                                   bool& allSlabsValid) {
++      positiveBins = 0;
++      allSlabsValid = true;
++      auto checkSlab = [&](const Acts::MaterialSlab& slab) {
++        const float t = slab.thickness();
++        const float tX0 = slab.thicknessInX0();
++        const float tL0 = slab.thicknessInL0();
++        if (!std::isfinite(t) || !std::isfinite(tX0) || !std::isfinite(tL0) ||
++            t < 0.0f || tX0 < 0.0f || tL0 < 0.0f) {
++          allSlabsValid = false;
++          return;
++        }
++        if (static_cast<bool>(slab) && t > 0.0f && tX0 > 0.0f) {
++          ++positiveBins;
++        }
++      };
++      if (const auto* bsm = dynamic_cast<const Acts::BinnedSurfaceMaterial*>(sm)) {
++        for (const auto& row : bsm->fullMaterial()) {
++          for (const auto& slab : row) {
++            checkSlab(slab);
++          }
++        }
++      } else if (const auto* hsm = dynamic_cast<const Acts::HomogeneousSurfaceMaterial*>(sm)) {
++        checkSlab(hsm->materialSlab(0, 0));
++      } else {
++        allSlabsValid = false;
++        positiveBins = 0;
++      }
++    };
++
 +    const int numStations = p_SCTManager->numerology().numStations();
 +    const std::size_t expectedSiliconPlanes =
 +        (numStations > 0) ? static_cast<std::size_t>(numStations) * 3 : 0;
 +    std::size_t foundSiliconPlanes = 0;
-+    std::size_t decoratedSiliconPlanes = 0;
++    std::size_t positiveSiliconPlanes = 0;
++    bool anyInvalidSlab = false;
 +
 +    const Acts::TrackingVolume* worldVol = m_trackingGeometry->highestTrackingVolume();
 +    if (worldVol != nullptr && worldVol->confinedVolumes() != nullptr) {
@@ -688,13 +814,29 @@ index f28b5892..88b9db49 100644
 +              continue;
 +            }
 +            ++foundSiliconPlanes;
-+            if (appSrf->surfaceMaterial() != nullptr) {
-+              ++decoratedSiliconPlanes;
-+            } else {
++            const Acts::ISurfaceMaterial* sm = appSrf->surfaceMaterial();
++            if (sm == nullptr) {
 +              ATH_MSG_ERROR("Active silicon approach==1 surface in "
 +                            << resolvedVol->volumeName() << " ("
 +                            << appSrf->geometryId()
 +                            << ") is undecorated after material loading.");
++              continue;
++            }
++            std::size_t positiveBins = 0;
++            bool allSlabsValid = true;
++            auditSurfaceMaterial(sm, positiveBins, allSlabsValid);
++            if (!allSlabsValid) {
++              anyInvalidSlab = true;
++            }
++            if (allSlabsValid && positiveBins > 0) {
++              ++positiveSiliconPlanes;
++            } else {
++              ATH_MSG_ERROR("Active silicon approach==1 surface in "
++                            << resolvedVol->volumeName() << " ("
++                            << appSrf->geometryId()
++                            << ") failed material slab audit: positiveBins="
++                            << positiveBins << ", allSlabsValid="
++                            << (allSlabsValid ? "true" : "false") << ".");
 +            }
 +          }
 +        }
@@ -703,13 +845,23 @@ index f28b5892..88b9db49 100644
 +
 +    if (expectedSiliconPlanes == 0 ||
 +        foundSiliconPlanes < expectedSiliconPlanes ||
-+        decoratedSiliconPlanes < expectedSiliconPlanes) {
-+      ATH_MSG_FATAL("Active silicon material coverage audit failed: decorated "
-+                    << decoratedSiliconPlanes << "/" << foundSiliconPlanes
++        positiveSiliconPlanes < expectedSiliconPlanes ||
++        anyInvalidSlab) {
++      ATH_MSG_FATAL("Active silicon material coverage audit failed: valid positive "
++                    << positiveSiliconPlanes << "/" << foundSiliconPlanes
 +                    << " approach==1 planes (expected " << expectedSiliconPlanes
-+                    << " for " << numStations << " stations; total decorated="
-+                    << jsonMatDeco->decoratedSurfaceCount() << ").");
++                    << " for " << numStations << " stations; anyInvalidSlab="
++                    << (anyInvalidSlab ? "true" : "false")
++                    << "; total decorated=" << jsonMatDeco->decoratedSurfaceCount() << ").");
 +      return StatusCode::FAILURE;
++    }
++
++    const std::size_t nWaferRejected = jsonMatDeco->rejectedWaferCollisionCount();
++    const std::size_t nPassiveRejected = jsonMatDeco->rejectedPassiveMismatchCount();
++    if (nWaferRejected > 0 || nPassiveRejected > 0) {
++      ATH_MSG_INFO("TransformingJsonMaterialDecorator safety guards rejected "
++                   << nWaferRejected << " active-wafer GID collision(s) and "
++                   << nPassiveRejected << " mismatched passive surface(s).");
 +    }
 +
 +    const std::size_t nFallback = jsonMatDeco->zFallbackDecoratedCount();
@@ -722,8 +874,8 @@ index f28b5892..88b9db49 100644
 +                         "regenerate a native epoch material map to eliminate fallback.");
 +    } else {
 +      ATH_MSG_INFO("Active silicon material coverage audit passed: "
-+                   << decoratedSiliconPlanes << "/" << expectedSiliconPlanes
-+                   << " approach==1 planes decorated directly (total decorated="
++                   << positiveSiliconPlanes << "/" << expectedSiliconPlanes
++                   << " approach==1 planes have valid positive material (total decorated="
 +                   << jsonMatDeco->decoratedSurfaceCount() << ").");
 +    }
 +  }
