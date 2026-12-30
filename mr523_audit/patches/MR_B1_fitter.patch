@@ -1,66 +1,314 @@
-From c4526ccf2e3e805490c251d5845471bef77f2970 Mon Sep 17 00:00:00 2001
+From d7e13ccae6e0cef3eb55f1f1e95a97f146fbe3af Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
-Date: Tue, 29 Dec 2026 09:36:13 +0100
-Subject: [PATCH] Fix KalmanFitter double diagonal inflation, 4-station IFT
- outlier rejection, and swapped seed covLoc0/1
+Date: Tue, 29 Dec 2026 22:06:52 +0100
+Subject: [PATCH] fix(fitter): enable 4-station IFT/pre-update innovation
+ outlier fixes and rotation-gated refit transport/prior
 
-- Store MeasurementCalibrator by value in MeasurementCalibratorAdapter to eliminate dangling-reference UB.
-- Fix FaserActsOutlierFinder whole-IFT exclusion (use FaserSCT_ID station == 0 with z_F < -100 mm fallback instead of z < -2000 mm), decouple single-layer z exclusion, and evaluate pre-update predicted innovation chi2 = r^T (V + H P H^T)^-1 r instead of unset state.chi2().
-- Add FaserActsTrackTransport.h (6x6 straight-line surface transport and Transform3-parameterized confined-geometry beam clamping) and KalmanFitterHelpers.h.
-- Replace KalmanFitterTool double diagonal-only covariance inflation with a single whole-matrix cov *= scale after 6x6 target-plane transport, add native TrackProxy refit overload used by CKF2, and guard null cluster pointers.
-- Fix swapped sigma_loc0/sigma_loc1 in CKF2Config.py, TI12CKF2Config.py, and CKF2Alignment.py.
-- Add focused KalmanFitterCovarianceInflation_test CTest covering inflation, transport/clamping, 4-station outlier finding, real fitter rejection, and calibrator lifetime.
+Port reviewed KalmanFitter/TrackFitterFunction fixes onto MR B2 (6127061e)
+with Phase F-v2 Part 1 (192-shard) evidence-frozen defaults:
+- UseStationIdForIFT (F5, default true): identify 4-station IFT hits via
+  FaserSCT_ID station==0 (z_F<-100 mm fallback) instead of dead z<-2000 mm.
+- UsePreUpdateInnovationChi2 (F6, default true): evaluate pre-update
+  innovation chi2 = r^T (V + H P H^T)^-1 r in FaserActsOutlierFinder with
+  unit-column eBoundPhi wrap guard (B1-7) and unbiased-residual non-pollution
+  guard (B1-6).
+- FullMatrixSeedInflation (F2, C++ default false), RefitTransportMode (F4,
+  C++ default 0), and rotated precision/stereo seed covLoc0/1 (F3):
+  automatically enabled in CKF2Config.py and TI12CKF2Config.py when
+  TrackingGeometry.ActsGeometryRotation=True (FullMatrixSeedInflation=True,
+  RefitTransportMode=2 on CKF2 & KalmanFitterTool, covLoc0=0.0361,
+  covLoc1=81.0 mm^2), while preserving master OFF-mode defaults when
+  unrotated (eliminating OFF-mode P4 overlay and P3 POCA losses).
+- Reuse KalmanFitterTool::m_transportPropagator via compact
+  KalmanFitterHelpers.h (no 256-line FaserActsTrackTransport.h), fixing
+  B1-1 (Option II local-preserving covariance), B1-2 (clamped override
+  inputVector transport), B1-4 (never clamp past hit 0), B1-5 (unrotated-only
+  FaserActsKalmanFilterConfig documentation), and TrackFinderFunction.h
+  Eigen plugin include order.
+- Preserve all MR B2 (selectNonOverlappingTracks with <=) and MR B0
+  (iseed, NaN-safe sort, 4-bucket refit counters) changes intact.
+- Include KalmanFitterCovarianceInflation_test covering F2/F4/F5/F6,
+  1e-8 surfaceTolerance machine-precision B-field roundtrip, and B1-1..B1-7.
 ---
- .../ActsInterop/ActsInterop/Measurement.h     |   2 +-
- .../FaserActsTrackTransport.h                 | 256 ++++++
  .../Acts/FaserActsKalmanFilter/CMakeLists.txt |   7 +
- .../python/CKF2Alignment.py                   |   4 +-
- .../python/CKF2Config.py                      |   4 +-
- .../python/TI12CKF2Config.py                  |   4 +-
- .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  34 +-
- .../src/KalmanFitterHelpers.h                 |  47 +
- .../src/KalmanFitterTool.cxx                  | 857 ++++++++++++------
- .../src/KalmanFitterTool.h                    |  50 +-
+ .../python/CKF2Alignment.py                   |   1 +
+ .../python/CKF2Config.py                      |  20 +-
+ .../python/FaserActsKalmanFilterConfig.py     |   2 +
+ .../python/TI12CKF2Config.py                  |  18 +-
+ .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  43 +-
+ .../Acts/FaserActsKalmanFilter/src/CKF2.h     |   3 +
+ .../src/KalmanFitterHelpers.h                 | 209 +++++
+ .../src/KalmanFitterTool.cxx                  | 833 ++++++++++++++----
+ .../src/KalmanFitterTool.h                    |  60 +-
  .../src/TrackFinderFunction.h                 |   5 +-
  .../src/TrackFitterFunction.cxx               |  23 -
- .../src/TrackFitterFunction.h                 | 117 ++-
- .../KalmanFitterCovarianceInflation_test.cxx  | 433 +++++++++
- 14 files changed, 1534 insertions(+), 309 deletions(-)
- create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsTrackTransport.h
+ .../src/TrackFitterFunction.h                 | 166 +++-
+ .../KalmanFitterCovarianceInflation_test.cxx  | 692 +++++++++++++++
+ 14 files changed, 1893 insertions(+), 189 deletions(-)
  create mode 100644 Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
  create mode 100644 Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
 
-diff --git a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
-index 16a4185f..06890517 100644
---- a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
-+++ b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
-@@ -89,7 +89,7 @@ class MeasurementCalibratorAdapter {
-   }
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+index eab0d11b..016e1a74 100755
+--- a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
+@@ -93,6 +93,13 @@ atlas_add_component(FaserActsKalmanFilter
+ )
  
-  private:
--  const MeasurementCalibrator& m_calibrator;
-+  MeasurementCalibrator m_calibrator;
-   const MeasurementContainer& m_measurements;
-   const ClusterContainer* m_clusters;
- };
-diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsTrackTransport.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsTrackTransport.h
+ # Install files from the package:
++atlas_add_test( KalmanFitterCovarianceInflation_test
++    SOURCES test/KalmanFitterCovarianceInflation_test.cxx src/TrackFitterFunction.cxx
++    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
++    LINK_LIBRARIES ActsCore ActsInteropLib FaserActsGeometryLib TrkParameters TrkTrack TrackerPrepRawData TrackerRIO_OnTrack TrackerIdentifier Identifier IdDictParser ${EIGEN_LIBRARIES}
++    POST_EXEC_SCRIPT nopost.sh
++)
++
+ atlas_add_test( CircleFitTrackSeedFixes_test
+     SOURCES test/CircleFitTrackSeedFixes_test.cxx src/CircleFit.cxx
+     INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+index 81ee806c..62832d6a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+@@ -50,6 +50,7 @@ def CKF2AlignmentCfg(flags, **kwargs):
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+     initial_variance_inflation = [100, 100, 100, 100, 1000]
++    # Unrotated-only alignment workflow retains master OFF-mode seed prior.
+     track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
+     track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
+     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index 52421bb8..55030770 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -43,11 +43,14 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     # track_seed_tool = CompFactory.MyTrackSeedTool()
+     # track_seed_tool = CompFactory.ThreeStationTrackSeedTool()
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
++    rotate_acts = bool(flags.TrackingGeometry.ActsGeometryRotation)
++    refit_transport_mode = kwargs.pop("RefitTransportMode", 2 if rotate_acts else 0)
++    full_matrix_seed_inflation = kwargs.pop("FullMatrixSeedInflation", rotate_acts)
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+     sigma_theta = 2.9e-4
+     # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
+-    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
++    sigma_phi = sigma_theta if rotate_acts else 3.3e-2
+     #sigma_theta = 3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+@@ -60,8 +63,16 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     #initial_variance_inflation = [100, 100, 100, 100, 1000]
+     #initial_variance_inflation = [100, 100, 10000, 100, 100000]
+     #initial_variance_inflation = [100, 100, 100, 10000, 100000]
+-    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
+-    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
++    if rotate_acts:
++        # Rotated ACTS frame: assign precision sigma_loc0 (0.19 mm) to loc0 (+Y_F) and
++        # stereo sigma_loc1 (9.0 mm) to loc1 (+X_F).
++        track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
++        track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
++    else:
++        # Unrotated frame: preserve master baseline prior (81.0 / 0.0361 mm^2) to avoid
++        # OFF-mode multi-track overlay and low-p POCA losses.
++        track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
++        track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
+     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
+     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
+     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
+@@ -115,12 +126,15 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     #trajectory_performance_writer_tool.noDiagnostics = kwargs.get("noDiagnostics", True)
+ 
+     ckf = CompFactory.CKF2(**kwargs)
++    ckf.RefitTransportMode = refit_transport_mode
+     kalman_fitter1 = CompFactory.KalmanFitterTool(name="fitterTool1")
+     kalman_fitter1.noDiagnostics = True
+     kalman_fitter1.ActsLogging = "INFO"
+     kalman_fitter1.SummaryWriter = kwargs.get("SummaryWriter", False)
+     kalman_fitter1.StatesWriter = kwargs.get("StatesWriter", False)
+     kalman_fitter1.SeedCovarianceScale = 10
++    kalman_fitter1.FullMatrixSeedInflation = full_matrix_seed_inflation
++    kalman_fitter1.RefitTransportMode = refit_transport_mode
+     kalman_fitter1.isMC = flags.Input.isMC
+     kalman_fitter1.RootTrajectoryStatesWriterTool = trajectory_states_writer_tool1
+     kalman_fitter1.RootTrajectorySummaryWriterTool = trajectory_summary_writer_tool1
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/FaserActsKalmanFilterConfig.py b/Tracking/Acts/FaserActsKalmanFilter/python/FaserActsKalmanFilterConfig.py
+index a2ad7705..5d412fa1 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/FaserActsKalmanFilterConfig.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/FaserActsKalmanFilterConfig.py
+@@ -95,6 +95,8 @@ def FaserActsKalmanFilterCfg(flags, **kwargs):
+     p = 1
+     sigma_qop = 0.1 * p / (p * p)
+     initial_variance_inflation = [100, 100, 1000, 1000, 1000]
++    # Legacy unrotated-only MultiTrackFinderTool config (B1-5: FaserActsKalmanFilterAlg
++    # rejects ActsGeometryRotation=True; retains master OFF-mode seed prior).
+     track_finder_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
+     track_finder_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
+     track_finder_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+index b1acfa4e..8f1cfc9c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+@@ -39,18 +39,25 @@ def TI12CKF2Cfg(flags, **kwargs):
+     # track_seed_tool = CompFactory.MyTrackSeedTool()
+     # track_seed_tool = CompFactory.ThreeStationTrackSeedTool()
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
++    rotate_acts = bool(flags.TrackingGeometry.ActsGeometryRotation)
++    refit_transport_mode = kwargs.pop("RefitTransportMode", 2 if rotate_acts else 0)
++    full_matrix_seed_inflation = kwargs.pop("FullMatrixSeedInflation", rotate_acts)
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+     sigma_theta = 2.9e-4
+     # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
+-    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
++    sigma_phi = sigma_theta if rotate_acts else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+     # initial_variance_inflation = [1000, 1000, 100, 100, 10000]
+     initial_variance_inflation = [100, 100, 100, 100, 1000]
+-    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
+-    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
++    if rotate_acts:
++        track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
++        track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
++    else:
++        track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
++        track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
+     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
+     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
+     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
+@@ -83,12 +90,15 @@ def TI12CKF2Cfg(flags, **kwargs):
+ 
+ 
+     ckf = CompFactory.CKF2(**kwargs)
++    ckf.RefitTransportMode = refit_transport_mode
+     kalman_fitter1 = CompFactory.KalmanFitterTool(name="fitterTool1")
+     kalman_fitter1.noDiagnostics = kwargs["noDiagnostics"]
+     kalman_fitter1.ActsLogging = "INFO"
+     kalman_fitter1.SummaryWriter = True
+     kalman_fitter1.StatesWriter = True
+     kalman_fitter1.SeedCovarianceScale = 10
++    kalman_fitter1.FullMatrixSeedInflation = full_matrix_seed_inflation
++    kalman_fitter1.RefitTransportMode = refit_transport_mode
+     kalman_fitter1.RootTrajectoryStatesWriterTool = trajectory_states_writer_tool1
+     kalman_fitter1.RootTrajectorySummaryWriterTool = trajectory_summary_writer_tool1
+     ckf.KalmanFitterTool1 = kalman_fitter1
+@@ -99,6 +109,8 @@ def TI12CKF2Cfg(flags, **kwargs):
+     kalman_fitter2.SummaryWriter = True
+     kalman_fitter2.StatesWriter = True
+     kalman_fitter2.SeedCovarianceScale = 1
++    kalman_fitter2.FullMatrixSeedInflation = full_matrix_seed_inflation
++    kalman_fitter2.RefitTransportMode = refit_transport_mode
+     kalman_fitter2.RootTrajectoryStatesWriterTool = trajectory_states_writer_tool2
+     kalman_fitter2.RootTrajectorySummaryWriterTool = trajectory_summary_writer_tool2
+     ckf.KalmanFitterTool2 = kalman_fitter2
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+index 455765f2..24326c91 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+@@ -47,6 +47,11 @@ StatusCode CKF2::initialize() {
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
+   ATH_CHECK(m_trackSeedTool.retrieve());
+   ATH_CHECK(m_kalmanFitterTool1.retrieve());
++  if (m_refitTransportMode.value() < 0 || m_refitTransportMode.value() > 2) {
++    ATH_MSG_FATAL("Invalid CKF2 RefitTransportMode=" << m_refitTransportMode.value()
++                  << " (expected 0, 1, or 2)");
++    return StatusCode::FAILURE;
++  }
+   m_refitMinMeasurements = static_cast<std::size_t>(std::max(0, m_minNumberMeasurements.value()));
+   if (m_kalmanFitterTool1->hasProperty("MinMeasurements")) {
+     const auto& prop = m_kalmanFitterTool1->getProperty("MinMeasurements");
+@@ -311,7 +316,11 @@ StatusCode CKF2::execute() {
+   }
+   ATH_MSG_DEBUG("There are " << selectedTracks.size() << " selected tracks for this event.");
+ 
+-  std::map<std::size_t, bool> refitStatus; 
++  std::map<std::size_t, bool> refitStatus;
++  const bool useNativeTrackProxyRefit =
++      (m_refitTransportMode.value() >= 2) ||
++      (m_kalmanFitterTool1->refitTransportMode() >= 2);
++  const std::size_t minRefitMeasurements = m_kalmanFitterTool1->minMeasurements();
+   for (const auto & track : selectedTracks) {
+     std::optional<Acts::BoundTrackParameters> fittedParams = std::nullopt;
+ 
+@@ -328,6 +337,38 @@ StatusCode CKF2::execute() {
+       ATH_MSG_WARNING("No fitted parameters at target position" << targetZposition);
+     }
+ 
++    if (useNativeTrackProxyRefit) {
++      m_numberOfSelectedTracks++;
++      const bool refitEligible = (track.nMeasurements() >= minRefitMeasurements);
++      std::unique_ptr<Trk::Track> refitTrack = nullptr;
++      if (refitEligible) {
++        refitTrack = m_kalmanFitterTool1->fit(
++            ctx, gctx, track, fittedParams, m_backwardPropagation, m_isMC);
++      }
++      if (refitTrack != nullptr) {
++        outputTracks->push_back(std::move(refitTrack));
++        refitStatus[track.index()] = true;
++        m_refitSucceeded++;
++      } else {
++        std::unique_ptr<Trk::Track> trk = m_createTrkTrackTool->createTrack(
++            gctx, track, fittedParams, m_backwardPropagation);
++        refitStatus[track.index()] = false;
++        if (trk != nullptr) {
++          outputTracks->push_back(std::move(trk));
++          if (!refitEligible) {
++            m_refitNotAttempted++;
++          } else {
++            m_refitFailedKeptCKF++;
++          }
++          ATH_MSG_WARNING("Re-Fit either not performed or failed.");
++        } else {
++          m_refitFailedDropped++;
++          ATH_MSG_WARNING("Re-Fit either not performed or failed; CKF fallback track creation failed.");
++        }
++      }
++      continue;
++    }
++
+     std::unique_ptr<Trk::Track> trk = m_createTrkTrackTool->createTrack(gctx, track, fittedParams, m_backwardPropagation);
+     m_numberOfSelectedTracks++;
+     if (trk == nullptr) {
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+index 335be7d0..c47c2e40 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+@@ -100,6 +100,9 @@ private:
+       "Secondary-track pruning cutoff: remaining candidates with nMeasurements <= MinNumberMeasurements "
+       "are pruned during overlap removal (default 12 rejects 2-station 6+6=12 chimeric ghosts matching "
+       "master; the highest-ranked primary track is preserved for 2-station / Pilot Data compatibility)"};
++  Gaudi::Property<int> m_refitTransportMode {
++      this, "RefitTransportMode", 0,
++      "Refit transport mode: 0/1=fit(Trk::Track*), 2=native TrackProxy refit via KalmanFitterTool::fit(TrackProxy)"};
+   Gaudi::Property<bool> m_backwardPropagation {this, "BackwardPropagation", false};
+   Gaudi::Property<bool> m_performanceWriter {this, "PerformanceWriter", true};
+   Gaudi::Property<bool> m_noDiagnostics {this, "noDiagnostics", true, "Set ACTS logging level to INFO and do not run performance writer, states writer or summary writer"};
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
 new file mode 100644
-index 00000000..c348cb8c
+index 00000000..fe938add
 --- /dev/null
-+++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsTrackTransport.h
-@@ -0,0 +1,256 @@
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
+@@ -0,0 +1,209 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
-+#ifndef FASERACTSGEOMETRY_FASERACTSTRACKTRANSPORT_H
-+#define FASERACTSGEOMETRY_FASERACTSTRACKTRANSPORT_H
++#ifndef FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
++#define FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
++
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
 +
 +#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Direction.hpp"
 +#include "Acts/Definitions/TrackParametrization.hpp"
++#include "Acts/Definitions/Units.hpp"
 +#include "Acts/EventData/TrackParameters.hpp"
-+#include "Acts/EventData/detail/TransformationFreeToBound.hpp"
 +#include "Acts/Geometry/CuboidVolumeBounds.hpp"
 +#include "Acts/Geometry/GeometryContext.hpp"
 +#include "Acts/Geometry/TrackingGeometry.hpp"
 +#include "Acts/Geometry/TrackingVolume.hpp"
++#include "Acts/MagneticField/MagneticFieldContext.hpp"
++#include "Acts/Propagator/Propagator.hpp"
 +#include "Acts/Surfaces/Surface.hpp"
 +
 +#include <algorithm>
@@ -68,165 +316,31 @@ index 00000000..c348cb8c
 +#include <limits>
 +#include <optional>
 +
-+namespace FaserActs {
++namespace FaserActsKalman {
 +
-+/// Minimum |dir . normal| allowed for straight-line plane intersection and
-+/// surface projection Jacobians (rejects parallel-to-plane rays).
-+inline constexpr double kMinPlaneIntersectionCosine = 1e-6;
-+
-+/// Exact 6x6 straight-line bound-to-bound covariance transport between
-+/// @p srcSurface and @p dstSurface using ACTS v32 surface Jacobians:
-+///   J = J_F2B(dst) * J_proj(dst) * J_drift(ds) * J_B2F(src),
-+/// where J_proj = I_8 + (df/ds) * (ds/df)|_dst and dt/ds = 0.
-+inline bool transportBoundCovarianceStraightLine(
-+    const Acts::GeometryContext& gctx,
-+    const Acts::Surface& srcSurface,
-+    const Acts::Surface& dstSurface,
-+    const Acts::BoundVector& srcBound,
-+    const Acts::Vector3& srcPosActive,
-+    const Acts::Vector3& dirUnitActive,
-+    double qOverPGeV,
-+    double ds,
-+    const Acts::BoundSquareMatrix& srcCov,
-+    Acts::BoundSquareMatrix& dstCov,
-+    Acts::BoundMatrix* outJacobian = nullptr) {
-+  if (!srcBound.allFinite() || !srcPosActive.allFinite() ||
-+      !dirUnitActive.allFinite() || !std::isfinite(qOverPGeV) ||
-+      !std::isfinite(ds) || !srcCov.allFinite()) {
++/// Uniformly inflate a full 6x6 ACTS bound covariance matrix by a positive
++/// finite scalar, preserving symmetry, positive definiteness, and all
++/// off-diagonal correlation coefficients rho_ij.
++/// Returns false without modifying @p cov when @p scale is non-finite or <= 0.
++inline bool scaleSeedCovariance(Acts::BoundSquareMatrix& cov,
++                                double scale) noexcept {
++  if (!(std::isfinite(scale) && scale > 0.0)) {
 +    return false;
 +  }
-+
-+  const double dirNorm = dirUnitActive.norm();
-+  if (!std::isfinite(dirNorm) || dirNorm <= 0.0) {
-+    return false;
-+  }
-+  const Acts::Vector3 dirUnit = dirUnitActive / dirNorm;
-+  const Acts::Vector3 dstPos = srcPosActive + ds * dirUnit;
-+  const Acts::Vector3 dstNormal = dstSurface.normal(gctx, dstPos, dirUnit);
-+  const double normalNorm = dstNormal.norm();
-+  if (!dstPos.allFinite() || !dstNormal.allFinite() ||
-+      !std::isfinite(normalNorm) || normalNorm <= 0.0 ||
-+      std::abs(dirUnit.dot(dstNormal / normalNorm)) <=
-+          kMinPlaneIntersectionCosine) {
-+    return false;
-+  }
-+
-+  const Acts::BoundToFreeMatrix jB2F =
-+      srcSurface.boundToFreeJacobian(gctx, srcBound);
-+
-+  Acts::FreeMatrix jDrift = Acts::FreeMatrix::Identity();
-+  jDrift.block<3, 3>(Acts::eFreePos0, Acts::eFreeDir0) =
-+      ds * Acts::ActsSquareMatrix<3>::Identity();
-+
-+  Acts::FreeVector dstFree = Acts::FreeVector::Zero();
-+  dstFree.segment<3>(Acts::eFreePos0) = dstPos;
-+  dstFree[Acts::eFreeTime] = srcBound[Acts::eBoundTime];
-+  dstFree.segment<3>(Acts::eFreeDir0) = dirUnit;
-+  dstFree[Acts::eFreeQOverP] = qOverPGeV;
-+
-+  Acts::FreeVector freeDeriv = Acts::FreeVector::Zero();
-+  freeDeriv.segment<3>(Acts::eFreePos0) = dirUnit;
-+
-+  const Acts::FreeToPathMatrix dPathDFree =
-+      dstSurface.freeToPathDerivative(gctx, dstFree);
-+  const Acts::FreeMatrix jProj =
-+      Acts::FreeMatrix::Identity() + freeDeriv * dPathDFree;
-+  const Acts::FreeToBoundMatrix jF2B =
-+      dstSurface.freeToBoundJacobian(gctx, dstFree);
-+
-+  if (!jB2F.allFinite() || !dPathDFree.allFinite() || !jF2B.allFinite()) {
-+    return false;
-+  }
-+
-+  const Acts::BoundMatrix jac = jF2B * jProj * jDrift * jB2F;
-+  const Acts::BoundSquareMatrix rawCov = jac * srcCov * jac.transpose();
-+  if (!jac.allFinite() || !rawCov.allFinite()) {
-+    return false;
-+  }
-+
-+  dstCov = 0.5 * (rawCov + rawCov.transpose());
-+  if (outJacobian != nullptr) {
-+    *outJacobian = jac;
-+  }
++  cov *= scale;
 +  return true;
 +}
 +
-+/// Exact straight-line bound track state transport from @p srcParams onto
-+/// planar @p dstSurface, updating (loc0, loc1) and transporting the full 6x6
-+/// covariance via transportBoundCovarianceStraightLine.
-+inline std::optional<Acts::BoundTrackParameters> transportBoundStateStraightLine(
-+    const Acts::GeometryContext& gctx,
-+    const Acts::BoundTrackParameters& srcParams,
-+    const Acts::Surface& dstSurface) {
-+  if (!srcParams.parameters().allFinite()) {
-+    return std::nullopt;
-+  }
-+
-+  const Acts::Vector3 srcPos = srcParams.position(gctx);
-+  const Acts::Vector3 dir = srcParams.direction();
-+  const double dirNorm = dir.norm();
-+  if (!srcPos.allFinite() || !dir.allFinite() ||
-+      !std::isfinite(dirNorm) || dirNorm <= 0.0) {
-+    return std::nullopt;
-+  }
-+  const Acts::Vector3 dirUnit = dir / dirNorm;
-+
-+  const Acts::Vector3 dstCenter = dstSurface.center(gctx);
-+  const Acts::Vector3 dstNormalRaw = dstSurface.normal(gctx, dstCenter, dirUnit);
-+  const double normalNorm = dstNormalRaw.norm();
-+  if (!dstCenter.allFinite() || !dstNormalRaw.allFinite() ||
-+      !std::isfinite(normalNorm) || normalNorm <= 0.0) {
-+    return std::nullopt;
-+  }
-+  const Acts::Vector3 dstNormal = dstNormalRaw / normalNorm;
-+
-+  const double denom = dirUnit.dot(dstNormal);
-+  if (!std::isfinite(denom) || std::abs(denom) <= kMinPlaneIntersectionCosine) {
-+    return std::nullopt;
-+  }
-+  const double ds = (dstCenter - srcPos).dot(dstNormal) / denom;
-+  const Acts::Vector3 dstPos = srcPos + ds * dirUnit;
-+  if (!std::isfinite(ds) || !dstPos.allFinite()) {
-+    return std::nullopt;
-+  }
-+
-+  const auto dstBoundRes = Acts::detail::transformFreeToBoundParameters(
-+      dstPos, srcParams.time(), dirUnit, srcParams.qOverP(), dstSurface, gctx);
-+  if (!dstBoundRes.ok() || !dstBoundRes->allFinite()) {
-+    return std::nullopt;
-+  }
-+
-+  Acts::BoundVector dstBound = *dstBoundRes;
-+  dstBound[Acts::eBoundPhi] = srcParams.phi();
-+  dstBound[Acts::eBoundTheta] = srcParams.theta();
-+  dstBound[Acts::eBoundQOverP] = srcParams.qOverP();
-+  dstBound[Acts::eBoundTime] = srcParams.time();
-+
-+  std::optional<Acts::BoundSquareMatrix> dstCov = std::nullopt;
-+  if (srcParams.covariance().has_value()) {
-+    Acts::BoundSquareMatrix covOut = Acts::BoundSquareMatrix::Zero();
-+    if (!transportBoundCovarianceStraightLine(
-+            gctx, srcParams.referenceSurface(), dstSurface,
-+            srcParams.parameters(), srcPos, dirUnit, srcParams.qOverP(), ds,
-+            srcParams.covariance().value(), covOut)) {
-+      return std::nullopt;
-+    }
-+    dstCov = covOut;
-+  }
-+
-+  return Acts::BoundTrackParameters(
-+      dstSurface.getSharedPtr(), dstBound, std::move(dstCov),
-+      srcParams.particleHypothesis());
-+}
-+
-+/// Clamp a desired GeoModel beam coordinate (z_F in mm) into the confined
-+/// volume span [minConfined + marginMm, maxConfined - marginMm] along the
-+/// active beam axis R * UnitZ (where R = geomodelToActs.linear()).
++/// Clamp a desired GeoModel beam coordinate z_F into the confined tracking
++/// volume span [minConfined + marginMm, maxConfined - marginMm], while never
++/// clamping downstream of @p maxAllowedBeamCoord (e.g. firstHitZ - 0.1 mm,
++/// preventing a refit start plane from being pushed past hit 0).
 +inline double clampBeamCoordToConfinedGeometry(
 +    const Acts::TrackingGeometry& trackingGeometry,
 +    double desiredBeamCoord,
 +    const Acts::Transform3& geomodelToActs = Acts::Transform3::Identity(),
-+    double marginMm = 0.5) {
++    double marginMm = 0.5,
++    double maxAllowedBeamCoord = std::numeric_limits<double>::infinity()) {
 +  if (!std::isfinite(desiredBeamCoord)) {
 +    return desiredBeamCoord;
 +  }
@@ -298,197 +412,102 @@ index 00000000..c348cb8c
 +      (std::isfinite(marginMm) && marginMm >= 0.0) ? marginMm : 0.0;
 +  const double lo = minConfined + safeMargin;
 +  const double hi = maxConfined - safeMargin;
++
++  if (std::isfinite(maxAllowedBeamCoord)) {
++    if (lo <= maxAllowedBeamCoord) {
++      const double upper = std::min(hi, maxAllowedBeamCoord);
++      return (lo <= upper) ? std::clamp(desiredBeamCoord, lo, upper) : lo;
++    }
++    // Hit sits within marginMm of minConfined: stay strictly inside
++    // (minConfined, maxAllowedBeamCoord] so the start plane stays upstream of hit 0.
++    if (minConfined < maxAllowedBeamCoord) {
++      const double innerLo = 0.5 * (minConfined + maxAllowedBeamCoord);
++      return std::clamp(desiredBeamCoord, innerLo, maxAllowedBeamCoord);
++    }
++  }
++
 +  return (lo <= hi) ? std::clamp(desiredBeamCoord, lo, hi)
 +                    : 0.5 * (minConfined + maxConfined);
 +}
 +
-+}  // namespace FaserActs
-+
-+#endif  // FASERACTSGEOMETRY_FASERACTSTRACKTRANSPORT_H
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
-index ede6a41e..0d5dbae5 100755
---- a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
-+++ b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
-@@ -92,6 +92,13 @@ atlas_add_component(FaserActsKalmanFilter
- )
- 
- # Install files from the package:
-+atlas_add_test( KalmanFitterCovarianceInflation_test
-+    SOURCES test/KalmanFitterCovarianceInflation_test.cxx src/TrackFitterFunction.cxx
-+    INCLUDE_DIRS ${EIGEN_INCLUDE_DIRS} ${BOOST_INCLUDE_DIRS}
-+    LINK_LIBRARIES ActsCore ActsInteropLib FaserActsGeometryLib TrkParameters TrkTrack TrackerPrepRawData TrackerRIO_OnTrack TrackerIdentifier Identifier IdDictParser ${EIGEN_LIBRARIES}
-+    POST_EXEC_SCRIPT nopost.sh
-+)
-+
- # atlas_install_headers(FaserActsKalmanFilter)
- atlas_install_python_modules( python/*.py )
- atlas_install_scripts( test/*.py )
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
-index 55e1d7a9..9d569ded 100644
---- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
-+++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
-@@ -45,8 +45,8 @@ def CKF2AlignmentCfg(flags, **kwargs):
-     sigma_p = 0.1 * p
-     sigma_qop = sigma_p / (p * p)
-     initial_variance_inflation = [100, 100, 100, 100, 1000]
--    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
--    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
-     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
-     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
-     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
-index 66d7eb11..bed7253e 100644
---- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
-+++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
-@@ -52,8 +52,8 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
-     sigma_qop = sigma_p / (p * p)
-     # initial_variance_inflation = [1000, 1000, 100, 100, 10000]
-     initial_variance_inflation = [100, 100, 100, 100, 1000]
--    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
--    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
-     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
-     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
-     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
-index 87101612..70bfd9be 100644
---- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
-+++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
-@@ -48,8 +48,8 @@ def TI12CKF2Cfg(flags, **kwargs):
-     sigma_qop = sigma_p / (p * p)
-     # initial_variance_inflation = [1000, 1000, 100, 100, 10000]
-     initial_variance_inflation = [100, 100, 100, 100, 1000]
--    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc1 * sigma_loc1
--    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc0 = initial_variance_inflation[0] * sigma_loc0 * sigma_loc0
-+    track_seed_tool.covLoc1 = initial_variance_inflation[1] * sigma_loc1 * sigma_loc1
-     track_seed_tool.covPhi = initial_variance_inflation[2] * sigma_phi * sigma_phi
-     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
-     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
-index 27a49d96..9229210a 100644
---- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
-+++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
-@@ -265,7 +265,8 @@ StatusCode CKF2::execute() {
-   }
-   ATH_MSG_DEBUG("There are " << selectedTracks.size() << " selected tracks for this event.");
- 
--  std::map<std::size_t, bool> refitStatus; 
-+  std::map<std::size_t, bool> refitStatus;
-+  const std::size_t minRefitMeasurements = m_kalmanFitterTool1->minMeasurements();
-   for (const auto & track : selectedTracks) {
-     std::optional<Acts::BoundTrackParameters> fittedParams = std::nullopt;
- 
-@@ -279,21 +280,34 @@ StatusCode CKF2::execute() {
-         fittedParams = Acts::BoundTrackParameters(track.referenceSurface().getSharedPtr(), track.parameters(), track.covariance(), Acts::ParticleHypothesis::muon()); 
-       }
-     } else {
--      ATH_MSG_WARNING("No fitted parameters at target position" << targetZposition);
-+      ATH_MSG_WARNING("No fitted parameters at target position " << targetZposition);
-     }
- 
--    std::unique_ptr<Trk::Track> trk = m_createTrkTrackTool->createTrack(gctx, track, fittedParams, m_backwardPropagation);
-     m_numberOfSelectedTracks++;
--    //@todo: make the KF refit configurable 
--    std::unique_ptr<Trk::Track> trk2 = m_kalmanFitterTool1->fit(
--      ctx, gctx, trk.get(), Acts::BoundVector::Zero(), m_isMC);
--    if (trk2 != nullptr) {
--      outputTracks->push_back(std::move(trk2));
-+    std::unique_ptr<Trk::Track> refitTrack = nullptr;
-+    if (track.nMeasurements() >= minRefitMeasurements) {
-+      refitTrack = m_kalmanFitterTool1->fit(
-+          ctx, gctx, track, fittedParams, m_backwardPropagation, m_isMC);
-+      if (refitTrack == nullptr) {
-+        ATH_MSG_WARNING("Re-fit failed for selected track " << track.index()
-+                        << "; falling back to CKF track.");
-+      }
-+    } else {
-+      ATH_MSG_DEBUG("Skipping re-fit for selected track " << track.index()
-+                    << " with " << track.nMeasurements() << " < "
-+                    << minRefitMeasurements << " measurements; keeping CKF track.");
-+    }
-+
-+    if (refitTrack != nullptr) {
-+      outputTracks->push_back(std::move(refitTrack));
-       refitStatus[track.index()] = true;
-     } else {
--      outputTracks->push_back(std::move(trk));
-+      std::unique_ptr<Trk::Track> trk = m_createTrkTrackTool->createTrack(
-+          gctx, track, fittedParams, m_backwardPropagation);
-+      if (trk != nullptr) {
-+        outputTracks->push_back(std::move(trk));
-+      }
-       refitStatus[track.index()] = false;
--      ATH_MSG_WARNING("Re-Fit either not performed or failed.");
-     }
-   }
- 
-diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
-new file mode 100644
-index 00000000..7cc09618
---- /dev/null
-+++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h
-@@ -0,0 +1,47 @@
-+// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
-+#ifndef FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
-+#define FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
-+
-+#include "Acts/Definitions/TrackParametrization.hpp"
-+#include "Acts/Definitions/Units.hpp"
-+
-+#include <cmath>
-+
-+namespace FaserActsKalman {
-+
-+/// Convert an Athena 5x5 bound covariance (q/p in MeV^-1) to an ACTS 6x6
-+/// BoundSquareMatrix (q/p in GeV^-1, time variance = 1.0).
-+/// Returns Identity() when @p atlasCov is nullptr.
-+inline Acts::BoundSquareMatrix convertAtlas5x5ToActsBoundCovariance(
-+    const Eigen::Matrix<double, 5, 5>* atlasCov) noexcept {
-+  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
-+  if (atlasCov == nullptr) {
-+    return cov;
++/// Transport bound track parameters (and optional 6x6 covariance) to
++/// @p targetSurface using an ACTS vacuum B-field propagator.
++template <typename PropagatorT>
++inline std::optional<Acts::BoundTrackParameters>
++transportBoundStateWithPropagator(const PropagatorT& propagator,
++                                  const Acts::GeometryContext& gctx,
++                                  const Acts::MagneticFieldContext& mfContext,
++                                  const Acts::BoundTrackParameters& srcParams,
++                                  const Acts::Surface& targetSurface) {
++  if (!srcParams.parameters().allFinite() ||
++      (srcParams.covariance().has_value() &&
++       !srcParams.covariance()->allFinite())) {
++    return std::nullopt;
 +  }
-+  cov.topLeftCorner<5, 5>() = *atlasCov;
-+  constexpr int kQOverP = static_cast<int>(Acts::eBoundQOverP);
-+  for (int i = 0; i < 5; ++i) {
-+    cov(i, kQOverP) /= Acts::UnitConstants::MeV;
-+  }
-+  for (int i = 0; i < 5; ++i) {
-+    cov(kQOverP, i) /= Acts::UnitConstants::MeV;
-+  }
-+  return cov;
-+}
 +
-+/// Uniformly inflate a full 6x6 ACTS bound covariance matrix by a positive
-+/// finite scalar, preserving symmetry, positive definiteness, and all
-+/// off-diagonal correlation coefficients rho_ij.
-+/// Returns false without modifying @p cov when @p scale is non-finite or <= 0.
-+inline bool scaleSeedCovariance(Acts::BoundSquareMatrix& cov,
-+                                double scale) noexcept {
-+  if (!(std::isfinite(scale) && scale > 0.0)) {
-+    return false;
++  const Acts::Vector3 srcPos = srcParams.position(gctx);
++  const Acts::Vector3 dir = srcParams.direction();
++  const double dirNorm = dir.norm();
++  const double qOverP = srcParams.qOverP();
++  if (!srcPos.allFinite() || !dir.allFinite() ||
++      !std::isfinite(dirNorm) || dirNorm <= 0.0 ||
++      !std::isfinite(qOverP) || qOverP == 0.0) {
++    return std::nullopt;
 +  }
-+  cov *= scale;
-+  return true;
++
++  const Acts::Vector3 dirUnit = dir / dirNorm;
++  const Acts::Vector3 dstCenter = targetSurface.center(gctx);
++  const Acts::Vector3 dstNormal =
++      targetSurface.normal(gctx, dstCenter, dirUnit).normalized();
++  const double denom = dirUnit.dot(dstNormal);
++  if (!dstCenter.allFinite() || !dstNormal.allFinite() ||
++      !std::isfinite(denom) ||
++      std::abs(denom) <= FaserActs::kMinPlaneProjectionCosine) {
++    return std::nullopt;
++  }
++
++  const double ds = (dstCenter - srcPos).dot(dstNormal) / denom;
++  if (!std::isfinite(ds)) {
++    return std::nullopt;
++  }
++
++  if (std::abs(ds) <= 1e-9 &&
++      srcParams.referenceSurface().transform(gctx).isApprox(
++          targetSurface.transform(gctx), 1e-9)) {
++    return srcParams;
++  }
++
++  Acts::PropagatorOptions<> propOptions(gctx, mfContext);
++  propOptions.direction =
++      (ds >= 0.0) ? Acts::Direction::Forward : Acts::Direction::Backward;
++  propOptions.maxSteps = 10000;
++  propOptions.pathLimit =
++      std::max(5.0 * std::abs(ds), 10.0 * Acts::UnitConstants::m);
++
++  auto propRes = propagator.propagate(srcParams, targetSurface, propOptions);
++  if (!propRes.ok() || !propRes.value().endParameters.has_value()) {
++    return std::nullopt;
++  }
++
++  const auto& endParams = propRes.value().endParameters.value();
++  if (!endParams.parameters().allFinite() ||
++      (endParams.covariance().has_value() &&
++       !endParams.covariance()->allFinite())) {
++    return std::nullopt;
++  }
++  return endParams;
 +}
 +
 +}  // namespace FaserActsKalman
 +
 +#endif  // FASERACTSKALMANFILTER_KALMANFITTERHELPERS_H
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
-index b30f7156..9e6e1d57 100644
+index 43c3054d..ef5988bb 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
-@@ -1,17 +1,54 @@
- #include "KalmanFitterTool.h"
- 
- #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
-+#include "FaserActsGeometry/FaserActsTrackTransport.h"
+@@ -5,17 +5,31 @@
  #include "ActsInterop/IndexSourceLink.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
  
 +#include "Acts/Definitions/Units.hpp"
  #include "Acts/Propagator/EigenStepper.hpp"
@@ -497,7 +516,7 @@ index b30f7156..9e6e1d57 100644
 +#include "Acts/Surfaces/PlaneSurface.hpp"
  #include "Acts/TrackFitting/GainMatrixSmoother.hpp"
  #include "Acts/TrackFitting/GainMatrixUpdater.hpp"
-+#include "Acts/Utilities/Helpers.hpp"
+ #include "Acts/Utilities/Helpers.hpp"
  #include "TrackerIdentifier/FaserSCT_ID.h"
 -
  #include "TrackerRIO_OnTrack/FaserSCT_ClusterOnTrack.h"
@@ -509,37 +528,66 @@ index b30f7156..9e6e1d57 100644
 +#include <cmath>
 +#include <limits>
 +
-+namespace {
+ namespace {
 +
-+constexpr double kLocalStraightLineTransportThresholdMm =
-+    50.0 * Acts::UnitConstants::mm;
 +constexpr double kConfinedGeometryClampMarginMm = 0.5;
++constexpr double kMinUpstreamHitClearanceMm = 0.1;
 +constexpr double kDefaultUpstreamShiftMm = 10.0 * Acts::UnitConstants::mm;
 +constexpr double kStripMeasurementVariance = 0.08 * 0.08 / 12.0;
 +
-+// Reconstruct the Athena Trk::CurvilinearParameters plane (CurvilinearUVT.icc).
-+std::shared_ptr<const Acts::Surface> makeAthenaCurvilinearPlaneSurface(
-+    const Acts::Vector3& posFaser, const Acts::Vector3& dirFaser) {
-+  const Acts::Vector3 tF = dirFaser.normalized();
-+  const Acts::Vector3 ref = (std::abs(tF.z()) < 0.99)
-+                                ? Acts::Vector3::UnitZ()
-+                                : Acts::Vector3::UnitX();
-+  const Acts::Vector3 uF = (-(tF.cross(ref))).normalized();
-+  const Acts::Vector3 vF = tF.cross(uF).normalized();
-+  Acts::RotationMatrix3 rot = Acts::RotationMatrix3::Identity();
-+  rot.col(0) = uF;
-+  rot.col(1) = vF;
-+  rot.col(2) = tF;
-+  return Acts::Surface::makeShared<Acts::PlaneSurface>(
-+      Acts::Translation3(posFaser) * rot);
+ FaserActsGeometryContext resolveGeometryContext(
+     const Acts::GeometryContext& gctx,
+     const IFaserActsTrackingGeometryTool& trackingGeometryTool) {
+@@ -29,6 +43,39 @@ FaserActsGeometryContext resolveGeometryContext(
+   }
+   return trackingGeometryTool.getNominalGeometryContext();
+ }
++
++std::shared_ptr<const Acts::PlaneSurface> makeTargetPlane(
++    const FaserActsGeometryContext& fgctx, double origin) {
++  return fgctx.geometryRotation
++             ? FaserActs::makeTargetPlaneSurface(origin, fgctx.transformation())
++             : Acts::Surface::makeShared<Acts::PlaneSurface>(
++                   Acts::Vector3{0.0, 0.0, origin},
++                   Acts::Vector3{0.0, 0.0, -1.0});
 +}
 +
-+}  // namespace
++double minClusterGeoModelZ(const std::vector<IndexSourceLink>& sourceLinks) {
++  double minZ = std::numeric_limits<double>::infinity();
++  for (const auto& sl : sourceLinks) {
++    if (const Tracker::FaserSCT_Cluster* cluster = sl.hit();
++        cluster != nullptr) {
++      const double z = cluster->globalPosition().z();
++      if (std::isfinite(z)) {
++        minZ = std::min(minZ, z);
++      }
++    }
++  }
++  return minZ;
++}
 +
++double maxAllowedStartZ(const std::vector<IndexSourceLink>& sourceLinks,
++                        double desiredOrigin) {
++  const double minHitZ = minClusterGeoModelZ(sourceLinks);
++  if (std::isfinite(minHitZ) && desiredOrigin < minHitZ) {
++    return minHitZ - kMinUpstreamHitClearanceMm;
++  }
++  return std::numeric_limits<double>::infinity();
++}
++
+ }  // namespace
  
- KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& name, const IInterface* parent) :
-     AthAlgTool(type, name, parent) {}
-@@ -21,7 +58,7 @@ StatusCode KalmanFitterTool::initialize() {
+ 
+@@ -37,10 +84,16 @@ KalmanFitterTool::KalmanFitterTool(const std::string& type, const std::string& n
+ 
+ 
+ StatusCode KalmanFitterTool::initialize() {
++  if (m_refitTransportMode.value() < 0 || m_refitTransportMode.value() > 2) {
++    ATH_MSG_FATAL("Invalid RefitTransportMode=" << m_refitTransportMode.value()
++                  << " (expected 0, 1, or 2)");
++    return StatusCode::FAILURE;
++  }
++
    ATH_CHECK(m_fieldCondObjInputKey.initialize());
    ATH_CHECK(m_trackingGeometryTool.retrieve());
    ATH_CHECK(m_createTrkTrackTool.retrieve());
@@ -548,10 +596,14 @@ index b30f7156..9e6e1d57 100644
    if (m_statesWriter && !m_noDiagnostics) ATH_CHECK(m_trajectoryStatesWriterTool.retrieve());
    if (m_summaryWriter && !m_noDiagnostics) ATH_CHECK(m_trajectorySummaryWriterTool.retrieve());
    if (m_actsLogging == "VERBOSE" && !m_noDiagnostics) {
-@@ -32,9 +69,22 @@ StatusCode KalmanFitterTool::initialize() {
+@@ -50,47 +103,143 @@ StatusCode KalmanFitterTool::initialize() {
+   } else {
      m_logger = Acts::getDefaultLogger("KalmanFitter", Acts::Logging::INFO);
    }
-   auto magneticField = std::make_shared<FASERMagneticFieldWrapper>();
++
+   const auto& fgctx = m_trackingGeometryTool->getNominalGeometryContext();
+   auto magneticField = std::make_shared<FASERMagneticFieldWrapper>(fgctx);
+-  //auto magneticField = std::make_shared<FASERMagneticFieldWrapper>();
 -  double reverseFilteringMomThreshold = 0.1; //@todo: needs to be validated
 -  //@todo: the multiple scattering and energy loss are originallly turned off 
 -  m_fit = makeTrackFitterFunction(m_trackingGeometryTool->trackingGeometry(), magneticField, true, true, reverseFilteringMomThreshold, Acts::FreeToBoundCorrection(false), *m_logger); 
@@ -574,7 +626,13 @@ index b30f7156..9e6e1d57 100644
    return StatusCode::SUCCESS;
  }
  
-@@ -43,28 +93,152 @@ StatusCode KalmanFitterTool::finalize() {
+ 
+ StatusCode KalmanFitterTool::finalize() {
++  if (m_usePreUpdateInnovationChi2) {
++    ATH_MSG_INFO("Pre-update innovation chi2 rejected "
++                 << m_preUpdateOutliersRejected.load(std::memory_order_relaxed)
++                 << " states.");
++  }
    return StatusCode::SUCCESS;
  }
  
@@ -589,7 +647,7 @@ index b30f7156..9e6e1d57 100644
      ATH_MSG_DEBUG("Input track has no or too little measurements and cannot be fitted");
      goodTrack = false;
    }
--
+ 
 -  if (!inputTrack->trackParameters() || inputTrack->trackParameters()->empty()) {
 +  if (!inputTrack->trackParameters() || inputTrack->trackParameters()->empty() ||
 +      inputTrack->trackParameters()->front() == nullptr) {
@@ -600,39 +658,18 @@ index b30f7156..9e6e1d57 100644
  }
  
 +
-+std::shared_ptr<const Acts::Surface>
-+KalmanFitterTool::clampAndMakeTargetPlane(double desiredOrigin) const {
-+  const double origin = FaserActs::clampBeamCoordToConfinedGeometry(
-+      *m_trackingGeometryTool->trackingGeometry(), desiredOrigin,
-+      Acts::Transform3::Identity(), kConfinedGeometryClampMarginMm);
-+  return Acts::Surface::makeShared<Acts::PlaneSurface>(
-+      Acts::Vector3{0.0, 0.0, origin}, Acts::Vector3{0.0, 0.0, -1.0});
-+}
-+
-+
-+std::optional<Acts::BoundTrackParameters>
-+KalmanFitterTool::inflateAndBuildParameters(
-+    const std::shared_ptr<const Acts::Surface>& targetSurface,
-+    const Acts::BoundVector& params,
-+    const std::optional<Acts::BoundSquareMatrix>& transportedCov,
-+    const Acts::ParticleHypothesis& hypothesis) const {
-+  if (!params.allFinite()) {
-+    return std::nullopt;
-+  }
-+  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
-+  if (transportedCov.has_value()) {
-+    cov = 0.5 * (*transportedCov + transportedCov->transpose());
-+  }
-+  const double covScale = m_seedCovarianceScale.value();
-+  if (!FaserActsKalman::scaleSeedCovariance(cov, covScale)) {
-+    ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
-+                    << covScale << "; keeping unscaled covariance.");
-+  }
-+  if (!cov.allFinite()) {
-+    ATH_MSG_WARNING("Scaled seed covariance is non-finite");
-+    return std::nullopt;
-+  }
-+  return Acts::BoundTrackParameters(targetSurface, params, cov, hypothesis);
++std::pair<double, std::shared_ptr<const Acts::PlaneSurface>>
++KalmanFitterTool::clampAndMakeTargetPlane(const Acts::GeometryContext& gctx,
++                                          double desiredOrigin,
++                                          double maxAllowedBeamCoord) const {
++  const FaserActsGeometryContext fgctx =
++      resolveGeometryContext(gctx, *m_trackingGeometryTool);
++  const double clampedOrigin =
++      FaserActsKalman::clampBeamCoordToConfinedGeometry(
++          *m_trackingGeometryTool->trackingGeometry(), desiredOrigin,
++          fgctx.transformation(), kConfinedGeometryClampMarginMm,
++          maxAllowedBeamCoord);
++  return {clampedOrigin, makeTargetPlane(fgctx, clampedOrigin)};
 +}
 +
 +
@@ -642,71 +679,48 @@ index b30f7156..9e6e1d57 100644
 +    const Acts::MagneticFieldContext& mfContext,
 +    const Acts::BoundTrackParameters& srcParams,
 +    const Acts::Surface& targetSurface) const {
-+  if (!srcParams.parameters().allFinite() ||
-+      (srcParams.covariance().has_value() && !srcParams.covariance()->allFinite())) {
-+    ATH_MSG_WARNING("Refusing to transport non-finite source parameters or covariance");
-+    return std::nullopt;
++  auto transported = FaserActsKalman::transportBoundStateWithPropagator(
++      *m_transportPropagator, gctx, mfContext, srcParams, targetSurface);
++  if (!transported.has_value()) {
++    ATH_MSG_WARNING("Propagator transport to target plane failed");
 +  }
++  return transported;
++}
 +
-+  const Acts::Vector3 srcPos = srcParams.position(gctx);
-+  const Acts::Vector3 dir = srcParams.direction();
-+  const double dirNorm = dir.norm();
-+  const double qOverP = srcParams.qOverP();
-+  if (!srcPos.allFinite() || !dir.allFinite() ||
-+      !std::isfinite(dirNorm) || dirNorm <= 0.0 ||
-+      !std::isfinite(qOverP) || qOverP == 0.0) {
-+    ATH_MSG_WARNING("Source track state has invalid position/direction/qOverP");
-+    return std::nullopt;
-+  }
-+  const Acts::Vector3 dirUnit = dir / dirNorm;
-+  const Acts::Vector3 dstCenter = targetSurface.center(gctx);
-+  const Acts::Vector3 dstNormal =
-+      targetSurface.normal(gctx, dstCenter, dirUnit).normalized();
-+  const double denom = dirUnit.dot(dstNormal);
-+  if (!dstCenter.allFinite() || !dstNormal.allFinite() ||
-+      !std::isfinite(denom) ||
-+      std::abs(denom) <= FaserActs::kMinPlaneIntersectionCosine) {
-+    ATH_MSG_WARNING("Track direction is parallel to target transport plane");
-+    return std::nullopt;
-+  }
 +
-+  const double ds = (dstCenter - srcPos).dot(dstNormal) / denom;
-+  if (!std::isfinite(ds)) {
++std::optional<Acts::BoundTrackParameters>
++KalmanFitterTool::inflateAndBuildParameters(
++    const std::shared_ptr<const Acts::Surface>& targetSurface,
++    const Acts::BoundVector& params,
++    const std::optional<Acts::BoundSquareMatrix>& transportedCov,
++    const Acts::ParticleHypothesis& hypothesis,
++    bool applyLegacyFitExtraFactor) const {
++  if (!params.allFinite()) {
 +    return std::nullopt;
 +  }
-+
-+  if (std::abs(ds) <= kLocalStraightLineTransportThresholdMm) {
-+    auto transported = FaserActs::transportBoundStateStraightLine(
-+        gctx, srcParams, targetSurface);
-+    if (!transported.has_value()) {
-+      ATH_MSG_WARNING("Straight-line transport to target plane failed (ds="
-+                      << ds << " mm)");
++  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
++  if (transportedCov.has_value()) {
++    cov = 0.5 * (*transportedCov + transportedCov->transpose());
++  }
++  if (m_fullMatrixSeedInflation) {
++    const double covScale = m_seedCovarianceScale.value();
++    if (!FaserActsKalman::scaleSeedCovariance(cov, covScale)) {
++      ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
++                      << covScale << "; keeping unscaled covariance.");
 +    }
-+    return transported;
++  } else {
++    for (int i = 0; i < 6; ++i) {
++      cov(i, i) = m_seedCovarianceScale * cov(i, i);
++    }
++    if (applyLegacyFitExtraFactor) {
++      cov *= 10.0;
++    }
 +  }
-+
-+  Acts::PropagatorOptions<> propOptions(gctx, mfContext);
-+  propOptions.direction =
-+      (ds >= 0.0) ? Acts::Direction::Forward : Acts::Direction::Backward;
-+  propOptions.maxSteps = 10000;
-+  propOptions.pathLimit =
-+      std::max(5.0 * std::abs(ds), 10.0 * Acts::UnitConstants::m);
-+
-+  auto propRes = m_transportPropagator->propagate(
-+      srcParams, targetSurface, propOptions);
-+  if (!propRes.ok() || !propRes.value().endParameters.has_value()) {
-+    ATH_MSG_WARNING("Magnetic-field transport to target plane failed (|ds|="
-+                    << std::abs(ds) << " mm)");
++  if (!cov.allFinite()) {
++    ATH_MSG_WARNING("Scaled seed covariance is non-finite");
 +    return std::nullopt;
 +  }
-+
-+  const auto& endParams = propRes.value().endParameters.value();
-+  if (!endParams.parameters().allFinite() ||
-+      (endParams.covariance().has_value() && !endParams.covariance()->allFinite())) {
-+    ATH_MSG_WARNING("Magnetic-field transport produced non-finite parameters or covariance");
-+    return std::nullopt;
-+  }
-+  return endParams;
++  return Acts::BoundTrackParameters(targetSurface, params, cov, hypothesis);
 +}
 +
 +
@@ -716,16 +730,13 @@ index b30f7156..9e6e1d57 100644
 -                      const std::vector<Measurement>& measurements,
 -                      const Acts::BoundTrackParameters& trackParameters,
 -                      double origin, double cluster_z, bool removeIFTClusters) const {
--  auto pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
--      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
 +KalmanFitterTool::getUnbiasedResidualImpl(
 +    const EventContext &ctx, const Acts::GeometryContext &gctx,
 +    const std::vector<IndexSourceLink>& sourceLinks,
 +    const std::vector<Measurement>& measurements,
 +    const Acts::BoundTrackParameters& trackParameters,
-+    const std::shared_ptr<const Acts::Surface>& targetSurface,
-+    double cluster_z,
-+    bool removeIFTClusters, bool excludeClusterByZ) const {
++    const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
++    double cluster_z, bool removeIFTClusters, bool excludeClusterByZ) const {
 +  std::vector<TSOS4Residual> resi {};
 +  if (!trackParameters.parameters().allFinite() ||
 +      (trackParameters.covariance().has_value() &&
@@ -733,10 +744,18 @@ index b30f7156..9e6e1d57 100644
 +    ATH_MSG_WARNING("Skipping unbiased residual fit with non-finite initial parameters");
 +    return resi;
 +  }
++
+   const FaserActsGeometryContext fgctx = resolveGeometryContext(gctx, *m_trackingGeometryTool);
+   const Acts::Transform3 trafo = fgctx.transformation();
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface =
+-      fgctx.geometryRotation
+-          ? FaserActs::makeTargetPlaneSurface(origin, trafo)
+-          : Acts::Surface::makeShared<Acts::PlaneSurface>(
+-                Acts::Vector3{0, 0, origin}, Acts::Vector3{0, 0, -1});
  
    Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
    Acts::CalibrationContext calibContext = Acts::CalibrationContext();
-@@ -79,217 +253,328 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
+@@ -105,223 +254,430 @@ KalmanFitterTool::getUnbiasedResidualImpl(const EventContext &ctx, const Acts::G
    auto actsTrackStateContainer = std::make_shared<Acts::VectorMultiTrajectory>();
    FaserActsTrackContainer tracks(actsTrackContainer, actsTrackStateContainer);
  
@@ -756,21 +775,27 @@ index b30f7156..9e6e1d57 100644
  
    ATH_MSG_DEBUG("Invoke fitter");
 -  FaserActsOutlierFinder faserActsOutlierFinder{0};
--  faserActsOutlierFinder.cluster_z = cluster_z;
 +  FaserActsOutlierFinder faserActsOutlierFinder{};
-+  faserActsOutlierFinder.StateChiSquaredPerNumberDoFCut = 10000.;
+   faserActsOutlierFinder.cluster_z = cluster_z;
    faserActsOutlierFinder.removeIFTClusters = removeIFTClusters;
 -  faserActsOutlierFinder.StateChiSquaredPerNumberDoFCut=10000.;
 - 
 -  auto result = (*m_fit)(actsSls, trackParameters, options, MeasurementCalibratorAdapter(MeasurementCalibrator(), measurements), faserActsOutlierFinder, tracks);
-+  faserActsOutlierFinder.excludeClusterByZ = excludeClusterByZ;
-+  faserActsOutlierFinder.cluster_z = cluster_z;
++  faserActsOutlierFinder.excludeClusterByZ =
++      m_useStationIdForIFT ? excludeClusterByZ : false;
++  faserActsOutlierFinder.useStationIdForIFT = m_useStationIdForIFT;
++  faserActsOutlierFinder.usePreUpdateInnovationChi2 = m_usePreUpdateInnovationChi2;
 +  faserActsOutlierFinder.idHelper = m_idHelper;
++  // B1-6: disable chi2 innovation rejection during unbiased residual evaluation so
++  // unrelated stations are never flagged as OutlierFlag and mixed into resi.
++  faserActsOutlierFinder.StateChiSquaredPerNumberDoFCut =
++      (m_useStationIdForIFT || m_usePreUpdateInnovationChi2)
++          ? std::numeric_limits<double>::infinity()
++          : 10000.;
 +
-+  const MeasurementCalibrator measurementCalibrator{};
-+  MeasurementCalibratorAdapter calibrator(measurementCalibrator, measurements);
 +  auto result = (*m_fit)(
-+      actsSls, trackParameters, options, calibrator,
++      actsSls, trackParameters, options,
++      MeasurementCalibratorAdapter(MeasurementCalibrator(), measurements),
 +      faserActsOutlierFinder, tracks);
  
 -  std::vector<TSOS4Residual> resi {};
@@ -784,11 +809,11 @@ index b30f7156..9e6e1d57 100644
 -      //ATH_MSG_DEBUG("  momentum: " << params.momentum().transpose());
 -      //ATH_MSG_DEBUG("  charge:   " << params.charge());
        for (const auto& state : track.trackStatesReversed()) {
--        auto flag = state.typeFlags();
+         auto flag = state.typeFlags();
 -        //@todo: this only check outlier state?	
 -        if (not flag.test(Acts::TrackStateFlag::OutlierFlag))
 -	{
-+        if (!state.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) {
++        if (!flag.test(Acts::TrackStateFlag::OutlierFlag)) {
            continue;
 -	}
 -
@@ -803,6 +828,7 @@ index b30f7156..9e6e1d57 100644
 -	  auto residual = state.effectiveCalibrated() - H * state.smoothed();
 -          IndexSourceLink sl = state.getUncalibratedSourceLink().template get<IndexSourceLink>();
 +        }
++
 +        if (state.hasUncalibratedSourceLink() && state.hasSmoothed() &&
 +            state.hasCalibrated() && state.hasProjector()) {
 +          IndexSourceLink sl =
@@ -811,11 +837,19 @@ index b30f7156..9e6e1d57 100644
 -	  // const auto& surface = state.referenceSurface();
 -	  Acts::BoundVector meas = state.projector().transpose() * state.effectiveCalibrated();
 -	  Acts::Vector2 local(meas[Acts::eBoundLoc0], meas[Acts::eBoundLoc1]);
--	  // const Acts::Vector3 dir = Acts::makeDirectionUnitFromPhiTheta(meas[Acts::eBoundPhi], meas[Acts::eBoundTheta]);
--	  resi.push_back({local.x(),local.y(),parameter.position(gctx).x(), parameter.position(gctx).y(), parameter.position(gctx).z(), cluster,residual(Acts::eBoundLoc0),parameter});
--	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0)<<" "<<parameter.position(gctx).x()<<" "<<parameter.position(gctx).y()<<" "<<parameter.position(gctx).z());
+-	  const Acts::Vector3 fitPosFaser =
+-	      fgctx.geometryRotation ? (trafo.inverse() * parameter.position(gctx))
+-	                             : parameter.position(gctx);
+-	  resi.push_back({local.x(), local.y(), fitPosFaser.x(), fitPosFaser.y(), fitPosFaser.z(), cluster, residual(Acts::eBoundLoc0), parameter});
+-	  ATH_MSG_DEBUG("  residual/global position:   " << residual(Acts::eBoundLoc0) << " " << fitPosFaser.x() << " " << fitPosFaser.y() << " " << fitPosFaser.z());
 -	}
 +          if (cluster == nullptr) {
++            continue;
++          }
++          // B1-6: additionally filter returned OutlierFlag states against the
++          // explicit exclusion predicate (station == 0 or |z - cluster_z| < tol).
++          if ((m_useStationIdForIFT || m_usePreUpdateInnovationChi2) &&
++              !faserActsOutlierFinder.isExplicitlyExcludedCluster(cluster)) {
 +            continue;
 +          }
 +          Acts::BoundTrackParameters parameter(
@@ -826,13 +860,15 @@ index b30f7156..9e6e1d57 100644
 +          auto residual = state.effectiveCalibrated() - H * state.smoothed();
 +          Acts::BoundVector meas = H.transpose() * state.effectiveCalibrated();
 +          Acts::Vector2 local(meas[Acts::eBoundLoc0], meas[Acts::eBoundLoc1]);
-+          const Acts::Vector3 fitPos = parameter.position(gctx);
-+          resi.push_back({local.x(), local.y(), fitPos.x(), fitPos.y(),
-+                          fitPos.z(), cluster, residual(Acts::eBoundLoc0),
++          const Acts::Vector3 fitPosFaser =
++              fgctx.geometryRotation ? (trafo.inverse() * parameter.position(gctx))
++                                     : parameter.position(gctx);
++          resi.push_back({local.x(), local.y(), fitPosFaser.x(), fitPosFaser.y(),
++                          fitPosFaser.z(), cluster, residual(Acts::eBoundLoc0),
 +                          parameter});
 +          ATH_MSG_DEBUG("  residual/global position:   "
-+                        << residual(Acts::eBoundLoc0) << " " << fitPos.x()
-+                        << " " << fitPos.y() << " " << fitPos.z());
++                        << residual(Acts::eBoundLoc0) << " " << fitPosFaser.x()
++                        << " " << fitPosFaser.y() << " " << fitPosFaser.z());
 +        }
        }
      } else {
@@ -845,7 +881,7 @@ index b30f7156..9e6e1d57 100644
  
 -//get the unbiased residual for the cluster at Z =  clusz
 -//output is a vector of the outliers
-+// Get unbiased residual for clusters at Z = clusz (returned as outliers).
++// Get the unbiased residual for the cluster at Z = clusz (returned as outliers).
  std::vector<TSOS4Residual>
  KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::GeometryContext &gctx,
                        Trk::Track* inputTrack, double clusz, const Acts::BoundVector& inputVector,
@@ -855,26 +891,39 @@ index b30f7156..9e6e1d57 100644
 -    return resi;
 +    return {};
    }
--
-+  auto pSurface = clampAndMakeTargetPlane(origin);
-+  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+ 
    auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
--  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
+-  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
 -  return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, clusz, false);
--
-+  auto trackParameters = getParametersFromTrack(
-+      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector, pSurface);
++  if (m_refitTransportMode.value() == 0) {
++    const FaserActsGeometryContext fgctx =
++        resolveGeometryContext(gctx, *m_trackingGeometryTool);
++    auto pSurface = makeTargetPlane(fgctx, origin);
++    auto trackParameters = getParametersFromTrack(
++        gctx, inputTrack->trackParameters()->front(), inputVector, origin);
++    return getUnbiasedResidualImpl(
++        ctx, gctx, sourceLinks, measurements, trackParameters, pSurface,
++        clusz, /*removeIFTClusters=*/false, /*excludeClusterByZ=*/true);
++  }
+ 
++  const double maxAllowedZ = maxAllowedStartZ(sourceLinks, origin);
++  auto [clampedOrigin, pSurface] =
++      clampAndMakeTargetPlane(gctx, origin, maxAllowedZ);
++  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
++  auto trackParameters = getParametersFromTrackTransport(
++      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
++      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false);
 +  if (!trackParameters.has_value()) {
 +    return {};
 +  }
 +  return getUnbiasedResidualImpl(
-+      ctx, gctx, sourceLinks, measurements, *trackParameters,
-+      pSurface, clusz, /*removeIFTClusters=*/false, /*excludeClusterByZ=*/true);
++      ctx, gctx, sourceLinks, measurements, *trackParameters, pSurface,
++      clusz, /*removeIFTClusters=*/false, /*excludeClusterByZ=*/true);
  }
  
 -//get the unbiased residual for IFT, i.e. remove whole IFT in the track fitting
 -//output is a vector of the outliers
-+// Get unbiased residual for IFT by excluding all station == 0 clusters.
++// Get the unbiased residual for IFT, i.e. remove whole IFT in the track fitting.
  std::vector<TSOS4Residual>
  KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::GeometryContext &gctx,
 -                      Trk::Track* inputTrack,  const Acts::BoundVector& /*inputVector*/,
@@ -887,20 +936,27 @@ index b30f7156..9e6e1d57 100644
 -    return resi;
 +    return {};
    }
--
+ 
 -  auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack/*, wafer_id*/, clusters);
 -  return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, ini_Param, origin, -1000000., true);
-+  auto pSurface = clampAndMakeTargetPlane(origin);
 +  auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack, clusters);
++  std::shared_ptr<const Acts::PlaneSurface> pSurface;
++  if (m_refitTransportMode.value() == 0) {
++    const FaserActsGeometryContext fgctx =
++        resolveGeometryContext(gctx, *m_trackingGeometryTool);
++    pSurface = makeTargetPlane(fgctx, origin);
++  } else {
++    const double maxAllowedZ = maxAllowedStartZ(sourceLinks, origin);
++    pSurface = clampAndMakeTargetPlane(gctx, origin, maxAllowedZ).second;
++  }
 +  return getUnbiasedResidualImpl(
-+      ctx, gctx, sourceLinks, measurements, ini_Param,
-+      pSurface, std::numeric_limits<double>::quiet_NaN(),
-+      /*removeIFTClusters=*/true, /*excludeClusterByZ=*/false);
++      ctx, gctx, sourceLinks, measurements, ini_Param, pSurface,
++      -1000000., /*removeIFTClusters=*/true, /*excludeClusterByZ=*/false);
  }
  
 -//get the unbiased residual for IFT, i.e. remove whole IFT in the track fitting
 -//output is a vector of the outliers
-+// Get unbiased residual for IFT by excluding all station == 0 clusters.
++// Get the unbiased residual for IFT, i.e. remove whole IFT in the track fitting.
  std::vector<TSOS4Residual>
  KalmanFitterTool::getUnbiasedResidual(const EventContext &ctx, const Acts::GeometryContext &gctx,
 -                      Trk::Track* inputTrack,  const Acts::BoundVector& inputVector,
@@ -911,21 +967,34 @@ index b30f7156..9e6e1d57 100644
 -    return resi;
 +    return {};
    }
--
-+  auto pSurface = clampAndMakeTargetPlane(origin);
-+  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
+ 
    auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
--  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
+-  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
 -  return getUnbiasedResidualImpl(ctx, gctx, sourceLinks, measurements, trackParameters, origin, -1000000., true);
-+  auto trackParameters = getParametersFromTrack(
-+      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector, pSurface);
++  if (m_refitTransportMode.value() == 0) {
++    const FaserActsGeometryContext fgctx =
++        resolveGeometryContext(gctx, *m_trackingGeometryTool);
++    auto pSurface = makeTargetPlane(fgctx, origin);
++    auto trackParameters = getParametersFromTrack(
++        gctx, inputTrack->trackParameters()->front(), inputVector, origin);
++    return getUnbiasedResidualImpl(
++        ctx, gctx, sourceLinks, measurements, trackParameters, pSurface,
++        -1000000., /*removeIFTClusters=*/true, /*excludeClusterByZ=*/false);
++  }
++
++  const double maxAllowedZ = maxAllowedStartZ(sourceLinks, origin);
++  auto [clampedOrigin, pSurface] =
++      clampAndMakeTargetPlane(gctx, origin, maxAllowedZ);
++  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
++  auto trackParameters = getParametersFromTrackTransport(
++      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
++      origin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/false);
 +  if (!trackParameters.has_value()) {
 +    return {};
 +  }
 +  return getUnbiasedResidualImpl(
-+      ctx, gctx, sourceLinks, measurements, *trackParameters,
-+      pSurface, std::numeric_limits<double>::quiet_NaN(),
-+      /*removeIFTClusters=*/true, /*excludeClusterByZ=*/false);
++      ctx, gctx, sourceLinks, measurements, *trackParameters, pSurface,
++      -1000000., /*removeIFTClusters=*/true, /*excludeClusterByZ=*/false);
  }
  
 -std::unique_ptr<Trk::Track>
@@ -943,9 +1012,9 @@ index b30f7156..9e6e1d57 100644
 +    const std::vector<IndexSourceLink>& sourceLinks,
 +    const std::vector<Measurement>& measurements,
 +    const Acts::BoundTrackParameters& initialParameters,
-+    const std::shared_ptr<const Acts::Surface>& targetSurface,
++    const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
 +    bool isMC) const {
-+  if (sourceLinks.size() < m_minMeasurements) {
++  if (m_refitTransportMode.value() > 0 && sourceLinks.size() < m_minMeasurements) {
 +    ATH_MSG_WARNING("Input track has only " << sourceLinks.size()
 +                    << " mapped measurements (< " << m_minMeasurements.value()
 +                    << ") and cannot be fitted");
@@ -960,23 +1029,27 @@ index b30f7156..9e6e1d57 100644
 +    ATH_MSG_WARNING("Refusing to invoke KalmanFitter with non-finite initial parameters or covariance");
      return nullptr;
    }
+-  
  
+-  const FaserActsGeometryContext fgctx = resolveGeometryContext(gctx, *m_trackingGeometryTool);
+-  // Input Trk::Track is always in GeoModel frame; place target plane 10 mm upstream in z.
+-  const double origin = inputTrack->trackParameters()->front()->position().z() - 10.0;
+-  std::shared_ptr<const Acts::PlaneSurface> pSurface =
+-      fgctx.geometryRotation
+-          ? FaserActs::makeTargetPlaneSurface(origin, fgctx.transformation())
+-          : Acts::Surface::makeShared<Acts::PlaneSurface>(
+-                Acts::Vector3{0, 0, origin}, Acts::Vector3{0, 0, -1});
 +  ATH_MSG_DEBUG("trackParameters: " << initialParameters.parameters().transpose());
 +  ATH_MSG_DEBUG("position: " << initialParameters.position(gctx).transpose());
 +  ATH_MSG_DEBUG("momentum: " << initialParameters.momentum().transpose());
 +  ATH_MSG_DEBUG("charge: " << initialParameters.charge());
  
--  // set the start position 10 mm in front of the first track measurement
--  double origin = inputTrack->trackParameters()->front()->position().z() - 10;
--
--  auto pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
--      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
--
 -  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
    Acts::CalibrationContext calibContext = Acts::CalibrationContext();
 -
 -  auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
--  auto trackParameters = getParametersFromTrack(inputTrack->trackParameters()->front(), inputVector, origin);
+-
+-  auto trackParameters = getParametersFromTrack(gctx, inputTrack->trackParameters()->front(), inputVector, origin);
 -  //Inflate the covariance of the starting track parameters
 -  //@todo: make the inflation configurable
 -  if(trackParameters.covariance().has_value()){ 
@@ -1008,7 +1081,6 @@ index b30f7156..9e6e1d57 100644
    ATH_MSG_DEBUG("Invoke fitter");
 -  FaserActsOutlierFinder faserActsOutlierFinder{0};
 +  FaserActsOutlierFinder faserActsOutlierFinder{};
-+  faserActsOutlierFinder.StateChiSquaredPerNumberDoFCut = 10000.;
    faserActsOutlierFinder.removeIFTClusters = false;
 -  faserActsOutlierFinder.cluster_z=-10.;
 -  // faserActsOutlierFinder.cluster_z=-1000000.;
@@ -1016,17 +1088,22 @@ index b30f7156..9e6e1d57 100644
 -  
 -  auto result = (*m_fit)(actsSls, trackParameters, options, MeasurementCalibratorAdapter(MeasurementCalibrator(), measurements), faserActsOutlierFinder, tracks);
 +  faserActsOutlierFinder.excludeClusterByZ = false;
++  faserActsOutlierFinder.cluster_z = -10.;
++  faserActsOutlierFinder.StateChiSquaredPerNumberDoFCut = 10000.;
++  faserActsOutlierFinder.useStationIdForIFT = m_useStationIdForIFT;
++  faserActsOutlierFinder.usePreUpdateInnovationChi2 = m_usePreUpdateInnovationChi2;
 +  faserActsOutlierFinder.idHelper = m_idHelper;
-+
-+  const MeasurementCalibrator measurementCalibrator{};
-+  MeasurementCalibratorAdapter calibrator(measurementCalibrator, measurements);
-+  auto result = (*m_fit)(
-+      actsSls, initialParameters, options, calibrator,
-+      faserActsOutlierFinder, tracks);
++  faserActsOutlierFinder.rejectedByChi2Counter =
++      m_usePreUpdateInnovationChi2 ? &m_preUpdateOutliersRejected : nullptr;
  
++  auto result = (*m_fit)(
++      actsSls, initialParameters, options,
++      MeasurementCalibratorAdapter(MeasurementCalibrator(), measurements),
++      faserActsOutlierFinder, tracks);
++
 +  std::unique_ptr<Trk::Track> newTrack = nullptr;
    if (result.ok()) {
--    const auto& track = result.value();
+     const auto& track = result.value();
 -    //if (track.hasReferenceSurface()) {
 -      //const auto& params = track.fittedParameters.value();
 -      //ATH_MSG_DEBUG("ReFitted parameters");
@@ -1047,25 +1124,25 @@ index b30f7156..9e6e1d57 100644
 -    //  ATH_MSG_DEBUG("No fitted parameters for track");
 -    //}
 -    newTrack = std::move(m_createTrkTrackTool->createTrack(gctx, track));
-+    newTrack = m_createTrkTrackTool->createTrack(gctx, result.value());
++    newTrack = m_createTrkTrackTool->createTrack(gctx, track);
    } else {
 -    ATH_MSG_WARNING("Fit failed for parameters starting at " << trackParameters.position(gctx).transpose() <<" and " << actsSls.size()  <<" measurements with error" << result.error());
 -  } 
 -
 +    ATH_MSG_WARNING("Fit failed for parameters starting at "
 +                    << initialParameters.position(gctx).transpose() << " and "
-+                    << actsSls.size() << " measurements with error " << result.error());
++                    << actsSls.size() << " measurements with error" << result.error());
 +  }
  
    if (m_statesWriter && !m_noDiagnostics) {
--    StatusCode statusStatesWriterTool = m_trajectoryStatesWriterTool->write(gctx, tracks, isMC);
-+    if (m_trajectoryStatesWriterTool->write(gctx, tracks, isMC).isFailure()) {
+     StatusCode statusStatesWriterTool = m_trajectoryStatesWriterTool->write(gctx, tracks, isMC);
++    if (statusStatesWriterTool.isFailure()) {
 +      ATH_MSG_WARNING("RootTrajectoryStatesWriterTool::write failed during KalmanFitterTool::fit");
 +    }
    }
    if (m_summaryWriter && !m_noDiagnostics) {
--    StatusCode statusSummaryWriterTool = m_trajectorySummaryWriterTool->write(gctx, tracks, measurements, isMC);
-+    if (m_trajectorySummaryWriterTool->write(gctx, tracks, measurements, isMC).isFailure()) {
+     StatusCode statusSummaryWriterTool = m_trajectorySummaryWriterTool->write(gctx, tracks, measurements, isMC);
++    if (statusSummaryWriterTool.isFailure()) {
 +      ATH_MSG_WARNING("RootTrajectorySummaryWriterTool::write failed during KalmanFitterTool::fit");
 +    }
    }
@@ -1078,22 +1155,54 @@ index b30f7156..9e6e1d57 100644
 +KalmanFitterTool::fit(const EventContext &ctx, const Acts::GeometryContext &gctx,
 +                      Trk::Track* inputTrack, const Acts::BoundVector& inputVector,
 +                      bool isMC) const {
-+  if (!IsGoodInputTrack(inputTrack)) {
-+    ATH_MSG_WARNING("Input track has missing/too few measurements or parameters and cannot be fitted");
++  if (inputTrack == nullptr || !inputTrack->measurementsOnTrack() ||
++      inputTrack->measurementsOnTrack()->size() < m_minMeasurements) {
++    const std::size_t nMeas =
++        (inputTrack != nullptr && inputTrack->measurementsOnTrack() != nullptr)
++            ? inputTrack->measurementsOnTrack()->size()
++            : 0u;
++    ATH_MSG_WARNING("Input track has only " << nMeas << " measurements and cannot be fitted");
 +    return nullptr;
 +  }
 +
++  if (!inputTrack->trackParameters() || inputTrack->trackParameters()->empty() ||
++      inputTrack->trackParameters()->front() == nullptr) {
++    ATH_MSG_WARNING("Input track has no track parameters and cannot be fitted");
++    return nullptr;
++  }
++
++  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
++  auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
++
++  // Mode 0: exact BASE_A legacy refit path (with optional F2/F5/F6 switches).
++  if (m_refitTransportMode.value() == 0) {
++    const FaserActsGeometryContext fgctx =
++        resolveGeometryContext(gctx, *m_trackingGeometryTool);
++    const double origin = inputTrack->trackParameters()->front()->position().z() - 10.0;
++    auto pSurface = makeTargetPlane(fgctx, origin);
++    auto trackParameters = getParametersFromTrack(
++        gctx, inputTrack->trackParameters()->front(), inputVector, origin);
++    if (!m_fullMatrixSeedInflation && trackParameters.covariance().has_value()) {
++      trackParameters.covariance() = (trackParameters.covariance().value()) * 10;
++    }
++    return runKalmanFit(
++        gctx, mfContext, sourceLinks, measurements, trackParameters, pSurface, isMC);
++  }
++
++  // Mode 1 (or Mode 2 direct Trk::Track* caller): transport via m_transportPropagator.
 +  const auto& frontPos = inputTrack->trackParameters()->front()->position();
 +  if (!frontPos.allFinite()) {
 +    ATH_MSG_WARNING("Input track front position is non-finite and cannot be fitted");
 +    return nullptr;
 +  }
-+  auto pSurface = clampAndMakeTargetPlane(frontPos.z() - kDefaultUpstreamShiftMm);
++  const double desiredOrigin = frontPos.z() - kDefaultUpstreamShiftMm;
++  const double maxAllowedZ = maxAllowedStartZ(sourceLinks, desiredOrigin);
++  auto [clampedOrigin, pSurface] =
++      clampAndMakeTargetPlane(gctx, desiredOrigin, maxAllowedZ);
 +
-+  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
-+  auto [sourceLinks, measurements] = getMeasurementsFromTrack(inputTrack);
-+  auto trackParameters = getParametersFromTrack(
-+      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector, pSurface);
++  auto trackParameters = getParametersFromTrackTransport(
++      gctx, mfContext, inputTrack->trackParameters()->front(), inputVector,
++      desiredOrigin, clampedOrigin, pSurface, /*applyLegacyFitExtraFactor=*/true);
 +  if (!trackParameters.has_value()) {
 +    ATH_MSG_WARNING("Failed to construct/transport initial parameters for Trk::Track refit");
 +    return nullptr;
@@ -1168,12 +1277,21 @@ index b30f7156..9e6e1d57 100644
 +    return nullptr;
 +  }
 +
-+  const Acts::Vector3 srcPos = srcParams->position(gctx);
-+  if (!srcPos.allFinite()) {
++  const FaserActsGeometryContext fgctx =
++      resolveGeometryContext(gctx, *m_trackingGeometryTool);
++  const Acts::Vector3 srcPosActive = srcParams->position(gctx);
++  if (!srcPosActive.allFinite()) {
 +    ATH_MSG_WARNING("Input TrackProxy source position is non-finite");
 +    return nullptr;
 +  }
-+  auto pSurface = clampAndMakeTargetPlane(srcPos.z() - kDefaultUpstreamShiftMm);
++  const Acts::Vector3 srcPosFaser =
++      fgctx.geometryRotation ? (fgctx.transformation().inverse() * srcPosActive)
++                             : srcPosActive;
++  const double desiredOrigin = srcPosFaser.z() - kDefaultUpstreamShiftMm;
++  const double maxAllowedZ = maxAllowedStartZ(sourceLinks, desiredOrigin);
++  auto [clampedOrigin, pSurface] =
++      clampAndMakeTargetPlane(gctx, desiredOrigin, maxAllowedZ);
++  (void)clampedOrigin;
 +
 +  Acts::MagneticFieldContext mfContext = getMagneticFieldContext(ctx);
 +  auto transported = transportToTargetPlane(gctx, mfContext, *srcParams, *pSurface);
@@ -1184,7 +1302,7 @@ index b30f7156..9e6e1d57 100644
 +
 +  auto initParams = inflateAndBuildParameters(
 +      pSurface, transported->parameters(), transported->covariance(),
-+      transported->particleHypothesis());
++      transported->particleHypothesis(), /*applyLegacyFitExtraFactor=*/true);
 +  if (!initParams.has_value()) {
 +    return nullptr;
 +  }
@@ -1196,18 +1314,11 @@ index b30f7156..9e6e1d57 100644
  
  Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const EventContext& ctx) const {
    SG::ReadCondHandle<FaserFieldCacheCondObj> readHandle{m_fieldCondObjInputKey, ctx};
-@@ -304,150 +589,198 @@ Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const Event
+@@ -335,6 +691,61 @@ Acts::MagneticFieldContext KalmanFitterTool::getMagneticFieldContext(const Event
+ }
  
  
- std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
--KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const {
--  const int kSize = 1;
--  ATH_MSG_DEBUG("clusters in refit "<<clusters.size());
--  std::array<Acts::BoundIndices, kSize> Indices = {Acts::eBoundLoc0};
--  using ThisMeasurement = Acts::Measurement<Acts::BoundIndices, kSize>;
--  using IdentifierMap = std::map<Identifier, Acts::GeometryIdentifier>;
--
--  std::shared_ptr<IdentifierMap> identifierMap = m_trackingGeometryTool->getIdentifierMap();
++std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
 +KalmanFitterTool::getMeasurementsFromTrackProxy(
 +    const CreateTrkTrackTool::TrackContainer::TrackProxy& track,
 +    bool backwardPropagation) const {
@@ -1246,24 +1357,8 @@ index b30f7156..9e6e1d57 100644
 +    std::reverse(hits.begin(), hits.end());
 +  }
 +
-   std::vector<IndexSourceLink> sourceLinks;
-   std::vector<Measurement> measurements;
--  for(auto cluster : clusters){
--      Identifier id = cluster->identify();
--      int ista = m_idHelper->station(id);
--      int ilay = m_idHelper->layer(id);
--      ATH_MSG_DEBUG("station/layer "<<ista<<" "<<ilay);
--      Identifier waferId = m_idHelper->wafer_id(id);
--      if (identifierMap->count(waferId) != 0) {
--      ATH_MSG_DEBUG("found the identifier "<<ista<<" "<<ilay);
--        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
--        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
--        Eigen::Matrix<double, 1, 1> pos {cluster->localPosition().x()};
--        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
--        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
--        sourceLinks.push_back(sourceLink);
--        measurements.emplace_back(std::move(actsMeas));
--      }
++  std::vector<IndexSourceLink> sourceLinks;
++  std::vector<Measurement> measurements;
 +  sourceLinks.reserve(hits.size());
 +  measurements.reserve(hits.size());
 +  for (const auto& hit : hits) {
@@ -1278,181 +1373,119 @@ index b30f7156..9e6e1d57 100644
 +}
 +
 +
-+void KalmanFitterTool::appendTrackMeasurements(
-+    const Trk::Track* track,
-+    std::vector<IndexSourceLink>& sourceLinks,
-+    std::vector<Measurement>& measurements) const {
-+  if (track == nullptr || !track->measurementsOnTrack()) {
-+    return;
-   }
-+  constexpr std::array<Acts::BoundIndices, 1> kIndices = {Acts::eBoundLoc0};
-+  using Meas1D = Acts::Measurement<Acts::BoundIndices, 1>;
-+  const auto identifierMap = m_trackingGeometryTool->getIdentifierMap();
-+
-   for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
--    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
-+    const auto* clusterOnTrack =
-+        dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
-+    if (clusterOnTrack == nullptr) {
-+      continue;
-+    }
-     const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
--    if (clusterOnTrack) {
--      Identifier id = clusterOnTrack->identify();
--      Identifier waferId = m_idHelper->wafer_id(id);
--      if (identifierMap->count(waferId) != 0) {
--        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
--        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
--        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+ std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
+ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const {
+   const int kSize = 1;
+@@ -358,7 +769,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+         Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+         IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+         Eigen::Matrix<double, 1, 1> pos {cluster->localPosition().x()};
 -        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
--        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
--        sourceLinks.push_back(sourceLink);
--        measurements.emplace_back(std::move(actsMeas));
--      }
-+    if (cluster == nullptr) {
-+      continue;
-+    }
-+    const auto geoIt =
-+        identifierMap->find(m_idHelper->wafer_id(clusterOnTrack->identify()));
-+    if (geoIt != identifierMap->end()) {
-+      IndexSourceLink sourceLink(geoIt->second, measurements.size(), cluster);
-+      sourceLinks.push_back(sourceLink);
-+      measurements.emplace_back(Meas1D(
-+          Acts::SourceLink{sourceLink}, kIndices,
-+          Eigen::Matrix<double, 1, 1>{meas->localParameters()[Trk::locX]},
-+          Eigen::Matrix<double, 1, 1>{kStripMeasurementVariance}));
-     }
++        Eigen::Matrix<double, 1, 1> cov {kStripMeasurementVariance};
+         ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
+         sourceLinks.push_back(std::move(sourceLink));
+         measurements.emplace_back(std::move(actsMeas));
+@@ -376,7 +787,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+           Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+           IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+           Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          Eigen::Matrix<double, 1, 1> cov {kStripMeasurementVariance};
+           ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
+           sourceLinks.push_back(std::move(sourceLink));
+           measurements.emplace_back(std::move(actsMeas));
+@@ -410,7 +821,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
+           Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+           IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+           Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          Eigen::Matrix<double, 1, 1> cov {kStripMeasurementVariance};
+           ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
+           sourceLinks.push_back(std::move(sourceLink));
+           measurements.emplace_back(std::move(actsMeas));
+@@ -420,6 +831,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
    }
--  return std::make_tuple(sourceLinks, measurements);
+   return std::make_tuple(sourceLinks, measurements);
  }
- 
 +
  std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
--KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafer_id*/) const {
--  const int kSize = 1;
--  std::array<Acts::BoundIndices, kSize> Indices = {Acts::eBoundLoc0};
--  using ThisMeasurement = Acts::Measurement<Acts::BoundIndices, kSize>;
--  using IdentifierMap = std::map<Identifier, Acts::GeometryIdentifier>;
-+KalmanFitterTool::getMeasurementsFromTrack(
-+    Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const {
-+  constexpr std::array<Acts::BoundIndices, 1> kIndices = {Acts::eBoundLoc0};
-+  using Meas1D = Acts::Measurement<Acts::BoundIndices, 1>;
+ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+   const int kSize = 1;
+@@ -442,7 +854,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+           Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+           IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+           Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          Eigen::Matrix<double, 1, 1> cov {kStripMeasurementVariance};
+           ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
+           sourceLinks.push_back(std::move(sourceLink));
+           measurements.emplace_back(std::move(actsMeas));
+@@ -462,7 +874,7 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+   using namespace Acts::UnitLiterals;
+   const FaserActsGeometryContext fgctx = resolveGeometryContext(gctx, *m_trackingGeometryTool);
  
--  std::shared_ptr<IdentifierMap> identifierMap = m_trackingGeometryTool->getIdentifierMap();
-+  ATH_MSG_DEBUG("clusters in refit " << clusters.size());
-+  const auto identifierMap = m_trackingGeometryTool->getIdentifierMap();
-   std::vector<IndexSourceLink> sourceLinks;
-   std::vector<Measurement> measurements;
--  for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
--    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
--    const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
--    if (clusterOnTrack) {
--      Identifier id = clusterOnTrack->identify();
--      Identifier waferId = m_idHelper->wafer_id(id);
--
--      if (identifierMap->count(waferId) != 0) {
--        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
--        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
--        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
--        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
--        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
--        sourceLinks.push_back(sourceLink);
--        measurements.emplace_back(std::move(actsMeas));
--      }
-+  for (auto cluster : clusters) {
-+    if (cluster == nullptr) {
-+      continue;
-+    }
-+    const Identifier id = cluster->identify();
-+    const auto geoIt = identifierMap->find(m_idHelper->wafer_id(id));
-+    if (geoIt != identifierMap->end()) {
-+      IndexSourceLink sourceLink(geoIt->second, measurements.size(), cluster);
-+      sourceLinks.push_back(sourceLink);
-+      measurements.emplace_back(Meas1D(
-+          Acts::SourceLink{sourceLink}, kIndices,
-+          Eigen::Matrix<double, 1, 1>{cluster->localPosition().x()},
-+          Eigen::Matrix<double, 1, 1>{kStripMeasurementVariance}));
+-  // Exact bit-identical unrotated path preserving legacy master KalmanFitterTool.
++  // Exact bit-identical unrotated path preserving legacy BASE_A KalmanFitterTool.
+   if (!fgctx.geometryRotation) {
+     std::shared_ptr<const Acts::Surface> pSurface =
+         Acts::Surface::makeShared<Acts::PlaneSurface>(
+@@ -491,8 +903,15 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+     for (int i = 0; i < cov.cols(); i++) {
+       cov(4, i) = cov(4, i) / 1_MeV;
+     }
+-    for (int i = 0; i < 6; ++i) {
+-      cov(i, i) = m_seedCovarianceScale * cov(i, i);
++    if (m_fullMatrixSeedInflation) {
++      if (!FaserActsKalman::scaleSeedCovariance(cov, m_seedCovarianceScale.value())) {
++        ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
++                        << m_seedCovarianceScale.value());
++      }
++    } else {
++      for (int i = 0; i < 6; ++i) {
++        cov(i, i) = m_seedCovarianceScale * cov(i, i);
++      }
+     }
+     return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
+   }
+@@ -528,9 +947,115 @@ KalmanFitterTool::getParametersFromTrack(const Acts::GeometryContext& gctx,
+       cov = converted;
      }
    }
--  return std::make_tuple(sourceLinks, measurements);
-+  appendTrackMeasurements(track, sourceLinks, measurements);
-+  return std::make_tuple(std::move(sourceLinks), std::move(measurements));
+-  for (int i = 0; i < 6; ++i) {
+-    cov(i, i) = m_seedCovarianceScale * cov(i, i);
++  if (m_fullMatrixSeedInflation) {
++    if (!FaserActsKalman::scaleSeedCovariance(cov, m_seedCovarianceScale.value())) {
++      ATH_MSG_WARNING("Ignoring non-positive or non-finite SeedCovarianceScale="
++                      << m_seedCovarianceScale.value());
++    }
++  } else {
++    for (int i = 0; i < 6; ++i) {
++      cov(i, i) = m_seedCovarianceScale * cov(i, i);
++    }
+   }
+ 
+   return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
  }
 +
 +
- std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
--KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
--  const int kSize = 1;
--  std::array<Acts::BoundIndices, kSize> Indices = {Acts::eBoundLoc0};
--  using ThisMeasurement = Acts::Measurement<Acts::BoundIndices, kSize>;
--  using IdentifierMap = std::map<Identifier, Acts::GeometryIdentifier>;
-+KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafer_id*/) const {
-+  return getMeasurementsFromTrack(track);
-+}
-+
- 
--  std::shared_ptr<IdentifierMap> identifierMap = m_trackingGeometryTool->getIdentifierMap();
-+std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
-+KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
-   std::vector<IndexSourceLink> sourceLinks;
-   std::vector<Measurement> measurements;
--  for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
--    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
--    const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
--    if (clusterOnTrack) {
--      Identifier id = clusterOnTrack->identify();
--      Identifier waferId = m_idHelper->wafer_id(id);
--      if (identifierMap->count(waferId) != 0) {
--        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
--        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
--        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
--        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
--        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
--        sourceLinks.push_back(sourceLink);
--        measurements.emplace_back(std::move(actsMeas));
--      }
--    }
--  }
--  return std::make_tuple(sourceLinks, measurements);
-+  appendTrackMeasurements(track, sourceLinks, measurements);
-+  return std::make_tuple(std::move(sourceLinks), std::move(measurements));
- }
- 
- 
--Acts::BoundTrackParameters
--KalmanFitterTool::getParametersFromTrack(const Trk::TrackParameters *inputParameters,
--                                         const Acts::BoundVector& inputVector, double origin) const {
--  using namespace Acts::UnitLiterals;
--  std::shared_ptr<const Acts::Surface> pSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
--      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
--
--  auto atlasParam = inputParameters->parameters();
--  auto center = inputParameters->associatedSurface().center();
--  // Acts::BoundVector params {center[Trk::locY], center[Trk::locX],
--  //                           atlasParam[Trk::phi0], atlasParam[Trk::theta],
--  //                           charge / (inputParameters->momentum().norm() * 1_MeV),
--  //                           0.};
--  Acts::BoundVector params;
--  if (inputVector == Acts::BoundVector::Zero()) {
--    params(0) = center[Trk::locY];
--    params(1) = center[Trk::locX];
--    params(2) = atlasParam[Trk::phi0];
--    params(3) = atlasParam[Trk::theta];
--    params(4) = inputParameters->charge() / (inputParameters->momentum().norm() * 1_MeV);
--    params(5) = 0.;
--  } else {
--    params = inputVector;
 +std::optional<Acts::BoundTrackParameters>
-+KalmanFitterTool::getParametersFromTrack(
++KalmanFitterTool::getParametersFromTrackTransport(
 +    const Acts::GeometryContext& gctx,
 +    const Acts::MagneticFieldContext& mfContext,
-+    const Trk::TrackParameters *inputParameters,
++    const Trk::TrackParameters* inputParameters,
 +    const Acts::BoundVector& inputVector,
-+    const std::shared_ptr<const Acts::Surface>& targetSurface) const {
++    double desiredOrigin,
++    double clampedOrigin,
++    const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
++    bool applyLegacyFitExtraFactor) const {
 +  if (inputParameters == nullptr || targetSurface == nullptr) {
 +    ATH_MSG_WARNING("Input Trk::TrackParameters or target surface is null");
 +    return std::nullopt;
 +  }
++
++  const FaserActsGeometryContext fgctx =
++      resolveGeometryContext(gctx, *m_trackingGeometryTool);
++  const Acts::Transform3 trafo = fgctx.transformation();
 +
 +  const Acts::Vector3 posFaser = inputParameters->position();
 +  const Acts::Vector3 momFaser = inputParameters->momentum();
@@ -1465,73 +1498,96 @@ index b30f7156..9e6e1d57 100644
 +    return std::nullopt;
 +  }
 +  const Acts::Vector3 dirFaser = momFaser / pMeV;
++  const Acts::Vector3 dirActive =
++      fgctx.geometryRotation ? (trafo.linear() * dirFaser).normalized() : dirFaser;
 +
-+  auto curvSurface = makeAthenaCurvilinearPlaneSurface(posFaser, dirFaser);
-+  Acts::BoundVector curvBound = Acts::BoundVector::Zero();
-+  curvBound[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dirFaser);
-+  curvBound[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dirFaser);
-+  curvBound[Acts::eBoundQOverP] = charge / (pMeV * Acts::UnitConstants::MeV);
-+  if (!curvBound.allFinite()) {
++  // B1-1 fix: preserve Option II surface-local (+y_F, +x_F, -z_F) basis on
++  // BASE_A/master Trk::TrackParameters (never flip loc0 sign via Athena CurvilinearUVT).
++  auto srcSurface = makeTargetPlane(fgctx, posFaser.z());
++  Acts::BoundVector srcBound = Acts::BoundVector::Zero();
++  srcBound[Acts::eBoundLoc0] = posFaser.y();
++  srcBound[Acts::eBoundLoc1] = posFaser.x();
++  srcBound[Acts::eBoundPhi] = Acts::VectorHelpers::phi(dirActive);
++  srcBound[Acts::eBoundTheta] = Acts::VectorHelpers::theta(dirActive);
++  srcBound[Acts::eBoundQOverP] = charge / (pMeV * Acts::UnitConstants::MeV);
++  srcBound[Acts::eBoundTime] = 0.0;
++  if (!srcBound.allFinite()) {
 +    return std::nullopt;
-   }
--  Acts::BoundSquareMatrix cov = Acts::BoundSquareMatrix::Identity();
--  cov.topLeftCorner(5, 5) = *inputParameters->covariance();
- 
--  for(int i=0; i < cov.rows(); i++){
--    cov(i, 4) = cov(i, 4)/1_MeV;
-+  const Acts::BoundSquareMatrix curvCov =
-+      FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(
-+          inputParameters->covariance());
-+  if (!curvCov.allFinite()) {
++  }
++
++  Acts::BoundSquareMatrix srcCov = Acts::BoundSquareMatrix::Identity();
++  if (inputParameters->covariance() != nullptr) {
++    srcCov = FaserActs::localPreservingGeoModelToActsCovariance(
++        *inputParameters->covariance(), dirFaser, trafo);
++  }
++  if (!srcCov.allFinite()) {
++    ATH_MSG_WARNING("Converted source covariance is non-finite");
 +    return std::nullopt;
-   }
--  for(int i=0; i < cov.cols(); i++){
--    cov(4, i) = cov(4, i)/1_MeV;
++  }
 +
 +  const Acts::BoundTrackParameters srcParams(
-+      std::move(curvSurface), curvBound, curvCov,
-+      Acts::ParticleHypothesis::muon());
++      std::move(srcSurface), srcBound, srcCov, Acts::ParticleHypothesis::muon());
 +
 +  auto transported = transportToTargetPlane(gctx, mfContext, srcParams, *targetSurface);
 +  if (!transported.has_value()) {
 +    return std::nullopt;
-   }
--  for (int i = 0; i < 6; ++i) {
--    cov(i,i) = m_seedCovarianceScale * cov(i,i);
++  }
 +
 +  const bool useOverrideVector = (inputVector != Acts::BoundVector::Zero());
 +  if (useOverrideVector && !inputVector.allFinite()) {
 +    ATH_MSG_WARNING("Override inputVector contains non-finite values");
 +    return std::nullopt;
-   }
-+  const Acts::BoundVector finalVec =
-+      useOverrideVector ? inputVector : transported->parameters();
- 
--  return Acts::BoundTrackParameters(pSurface, params, cov, Acts::ParticleHypothesis::muon());
++  }
++
++  Acts::BoundVector finalVec = transported->parameters();
++  if (useOverrideVector) {
++    // B1-2 fix: if confined-geometry clamping shifted desiredOrigin -> clampedOrigin,
++    // transport override inputVector from unclamped desiredOrigin plane to targetSurface.
++    if (std::abs(clampedOrigin - desiredOrigin) > 1e-9) {
++      auto unclampedSurface = makeTargetPlane(fgctx, desiredOrigin);
++      const Acts::BoundTrackParameters overrideSrc(
++          std::move(unclampedSurface), inputVector, std::nullopt,
++          Acts::ParticleHypothesis::muon());
++      auto transportedOverride =
++          transportToTargetPlane(gctx, mfContext, overrideSrc, *targetSurface);
++      if (!transportedOverride.has_value()) {
++        ATH_MSG_WARNING("Failed to transport override inputVector from desiredOrigin="
++                        << desiredOrigin << " to clampedOrigin=" << clampedOrigin);
++        return std::nullopt;
++      }
++      finalVec = transportedOverride->parameters();
++    } else {
++      finalVec = inputVector;
++    }
++  }
++
 +  return inflateAndBuildParameters(
 +      targetSurface, finalVec, transported->covariance(),
-+      Acts::ParticleHypothesis::muon());
- }
++      Acts::ParticleHypothesis::muon(), applyLegacyFitExtraFactor);
++}
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
-index b0864889..73d2dd13 100644
+index 127e59be..0061a945 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h
-@@ -23,6 +23,10 @@
+@@ -23,6 +23,12 @@
  
  #include "TrackFitterFunction.h"
  
++#include <atomic>
 +#include <cstddef>
 +#include <memory>
 +#include <optional>
++#include <utility>
 +
  struct TSOS4Residual{
    double fit_local_x;
    double fit_local_y;
-@@ -48,11 +52,19 @@ public:
+@@ -50,11 +56,20 @@ public:
  
    virtual Acts::MagneticFieldContext getMagneticFieldContext(const EventContext& ctx) const;
  
 +  std::size_t minMeasurements() const { return m_minMeasurements.value(); }
++  int refitTransportMode() const { return m_refitTransportMode.value(); }
 +
    std::unique_ptr<Trk::Track> fit(const EventContext &ctx, const Acts::GeometryContext &gctx,
                                    Trk::Track *inputTrack,
@@ -1547,62 +1603,72 @@ index b0864889..73d2dd13 100644
    std::vector<TSOS4Residual> getUnbiasedResidual(const EventContext &ctx, const Acts::GeometryContext &gctx,
                                    Trk::Track *inputTrack,
                                    const Acts::BoundVector& inputVector = Acts::BoundVector::Zero(),
-@@ -70,14 +82,46 @@ public:
- 
- private:
-   const FaserSCT_ID* m_idHelper {nullptr};
-+  void appendTrackMeasurements(const Trk::Track* track,
-+                               std::vector<IndexSourceLink>& sourceLinks,
-+                               std::vector<Measurement>& measurements) const;
-   std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
-   getMeasurementsFromTrack(Trk::Track *track) const;
-   std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
+@@ -78,16 +93,57 @@ private:
    getMeasurementsFromTrack(Trk::Track *track, Identifier& wafer_id) const;
    std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
    getMeasurementsFromTrack(Trk::Track *track, std::vector<const Tracker::FaserSCT_Cluster*>& clusters) const;
--  Acts::BoundTrackParameters getParametersFromTrack(const Trk::TrackParameters *inputParameters, const Acts::BoundVector& inputVector, double origin) const;
 +  std::tuple<std::vector<IndexSourceLink>, std::vector<Measurement>>
 +  getMeasurementsFromTrackProxy(const CreateTrkTrackTool::TrackContainer::TrackProxy& track,
 +                                bool backwardPropagation) const;
-+  std::shared_ptr<const Acts::Surface>
-+  clampAndMakeTargetPlane(double desiredOrigin) const;
-+  std::optional<Acts::BoundTrackParameters>
-+  inflateAndBuildParameters(const std::shared_ptr<const Acts::Surface>& targetSurface,
-+                            const Acts::BoundVector& params,
-+                            const std::optional<Acts::BoundSquareMatrix>& transportedCov,
-+                            const Acts::ParticleHypothesis& hypothesis) const;
+   Acts::BoundTrackParameters getParametersFromTrack(
+       const Acts::GeometryContext &gctx,
+       const Trk::TrackParameters *inputParameters,
+       const Acts::BoundVector& inputVector,
+       double origin) const;
++  std::pair<double, std::shared_ptr<const Acts::PlaneSurface>>
++  clampAndMakeTargetPlane(const Acts::GeometryContext& gctx,
++                          double desiredOrigin,
++                          double maxAllowedBeamCoord) const;
 +  std::optional<Acts::BoundTrackParameters>
 +  transportToTargetPlane(const Acts::GeometryContext& gctx,
 +                         const Acts::MagneticFieldContext& mfContext,
 +                         const Acts::BoundTrackParameters& srcParams,
 +                         const Acts::Surface& targetSurface) const;
 +  std::optional<Acts::BoundTrackParameters>
-+  getParametersFromTrack(const Acts::GeometryContext& gctx,
-+                         const Acts::MagneticFieldContext& mfContext,
-+                         const Trk::TrackParameters *inputParameters,
-+                         const Acts::BoundVector& inputVector,
-+                         const std::shared_ptr<const Acts::Surface>& targetSurface) const;
++  inflateAndBuildParameters(const std::shared_ptr<const Acts::Surface>& targetSurface,
++                            const Acts::BoundVector& params,
++                            const std::optional<Acts::BoundSquareMatrix>& transportedCov,
++                            const Acts::ParticleHypothesis& hypothesis,
++                            bool applyLegacyFitExtraFactor) const;
++  std::optional<Acts::BoundTrackParameters>
++  getParametersFromTrackTransport(const Acts::GeometryContext& gctx,
++                                  const Acts::MagneticFieldContext& mfContext,
++                                  const Trk::TrackParameters* inputParameters,
++                                  const Acts::BoundVector& inputVector,
++                                  double desiredOrigin,
++                                  double clampedOrigin,
++                                  const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
++                                  bool applyLegacyFitExtraFactor) const;
 +  std::unique_ptr<Trk::Track>
 +  runKalmanFit(const Acts::GeometryContext& gctx,
 +               const Acts::MagneticFieldContext& mfContext,
 +               const std::vector<IndexSourceLink>& sourceLinks,
 +               const std::vector<Measurement>& measurements,
 +               const Acts::BoundTrackParameters& initialParameters,
-+               const std::shared_ptr<const Acts::Surface>& targetSurface,
++               const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
 +               bool isMC) const;
    std::shared_ptr<TrackFitterFunction> m_fit;
-+  std::unique_ptr<Acts::Propagator<Acts::EigenStepper<>, Acts::Navigator>> m_transportPropagator;
++  std::unique_ptr<Propagator> m_transportPropagator;
    std::unique_ptr<const Acts::Logger> m_logger;
++  mutable std::atomic<std::size_t> m_preUpdateOutliersRejected {0};
    Gaudi::Property<std::string> m_actsLogging {this, "ActsLogging", "VERBOSE"};
    Gaudi::Property<std::size_t> m_minMeasurements {this, "MinMeasurements", 12, "minimum number of measurements of the input track"};
-@@ -99,7 +143,9 @@ private:
+   Gaudi::Property<double> m_seedCovarianceScale {this, "SeedCovarianceScale", 100, "scale covariance from initial track"};
++  Gaudi::Property<bool> m_fullMatrixSeedInflation {this, "FullMatrixSeedInflation", false, "Uniform full-matrix cov *= SeedCovarianceScale (removes legacy double diagonal inflation)"};
++  Gaudi::Property<int> m_refitTransportMode {this, "RefitTransportMode", 0, "Refit transport mode: 0=legacy BASE_A refit, 1=fit(Trk::Track*) with m_transportPropagator, 2=native TrackProxy refit with m_transportPropagator"};
++  Gaudi::Property<bool> m_useStationIdForIFT {this, "UseStationIdForIFT", true, "Use FaserSCT_ID station==0 (z_F<-100 mm fallback) for 4-station removeIFTClusters instead of legacy z<-2000 mm"};
++  Gaudi::Property<bool> m_usePreUpdateInnovationChi2 {this, "UsePreUpdateInnovationChi2", true, "Evaluate pre-update innovation chi2 = r^T (V + H P H^T)^-1 r in FaserActsOutlierFinder instead of legacy state.chi2()"};
+   Gaudi::Property<bool> m_isMC {this, "isMC", false};
+   Gaudi::Property<bool> m_summaryWriter {this, "SummaryWriter", false};
+   Gaudi::Property<bool> m_statesWriter {this, "StatesWriter", false};
+@@ -105,7 +161,9 @@ private:
                            const std::vector<IndexSourceLink>& sourceLinks,
                            const std::vector<Measurement>& measurements,
                            const Acts::BoundTrackParameters& trackParameters,
 -                          double origin, double cluster_z, bool removeIFTClusters) const;
-+                          const std::shared_ptr<const Acts::Surface>& targetSurface,
-+                          double cluster_z,
-+                          bool removeIFTClusters, bool excludeClusterByZ) const;
++                          const std::shared_ptr<const Acts::PlaneSurface>& targetSurface,
++                          double cluster_z, bool removeIFTClusters,
++                          bool excludeClusterByZ) const;
  
  //  Acts::KalmanFitterExtensions<Acts::VectorMultiTrajectory> getExtensions();
    
@@ -1659,19 +1725,21 @@ index d4cdaee7..19710d32 100644
  struct TrackFitterFunctionImpl final : public TrackFitterFunction {
    Fitter trackFitter;
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.h b/Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.h
-index b604f1cb..04771e2a 100644
+index b604f1cb..c9a48a5e 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.h
-@@ -10,9 +10,18 @@
+@@ -10,9 +10,20 @@
  #include "ActsInterop/FaserActsTrack.h"
  #include "ActsInterop/IndexSourceLink.h"
  #include "ActsInterop/Measurement.h"
 +#include "TrackerIdentifier/FaserSCT_ID.h"
 +#include "TrackerPrepRawData/FaserSCT_Cluster.h"
 +
++#include <atomic>
 +#include <cmath>
 +#include <cstddef>
 +#include <limits>
++#include <stdexcept>
 +
 +#include <Eigen/Cholesky>
  
@@ -1681,7 +1749,7 @@ index b604f1cb..04771e2a 100644
  #include "Acts/EventData/MultiTrajectory.hpp"
  #include "Acts/EventData/TrackContainer.hpp"
  #include "Acts/EventData/TrackStatePropMask.hpp"
-@@ -29,6 +38,7 @@
+@@ -29,6 +40,7 @@
  #include "Acts/TrackFitting/KalmanFitter.hpp"
  #include "Acts/Utilities/Delegate.hpp"
  #include "Acts/Utilities/Logger.hpp"
@@ -1689,25 +1757,64 @@ index b604f1cb..04771e2a 100644
  
  
  //namespace  {
-@@ -58,15 +68,114 @@ struct SimpleReverseFilteringLogic {
+@@ -58,15 +70,163 @@ struct SimpleReverseFilteringLogic {
  };
  
  
 -//set the cluster to be removed as outlier in order to get the unbiased residual
 -/// Outlier finder using a Chi2 cut.
-+/// Outlier finder evaluating pre-update predicted innovation chi2/ndof
-+/// (before GainMatrixUpdater sets state.chi2()), optional whole-IFT exclusion
-+/// (station == 0 via FaserSCT_ID, with z_F < -100 mm fallback), and optional
-+/// single-cluster or single-z-layer exclusion for unbiased residuals.
++/// Outlier finder supporting 4-station IFT station == 0 identification
++/// (UseStationIdForIFT, default true) and pre-update predicted innovation
++/// chi2 = r^T (V + H P H^T)^-1 r (UsePreUpdateInnovationChi2, default true).
  struct FaserActsOutlierFinder {
    double StateChiSquaredPerNumberDoFCut = 10000.;
--  double cluster_z = -10000.;
-+  double cluster_z = std::numeric_limits<double>::quiet_NaN();
+   double cluster_z = -10000.;
 +  double cluster_z_tol = 3.0;
    bool removeIFTClusters = false;
 +  bool excludeClusterByZ = false;
++  bool useStationIdForIFT = true;
++  bool usePreUpdateInnovationChi2 = true;
 +  const FaserSCT_ID* idHelper = nullptr;
 +  const Tracker::FaserSCT_Cluster* excludedCluster = nullptr;
++  std::atomic<std::size_t>* rejectedByChi2Counter = nullptr;
++
++  /// Explicit geometric/ID exclusion predicate shared between operator() and
++  /// unbiased-residual filtering (B1-6).
++  bool isExplicitlyExcludedCluster(
++      const Tracker::FaserSCT_Cluster* cluster) const {
++    if (cluster == nullptr) {
++      return false;
++    }
++    if (removeIFTClusters) {
++      if (useStationIdForIFT) {
++        if (idHelper != nullptr) {
++          if (idHelper->station(cluster->identify()) == 0) {
++            return true;
++          }
++        } else if (cluster->globalPosition().z() < -100.0) {
++          return true;
++        }
++      } else {
++        if (cluster->globalPosition().z() < -2000.0) {
++          return true;
++        }
++        if (std::isfinite(cluster_z) &&
++            std::abs(cluster->globalPosition().z() - cluster_z) < cluster_z_tol) {
++          return true;
++        }
++      }
++    }
++
++    if (excludedCluster != nullptr && cluster == excludedCluster) {
++      return true;
++    }
++
++    if (excludeClusterByZ && std::isfinite(cluster_z) &&
++        std::abs(cluster->globalPosition().z() - cluster_z) < cluster_z_tol) {
++      return true;
++    }
++    return false;
++  }
  
    template <typename traj_t>
 -  bool operator()(typename traj_t::ConstTrackStateProxy state) const;
@@ -1715,40 +1822,42 @@ index b604f1cb..04771e2a 100644
 +    if (state.hasUncalibratedSourceLink()) {
 +      const IndexSourceLink sl =
 +          state.getUncalibratedSourceLink().template get<IndexSourceLink>();
-+      if (const Tracker::FaserSCT_Cluster* cluster = sl.hit();
-+          cluster != nullptr) {
-+        if (removeIFTClusters) {
-+          if (idHelper != nullptr) {
-+            if (idHelper->station(cluster->identify()) == 0) {
-+              return true;
-+            }
-+          } else if (cluster->globalPosition().z() < -100.0) {
-+            return true;
-+          }
-+        }
-+
-+        if (excludedCluster != nullptr && cluster == excludedCluster) {
-+          return true;
-+        }
-+
-+        if (excludeClusterByZ && std::isfinite(cluster_z) &&
-+            std::abs(cluster->globalPosition().z() - cluster_z) < cluster_z_tol) {
-+          return true;
-+        }
++      if (isExplicitlyExcludedCluster(sl.hit())) {
++        return true;
 +      }
 +    }
 +
-+    if (!state.hasCalibrated() || !state.hasPredicted() ||
-+        !state.hasProjector() || state.calibratedSize() == 0) {
++    if (!state.hasCalibrated() || !state.hasPredicted()) {
++      return false;
++    }
++
++    if (!usePreUpdateInnovationChi2) {
++      // Exact BASE_A/master behavior when F6 is disabled.
++      if (!state.hasUncalibratedSourceLink()) {
++        throw std::runtime_error("The outlier state does not have a source link?");
++      }
++      return bool(state.chi2() > StateChiSquaredPerNumberDoFCut * state.calibratedSize());
++    }
++
++    // Explicitly disabled innovation cut (e.g. getUnbiasedResidualImpl B1-6).
++    if (std::isinf(StateChiSquaredPerNumberDoFCut) &&
++        StateChiSquaredPerNumberDoFCut > 0.0) {
++      return false;
++    }
++
++    if (!state.hasProjector() || state.calibratedSize() == 0) {
 +      return false;
 +    }
 +
 +    const std::size_t measDim = static_cast<std::size_t>(state.calibratedSize());
 +    if (measDim > Acts::eBoundSize) {
++      if (rejectedByChi2Counter != nullptr) {
++        rejectedByChi2Counter->fetch_add(1, std::memory_order_relaxed);
++      }
 +      return true;
 +    }
 +
-+    return Acts::visit_measurement(measDim, [&](auto N) -> bool {
++    const bool rejected = Acts::visit_measurement(measDim, [&](auto N) -> bool {
 +      constexpr std::size_t kDim = decltype(N)::value;
 +      const Eigen::Matrix<double, kDim, Acts::eBoundSize> H =
 +          state.projector().template topRows<kDim>();
@@ -1764,7 +1873,9 @@ index b604f1cb..04771e2a 100644
 +
 +      Eigen::Matrix<double, kDim, 1> r = meas - H * pred;
 +      for (std::size_t row = 0; row < kDim; ++row) {
-+        if (H(row, Acts::eBoundPhi) != 0.0) {
++        // B1-7: only wrap phi when projector row selects eBoundPhi alone with unit weight.
++        if (H(row, Acts::eBoundPhi) == 1.0 &&
++            H.row(row).cwiseAbs().sum() == 1.0) {
 +          r(row) = Acts::detail::radian_sym(r(row));
 +        }
 +      }
@@ -1804,29 +1915,37 @@ index b604f1cb..04771e2a 100644
 +        return chi2 > StateChiSquaredPerNumberDoFCut * static_cast<double>(kDim);
 +      }
 +    });
++
++    if (rejected && rejectedByChi2Counter != nullptr) {
++      rejectedByChi2Counter->fetch_add(1, std::memory_order_relaxed);
++    }
++    return rejected;
 +  }
  };
  
  
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
 new file mode 100644
-index 00000000..f002256d
+index 00000000..53c6f3b2
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsKalmanFilter/test/KalmanFitterCovarianceInflation_test.cxx
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,692 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
-+// Focused unit tests for KalmanFitterTool / TrackFitterFunction fixes:
-+//  1) Athena 5x5 -> ACTS 6x6 conversion & single whole-matrix covariance inflation
-+//  2) 6x6 straight-line surface transport & confined-geometry beam clamping
-+//  3) 4-station FaserActsOutlierFinder (station == 0 IFT, z fallback, innovation chi2)
-+//  4) Real TrackFitterFunction 120-sigma outlier rejection & MeasurementCalibrator lifetime
++// Focused unit tests for MR B1 ablation switches (F2, F4, F5, F6) & fixes (B1-1..B1-7):
++//  1) F2: whole-matrix covariance scaling vs legacy near-pole diagonal explosion
++//  2) F4: real m_transportPropagator B-field transport (OFF & rotated ON),
++//         Option II B1-1 no-sign-flip covariance consistency, B1-2 clamped
++//         override inputVector transport, and B1-4 hit-0 clearance clamping
++//  3) F5: 4-station FaserActsOutlierFinder (legacy z<-2000 vs station==0 / z_F<-100)
++//  4) F6: pre-update innovation chi2 (legacy state.chi2() vs innovation chi2),
++//         B1-7 strict eBoundPhi wrapping, B1-6 unbiased residual non-pollution,
++//         real 4-plane 120-sigma outlier rejection, and MeasurementCalibrator lifetime
 +
 +// Include TrackFitterFunction.h first so EventPrimitives Eigen plugins load first.
 +#include "../src/TrackFitterFunction.h"
 +#include "../src/KalmanFitterHelpers.h"
 +
-+#include "FaserActsGeometry/FaserActsTrackTransport.h"
-+
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
 +#include "IdDictParser/IdDictParser.h"
 +
 +#include "Acts/Definitions/Units.hpp"
@@ -1841,12 +1960,16 @@ index 00000000..f002256d
 +#include "Acts/Geometry/TrackingVolume.hpp"
 +#include "Acts/Geometry/TrackingVolumeArrayCreator.hpp"
 +#include "Acts/MagneticField/ConstantBField.hpp"
++#include "Acts/Propagator/EigenStepper.hpp"
++#include "Acts/Propagator/Navigator.hpp"
++#include "Acts/Propagator/Propagator.hpp"
 +#include "Acts/Surfaces/PlaneSurface.hpp"
 +#include "Acts/Surfaces/RectangleBounds.hpp"
 +#include "Acts/Surfaces/SurfaceArray.hpp"
 +#include "Acts/Utilities/Helpers.hpp"
 +
 +#include <array>
++#include <atomic>
 +#include <cmath>
 +#include <filesystem>
 +#include <fstream>
@@ -1883,18 +2006,8 @@ index 00000000..f002256d
 +  return 0.5 * (cov + cov.transpose());
 +}
 +
-+void testCovarianceConversionAndInflation() {
-+  require(FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(nullptr)
-+              .isApprox(Acts::BoundSquareMatrix::Identity(), 0.0),
-+          "Null Athena covariance must fall back to Identity");
-+
++void testF2CovarianceInflation() {
 +  const Acts::BoundSquareMatrix actsCov = makeDenseSpdCovariance();
-+  Eigen::Matrix<double, 5, 5> atlasCov = actsCov.topLeftCorner<5, 5>();
-+  atlasCov.col(4) *= Acts::UnitConstants::MeV;
-+  atlasCov.row(4) *= Acts::UnitConstants::MeV;
-+  require((FaserActsKalman::convertAtlas5x5ToActsBoundCovariance(&atlasCov) - actsCov)
-+              .cwiseAbs().maxCoeff() < 1e-15,
-+          "Athena 5x5 -> ACTS 6x6 q/p unit conversion mismatch");
 +
 +  Acts::BoundSquareMatrix inflated = actsCov;
 +  require(FaserActsKalman::scaleSeedCovariance(inflated, 10.0), "scaleSeedCovariance(10) failed");
@@ -1905,7 +2018,7 @@ index 00000000..f002256d
 +      require(std::abs(r1 - r0) < 1e-14, "Whole-matrix inflation altered rho_ij");
 +    }
 +
-+  // Strongly coupled near-pole (tx, ty): |rho_{phi,theta}| = 0.9984, diag10 ratio = 5518.
++  // Strongly coupled near-pole (tx, ty): |rho_{phi,theta}| = 0.9984, diag10 ratio > 5000.
 +  constexpr double tx = 1.0e-3, ty = -1.0e-3, sigmaTx = 3.5e-4, sigmaTy = 1.0e-5;
 +  const double r2 = tx * tx + ty * ty, r = std::sqrt(r2);
 +  Eigen::Matrix2d J;
@@ -1940,40 +2053,12 @@ index 00000000..f002256d
 +  }
 +}
 +
-+void testStraightLineTransportAndBeamClamp() {
++void testF4PropagatorTransportAndClamping() {
 +  const Acts::GeometryContext gctx;
++  const Acts::MagneticFieldContext mfctx;
 +  const Acts::BoundSquareMatrix baseCov = makeDenseSpdCovariance();
-+  const Acts::Transform3 srcTrf = Acts::Translation3(1.5, -2.0, 100.0) *
-+                                  Acts::AngleAxis3(0.02, Acts::Vector3::UnitX()) *
-+                                  Acts::AngleAxis3(-0.015, Acts::Vector3::UnitY());
-+  auto srcSurf = Acts::Surface::makeShared<Acts::PlaneSurface>(srcTrf);
-+  auto dstSurf = Acts::Surface::makeShared<Acts::PlaneSurface>(
-+      Acts::Vector3{0.0, 0.0, 90.0}, Acts::Vector3{0.0, 0.0, -1.0});
 +
-+  const Acts::Vector3 dir = Acts::Vector3(0.03, -0.02, 1.0).normalized();
-+  Acts::BoundVector srcVec;
-+  srcVec << 0.4, -0.3, Acts::VectorHelpers::phi(dir),
-+      Acts::VectorHelpers::theta(dir), 0.01, 0.2;
-+  const Acts::BoundTrackParameters srcParams(
-+      srcSurf, srcVec, baseCov, Acts::ParticleHypothesis::muon());
-+
-+  const auto toDst = FaserActs::transportBoundStateStraightLine(gctx, srcParams, *dstSurf);
-+  require(toDst.has_value() && toDst->covariance().has_value(), "src -> dst transport failed");
-+  const auto back = FaserActs::transportBoundStateStraightLine(gctx, *toDst, *srcSurf);
-+  require(back.has_value() && back->covariance().has_value(), "dst -> src transport failed");
-+  require((back->parameters() - srcParams.parameters()).cwiseAbs().maxCoeff() < 1e-11 &&
-+              (back->covariance().value() - baseCov).cwiseAbs().maxCoeff() < 1e-11,
-+          "6x6 straight-line round-trip mismatch");
-+
-+  Acts::BoundVector parVec = srcVec;
-+  parVec[Acts::eBoundTheta] = 0.5 * std::numbers::pi;
-+  require(!FaserActs::transportBoundStateStraightLine(
-+               gctx, Acts::BoundTrackParameters(srcSurf, parVec, baseCov,
-+                                                Acts::ParticleHypothesis::muon()),
-+               *dstSurf).has_value(),
-+          "Parallel-to-plane ray must be rejected");
-+
-+  // Confined-subvolume path (unrotated z in [-1900, 2900]) via TrackingVolumeArrayCreator.
++  // Build unrotated & rotated tracking geometries for m_transportPropagator tests.
 +  auto makeBox = [](const Acts::Transform3& trf, const Acts::Vector3& h,
 +                    const std::shared_ptr<const Acts::TrackingVolumeArray>& sub,
 +                    const std::string& name) {
@@ -1990,21 +2075,211 @@ index 00000000..f002256d
 +  auto confined = tvac.trackingVolumeArray(gctx, {subA, subB}, Acts::binZ);
 +  auto worldUnrot = makeBox(Acts::Transform3(Acts::Translation3(0, 0, 500)),
 +                            {250, 250, 2600}, confined, "UnrotWorld");
-+  Acts::TrackingGeometry geoUnrot(worldUnrot);
-+  require(std::abs(FaserActs::clampBeamCoordToConfinedGeometry(geoUnrot, -1910.0) - (-1899.5)) < 1e-9 &&
-+              std::abs(FaserActs::clampBeamCoordToConfinedGeometry(geoUnrot, -10.0) - (-10.0)) < 1e-9,
-+          "Confined-subvolume unrotated beam clamp failed");
++  auto geoUnrot = std::make_shared<const Acts::TrackingGeometry>(worldUnrot);
 +
-+  // Rotated + translated Transform3 fallback path: x_A = z_F + 10 in [-1890, 2910].
++  // Confined-subvolume unrotated clamp + B1-4 hit-0 clearance check.
++  require(std::abs(FaserActsKalman::clampBeamCoordToConfinedGeometry(*geoUnrot, -1910.0) - (-1899.5)) < 1e-9 &&
++              std::abs(FaserActsKalman::clampBeamCoordToConfinedGeometry(*geoUnrot, -10.0) - (-10.0)) < 1e-9,
++          "Confined-subvolume unrotated beam clamp failed");
++  // B1-4: sensor at z = -1899.6 mm (within 0.5 mm of minConfined = -1900 mm);
++  // maxAllowed = -1899.7 mm must keep clamped start strictly inside (-1900, -1899.7].
++  const double clampedNearHit0 = FaserActsKalman::clampBeamCoordToConfinedGeometry(
++      *geoUnrot, -1910.0, Acts::Transform3::Identity(), 0.5, -1899.7);
++  require(clampedNearHit0 > -1900.0 && clampedNearHit0 <= -1899.7,
++          "B1-4: beam clamp pushed start plane past hit 0");
++
++  // Rotated + translated Transform3 clamp check: x_A = z_F + 10 in [-1890, 2910].
 +  const Acts::Transform3 rotShift =
 +      Acts::Translation3(10.0, 20.0, -30.0) *
 +      Acts::AngleAxis3(0.5 * std::numbers::pi, Acts::Vector3::UnitY());
-+  auto worldRot = makeBox(Acts::Transform3(Acts::Translation3(510, 20, -30)),
-+                          {2400, 200, 200}, noSub, "RotWorld");
-+  Acts::TrackingGeometry geoRot(worldRot);
-+  require(std::abs(FaserActs::clampBeamCoordToConfinedGeometry(geoRot, -1910.0, rotShift, 0.5) -
++  auto worldRotShift = makeBox(Acts::Transform3(Acts::Translation3(510, 20, -30)),
++                               {2400, 200, 200}, noSub, "RotShiftWorld");
++  Acts::TrackingGeometry geoRotShift(worldRotShift);
++  require(std::abs(FaserActsKalman::clampBeamCoordToConfinedGeometry(
++                       geoRotShift, -1910.0, rotShift, 0.5) -
 +                   (-1899.5)) < 1e-9,
 +          "Rotated+translated Transform3 beam clamp failed");
++
++  // Real vacuum B-field propagator (0.57 T dipole along +x_F in OFF, -z_A in ON).
++  const Acts::Transform3 rotY90(
++      Acts::AngleAxis3(0.5 * std::numbers::pi, Acts::Vector3::UnitY()));
++  auto worldRot = makeBox(Acts::Transform3(Acts::Translation3(500, 0, 0)),
++                          {2600, 250, 250}, noSub, "RotWorld");
++  auto geoRot = std::make_shared<const Acts::TrackingGeometry>(worldRot);
++
++  auto makeVacuumProp = [](const std::shared_ptr<const Acts::TrackingGeometry>& tg,
++                           const Acts::Vector3& bField) {
++    Acts::Navigator::Config navCfg{tg};
++    navCfg.resolvePassive = false;
++    navCfg.resolveMaterial = false;
++    navCfg.resolveSensitive = false;
++    auto logger = Acts::getDefaultLogger("TestTransportProp", Acts::Logging::WARNING);
++    auto navLogger = logger->cloneWithSuffix("Nav");
++    return Propagator(Stepper(std::make_shared<Acts::ConstantBField>(bField)),
++                      Acts::Navigator(navCfg, std::move(navLogger)),
++                      std::move(logger));
++  };
++
++  const Acts::Vector3 bFieldFaser(0.57 * Acts::UnitConstants::T, 0.0, 0.0);
++  const Acts::Vector3 bFieldRot = rotY90.linear() * bFieldFaser;
++  auto propOff = makeVacuumProp(geoUnrot, bFieldFaser);
++  auto propOn = makeVacuumProp(geoRot, bFieldRot);
++
++  // 1) Forward & backward B-field roundtrip with m_transportPropagator + Option II B1-1 check.
++  const Acts::Vector3 posFaser(1.5, -2.0, 100.0);
++  const Acts::Vector3 dirFaser = Acts::Vector3(0.03, -0.02, 1.0).normalized();
++  const double qopGeV = 0.01;  // 100 GeV
++
++  auto srcOff = FaserActs::makeTargetPlaneSurface(100.0, Acts::Transform3::Identity());
++  auto dstOff = FaserActs::makeTargetPlaneSurface(90.0, Acts::Transform3::Identity());
++  Acts::BoundVector vOff;
++  vOff << posFaser.y(), posFaser.x(),
++      Acts::VectorHelpers::phi(dirFaser), Acts::VectorHelpers::theta(dirFaser),
++      qopGeV, 0.0;
++  const Acts::BoundTrackParameters pOff(srcOff, vOff, baseCov, Acts::ParticleHypothesis::muon());
++
++  // Identical-surface fast-path check.
++  const auto idOff = FaserActsKalman::transportBoundStateWithPropagator(
++      propOff, gctx, mfctx, pOff, *srcOff);
++  require(idOff.has_value() &&
++              (idOff->parameters() - pOff.parameters()).cwiseAbs().maxCoeff() == 0.0 &&
++              (idOff->covariance().value() - baseCov).cwiseAbs().maxCoeff() == 0.0,
++          "Identical-surface fast-path altered parameters or covariance");
++
++  // B1-1: Option II surface-local covariance preserves loc0 (+y_F) correlation signs!
++  const Eigen::Matrix<double, 5, 5> persistedCov =
++      FaserActs::localPreservingActsToGeoModelCovariance(
++          baseCov, dirFaser, Acts::Transform3::Identity());
++  const Acts::BoundSquareMatrix restoredOffCov =
++      FaserActs::localPreservingGeoModelToActsCovariance(
++          persistedCov, dirFaser, Acts::Transform3::Identity());
++  require((restoredOffCov - baseCov).cwiseAbs().maxCoeff() < 1e-14,
++          "B1-1: Option II OFF roundtrip altered covariance");
++  require(restoredOffCov(Acts::eBoundLoc0, Acts::eBoundLoc1) *
++                  baseCov(Acts::eBoundLoc0, Acts::eBoundLoc1) >
++              0.0,
++          "B1-1: loc0 off-diagonal correlation sign was flipped");
++
++  // Transport 100 -> 90 mm (backward 10 mm) and back 90 -> 100 mm in 0.57 T field.
++  // With ACTS default surfaceTolerance = s_onSurfaceTolerance (1e-4 mm), the
++  // single 10 mm curved RKN4 step lands ~1.71e-6 mm from the plane (< 1e-4 mm),
++  // so SurfaceReached accepts it immediately and globalToLocal projects onto the
++  // plane without taking a second micro-step. Over the round trip the two ~1.71e-6 mm
++  // landing offsets accumulate to |d(time)| ~ 3.42e-6 mm and |d(loc0,loc1)| ~ 1.03e-7 mm
++  // (all << s_onSurfaceTolerance = 1e-4 mm), while angles/qOverP/covariance stay < 1e-9.
++  const auto toDstOff = FaserActsKalman::transportBoundStateWithPropagator(
++      propOff, gctx, mfctx, pOff, *dstOff);
++  require(toDstOff.has_value() && toDstOff->covariance().has_value(),
++          "OFF B-field transport 100 -> 90 mm failed");
++  const auto backOff = FaserActsKalman::transportBoundStateWithPropagator(
++      propOff, gctx, mfctx, *toDstOff, *srcOff);
++  require(backOff.has_value() && backOff->covariance().has_value(),
++          "OFF B-field return transport 90 -> 100 mm failed");
++  const Acts::BoundVector rtDiff =
++      (backOff->parameters() - pOff.parameters()).cwiseAbs();
++  require(rtDiff[Acts::eBoundLoc0] < 1e-6 && rtDiff[Acts::eBoundLoc1] < 1e-6 &&
++              rtDiff[Acts::eBoundPhi] < 1e-9 && rtDiff[Acts::eBoundTheta] < 1e-9 &&
++              rtDiff[Acts::eBoundQOverP] < 1e-9 && rtDiff[Acts::eBoundTime] < 1e-5 &&
++              (backOff->covariance().value() - baseCov).cwiseAbs().maxCoeff() < 1e-9,
++          "OFF B-field propagator round-trip mismatch");
++
++  // Confirm with tightened surfaceTolerance (1e-8 mm, default stepTolerance = 1e-4)
++  // that the ~3.4e-6 residual above is strictly ACTS surfaceTolerance landing and
++  // that backward+forward B-field state/covariance/Jacobian transport closes to machine precision.
++  {
++    Acts::PropagatorOptions<> tightBwd(gctx, mfctx);
++    tightBwd.direction = Acts::Direction::Backward;
++    tightBwd.maxSteps = 10000;
++    tightBwd.pathLimit = 10.0 * Acts::UnitConstants::m;
++    tightBwd.surfaceTolerance = 1e-8;
++    const auto rBwd = propOff.propagate(pOff, *dstOff, tightBwd);
++    require(rBwd.ok() && rBwd.value().endParameters.has_value() &&
++                rBwd.value().transportJacobian.has_value(),
++            "Tight surfaceTolerance backward propagation failed");
++
++    Acts::PropagatorOptions<> tightFwd(gctx, mfctx);
++    tightFwd.direction = Acts::Direction::Forward;
++    tightFwd.maxSteps = 10000;
++    tightFwd.pathLimit = 10.0 * Acts::UnitConstants::m;
++    tightFwd.surfaceTolerance = 1e-8;
++    const auto rFwd = propOff.propagate(*rBwd.value().endParameters, *srcOff, tightFwd);
++    require(rFwd.ok() && rFwd.value().endParameters.has_value() &&
++                rFwd.value().transportJacobian.has_value(),
++            "Tight surfaceTolerance forward propagation failed");
++    const auto& ep = *rFwd.value().endParameters;
++    require((ep.parameters() - pOff.parameters()).cwiseAbs().maxCoeff() < 1e-12 &&
++                (ep.covariance().value() - baseCov).cwiseAbs().maxCoeff() < 1e-12 &&
++                (*rFwd.value().transportJacobian * *rBwd.value().transportJacobian -
++                 Acts::BoundMatrix::Identity()).cwiseAbs().maxCoeff() < 1e-12,
++            "Tight surfaceTolerance B-field round-trip did not close to 1e-12");
++  }
++
++  // Rotated ON conjugacy check: Option II cov + rotated target planes + rotated B-field!
++  const Acts::Vector3 dirOn = (rotY90.linear() * dirFaser).normalized();
++  auto srcOn = FaserActs::makeTargetPlaneSurface(100.0, rotY90);
++  auto dstOn = FaserActs::makeTargetPlaneSurface(90.0, rotY90);
++  Acts::BoundVector vOn;
++  vOn << posFaser.y(), posFaser.x(),
++      Acts::VectorHelpers::phi(dirOn), Acts::VectorHelpers::theta(dirOn),
++      qopGeV, 0.0;
++  const Acts::BoundSquareMatrix covOn =
++      FaserActs::localPreservingGeoModelToActsCovariance(persistedCov, dirFaser, rotY90);
++  const Acts::BoundTrackParameters pOn(srcOn, vOn, covOn, Acts::ParticleHypothesis::muon());
++
++  const auto toDstOn = FaserActsKalman::transportBoundStateWithPropagator(
++      propOn, gctx, mfctx, pOn, *dstOn);
++  require(toDstOn.has_value() && toDstOn->covariance().has_value(),
++          "ON rotated B-field transport 100 -> 90 mm failed");
++  const Acts::Vector3 endPosOff = toDstOff->position(gctx);
++  const Acts::Vector3 endPosOnInFaser = rotY90.inverse() * toDstOn->position(gctx);
++  require((endPosOnInFaser - endPosOff).norm() < 1e-9,
++          "OFF vs ON rotated B-field transport position conjugacy mismatch");
++  require(std::abs(toDstOn->parameters()[Acts::eBoundLoc0] -
++                   toDstOff->parameters()[Acts::eBoundLoc0]) < 1e-9 &&
++              std::abs(toDstOn->parameters()[Acts::eBoundLoc1] -
++                       toDstOff->parameters()[Acts::eBoundLoc1]) < 1e-9,
++          "OFF vs ON local (loc0, loc1) conjugacy mismatch");
++  const Eigen::Matrix<double, 5, 5> endCovOffFaser =
++      FaserActs::localPreservingActsToGeoModelCovariance(
++          toDstOff->covariance().value(), toDstOff->direction(), Acts::Transform3::Identity());
++  const Eigen::Matrix<double, 5, 5> endCovOnFaser =
++      FaserActs::localPreservingActsToGeoModelCovariance(
++          toDstOn->covariance().value(), toDstOn->direction(), rotY90);
++  require((endCovOnFaser - endCovOffFaser).cwiseAbs().maxCoeff() < 1e-9,
++          "B1-1: OFF vs ON transported Option II 5x5 covariance mismatch");
++
++  // B1-2: override inputVector on unclamped desiredOrigin = -1910 mm transported
++  // onto clamped target plane (-1899.5 mm) shifts (loc0, loc1) cleanly along trajectory.
++  const double desiredOrigin = -1910.0;
++  const double clampedOrigin =
++      FaserActsKalman::clampBeamCoordToConfinedGeometry(*geoUnrot, desiredOrigin);
++  require(std::abs(clampedOrigin - (-1899.5)) < 1e-9, "Unexpected B1-2 clampedOrigin");
++  auto unclampedSurf = FaserActs::makeTargetPlaneSurface(desiredOrigin, Acts::Transform3::Identity());
++  auto clampedSurf = FaserActs::makeTargetPlaneSurface(clampedOrigin, Acts::Transform3::Identity());
++  auto propZeroB = makeVacuumProp(geoUnrot, Acts::Vector3::Zero());
++  Acts::BoundVector overrideVec;
++  overrideVec << 2.0, -1.0, Acts::VectorHelpers::phi(dirFaser),
++      Acts::VectorHelpers::theta(dirFaser), qopGeV, 0.0;
++  const Acts::BoundTrackParameters overrideSrc(
++      unclampedSurf, overrideVec, std::nullopt, Acts::ParticleHypothesis::muon());
++  const auto overrideTransported = FaserActsKalman::transportBoundStateWithPropagator(
++      propZeroB, gctx, mfctx, overrideSrc, *clampedSurf);
++  require(overrideTransported.has_value(), "B1-2 override transport failed");
++  const double dzShift = clampedOrigin - desiredOrigin;  // +10.5 mm
++  const double expectedLoc0 = 2.0 + (dirFaser.y() / dirFaser.z()) * dzShift;
++  const double expectedLoc1 = -1.0 + (dirFaser.x() / dirFaser.z()) * dzShift;
++  require(std::abs(overrideTransported->parameters()[Acts::eBoundLoc0] - expectedLoc0) < 1e-9 &&
++              std::abs(overrideTransported->parameters()[Acts::eBoundLoc1] - expectedLoc1) < 1e-9,
++          "B1-2: clamped override inputVector did not shift (loc0, loc1) to clamped plane");
++
++  // Parallel-to-plane ray must be rejected.
++  Acts::BoundVector parVec = vOff;
++  parVec[Acts::eBoundTheta] = 0.5 * std::numbers::pi;
++  require(!FaserActsKalman::transportBoundStateWithPropagator(
++               propOff, gctx, mfctx,
++               Acts::BoundTrackParameters(srcOff, parVec, baseCov, Acts::ParticleHypothesis::muon()),
++               *dstOff).has_value(),
++          "Parallel-to-plane ray must be rejected");
 +}
 +
 +class TestFaserSCTCluster final : public Tracker::FaserSCT_Cluster {
@@ -2046,7 +2321,7 @@ index 00000000..f002256d
 +  }
 +};
 +
-+void testFourStationOutlierFinder(const FaserSCT_ID& sctId) {
++void testF5AndF6OutlierFinder(const FaserSCT_ID& sctId) {
 +  TestFaserSCTCluster clusIft(sctId.strip_id(0, 1, 0, -1, 0, 100), Amg::Vector3D(1, 2, -1860.15));
 +  TestFaserSCTCluster clusSt1(sctId.strip_id(1, 0, 0, -1, 0, 200), Amg::Vector3D(1, 2, 0.0));
 +  TestFaserSCTCluster clusSt2(sctId.strip_id(2, 1, 1, 1, 0, 300), Amg::Vector3D(1, 2, 1200.0));
@@ -2099,37 +2374,91 @@ index 00000000..f002256d
 +  const auto s2dIn = add2D({1.0, -1.0});
 +  const auto s2dOut = add2D({150.0, 0.0});
 +
++  // B1-7: mixed projector row [H(0, loc0)=1, H(0, phi)=1] with large linear residual
++  // 2*pi must NOT be wrapped by radian_sym!
++  const auto sMixedPhi = traj.addTrackState(mask);
++  {
++    auto st = traj.getTrackState(sMixedPhi);
++    st.allocateCalibrated(1);
++    st.predicted().setZero();
++    st.predictedCovariance() = Acts::BoundSquareMatrix::Identity() * 1e-6;
++    st.template calibrated<1>()(0) = 2.0 * std::numbers::pi;
++    st.template calibratedCovariance<1>()(0, 0) = 1e-6;
++    Eigen::Matrix<double, 1, Acts::eBoundSize> H = Eigen::Matrix<double, 1, Acts::eBoundSize>::Zero();
++    H(0, Acts::eBoundLoc0) = 1.0;
++    H(0, Acts::eBoundPhi) = 1.0;
++    st.setProjector(H);
++    st.setUncalibratedSourceLink(Acts::SourceLink{IndexSourceLink({}, static_cast<Index>(sMixedPhi), &clusSt1)});
++  }
++
 +  auto eval = [&](const FaserActsOutlierFinder& f, std::size_t idx) {
 +    return f.operator()<Acts::VectorMultiTrajectory>(traj.getTrackState(idx));
 +  };
 +
-+  FaserActsOutlierFinder base{};
-+  base.idHelper = &sctId;
-+  require(!eval(base, sSt1) && !eval(base, sPhi) && !eval(base, s2dIn) &&
-+              !eval(base, sNullIn) && !eval(base, sNoSl),
-+          "Inlier / phi-wrapped / null-inlier states must not be rejected");
-+  require(eval(base, sOut) && eval(base, s2dOut) && eval(base, sSing) && eval(base, sNullOut),
-+          "High-innovation (1D/2D/null-cluster) and singular states must be rejected");
++  // Default-constructed FaserActsOutlierFinder enables both F5 (station==0 IFT)
++  // and F6 (pre-update innovation chi2) by default.
++  FaserActsOutlierFinder defaults{};
++  require(defaults.useStationIdForIFT && defaults.usePreUpdateInnovationChi2,
++          "FaserActsOutlierFinder must enable UseStationIdForIFT and UsePreUpdateInnovationChi2 by default");
 +
++  // Explicit legacy opt-out mode (useStationIdForIFT=false, usePreUpdateInnovationChi2=false):
++  FaserActsOutlierFinder legacy{};
++  legacy.idHelper = &sctId;
++  legacy.removeIFTClusters = true;
++  legacy.useStationIdForIFT = false;
++  legacy.usePreUpdateInnovationChi2 = false;
++  require(!eval(legacy, sIft), "Legacy F5=false must NOT catch IFT at -1860.15 mm (z < -2000)");
++  require(!eval(legacy, sOut), "Legacy F6=false must NOT reject pre-update state with unset state.chi2()");
++
++  // F6=true (innovation chi2 enabled) + B1-7 mixed-row phi wrap check.
++  std::atomic<std::size_t> nRej{0};
++  FaserActsOutlierFinder innov{};
++  innov.idHelper = &sctId;
++  innov.usePreUpdateInnovationChi2 = true;
++  innov.rejectedByChi2Counter = &nRej;
++  require(!eval(innov, sSt1) && !eval(innov, sPhi) && !eval(innov, s2dIn) &&
++              !eval(innov, sNullIn) && !eval(innov, sNoSl),
++          "F6: inlier / unit-phi-wrapped / null-inlier states must not be rejected");
++  require(eval(innov, sOut) && eval(innov, s2dOut) && eval(innov, sSing) &&
++              eval(innov, sNullOut) && eval(innov, sMixedPhi),
++          "F6/B1-7: high-innovation (1D/2D/null/mixed-phi) and singular states must be rejected");
++  require(nRej.load() == 5u, "F6 diagnostic rejection counter mismatch");
++
++  // F5=true: station == 0 and z_F < -100 mm fallback.
 +  FaserActsOutlierFinder iftById{};
 +  iftById.idHelper = &sctId;
 +  iftById.removeIFTClusters = true;
++  iftById.useStationIdForIFT = true;
++  iftById.usePreUpdateInnovationChi2 = true;
 +  require(eval(iftById, sIft) && !eval(iftById, sSt1) && !eval(iftById, sNullIn),
-+          "IFT removal via station == 0 failed");
++          "F5: IFT removal via station == 0 failed");
 +
 +  FaserActsOutlierFinder iftByZ{};
 +  iftByZ.removeIFTClusters = true;
++  iftByZ.useStationIdForIFT = true;
++  iftByZ.usePreUpdateInnovationChi2 = true;
 +  require(eval(iftByZ, sIft) && !eval(iftByZ, sSt1),
-+          "IFT z_F < -100 mm fallback missed real IFT at -1860.15 mm");
++          "F5: IFT z_F < -100 mm fallback missed real IFT at -1860.15 mm");
 +
 +  FaserActsOutlierFinder byZ{};
 +  byZ.excludeClusterByZ = true;
 +  byZ.cluster_z = 1201.0;
++  byZ.usePreUpdateInnovationChi2 = true;
 +  require(eval(byZ, sSt2) && !eval(byZ, sIft) && !eval(byZ, sSt1), "excludeClusterByZ failed");
 +
 +  FaserActsOutlierFinder byPtr{};
 +  byPtr.excludedCluster = &clusSt1;
++  byPtr.usePreUpdateInnovationChi2 = true;
 +  require(eval(byPtr, sSt1) && !eval(byPtr, sSt2), "excludedCluster failed");
++
++  // B1-6: with +inf innovation cut (as set in getUnbiasedResidualImpl), even sOut is NOT rejected
++  // unless explicitly excluded, and isExplicitlyExcludedCluster distinguishes station==0 from sOut.
++  FaserActsOutlierFinder unbiasedIft = iftById;
++  unbiasedIft.StateChiSquaredPerNumberDoFCut = std::numeric_limits<double>::infinity();
++  require(eval(unbiasedIft, sIft) && !eval(unbiasedIft, sOut) &&
++              unbiasedIft.isExplicitlyExcludedCluster(&clusIft) &&
++              !unbiasedIft.isExplicitlyExcludedCluster(&clusSt2),
++          "B1-6: unbiased residual mode polluted by unrelated innovation outlier");
 +}
 +
 +class TestPlaneDetElem final : public Acts::DetectorElementBase {
@@ -2146,7 +2475,7 @@ index 00000000..f002256d
 +  std::shared_ptr<Acts::PlaneSurface> m_surf;
 +};
 +
-+void testRealFitterRejectsOutlier(const FaserSCT_ID& sctId) {
++void testRealFitterRejectsOutlierAndB16(const FaserSCT_ID& sctId) {
 +  const Acts::GeometryContext gctx;
 +  const Acts::MagneticFieldContext mfctx;
 +  const Acts::CalibrationContext calibctx;
@@ -2183,11 +2512,13 @@ index 00000000..f002256d
 +  const Acts::BoundTrackParameters initParams(
 +      startSurf, initVec, initCov, Acts::ParticleHypothesis::muon());
 +
++  // Plane 0 is station 0 (IFT), planes 1..3 are stations 1..2; plane 2 has a 120-sigma outlier.
 +  std::vector<TestFaserSCTCluster> clusters;
 +  clusters.reserve(4);
 +  for (std::size_t i = 0; i < 4; ++i) {
 +    const double dz = planeZs[i] - 50.0;
-+    clusters.emplace_back(sctId.strip_id(1 + static_cast<int>(i / 2), static_cast<int>(i % 2), 0, -1, 0, 10),
++    const int station = (i == 0) ? 0 : (1 + static_cast<int>((i - 1) / 2));
++    clusters.emplace_back(sctId.strip_id(station, static_cast<int>(i % 3), 0, -1, 0, 10),
 +                          Amg::Vector3D(0.02 * dz, -0.01 * dz, planeZs[i]));
 +  }
 +  std::vector<Acts::SourceLink> sourceLinks;
@@ -2213,33 +2544,77 @@ index 00000000..f002256d
 +        return MeasurementCalibratorAdapter(MeasurementCalibrator(), m);
 +      }(measurements);
 +
-+  auto runWithCut = [&](double cut) {
++  auto runWithFinder = [&](FaserActsOutlierFinder finder) {
 +    FaserActsTrackContainer tracks(std::make_shared<Acts::VectorTrackContainer>(),
 +                                   std::make_shared<Acts::VectorMultiTrajectory>());
-+    FaserActsOutlierFinder finder{};
-+    finder.StateChiSquaredPerNumberDoFCut = cut;
-+    finder.idHelper = &sctId;
 +    auto res = (*fitter)(sourceLinks, initParams, opts, calibrator, finder, tracks);
 +    require(res.ok(), "Real TrackFitterFunction fit failed");
 +    return std::make_pair(static_cast<std::size_t>(res.value().nMeasurements()),
 +                          static_cast<std::size_t>(res.value().nOutliers()));
 +  };
 +
-+  const auto [nMeasProd, nOutProd] = runWithCut(10000.0);
-+  require(nMeasProd == 3u && nOutProd == 1u, "Production cut must reject 120-sigma outlier");
-+  const auto [nMeasLoose, nOutLoose] = runWithCut(1.0e9);
-+  require(nMeasLoose == 4u && nOutLoose == 0u, "Loose cut control arm must retain all 4 hits");
++  // 1) F6=false (legacy BASE_A): retains all 4 hits even with 120-sigma outlier.
++  FaserActsOutlierFinder fLegacy{};
++  fLegacy.StateChiSquaredPerNumberDoFCut = 10000.0;
++  fLegacy.usePreUpdateInnovationChi2 = false;
++  fLegacy.idHelper = &sctId;
++  const auto [nMeasLeg, nOutLeg] = runWithFinder(fLegacy);
++  require(nMeasLeg == 4u && nOutLeg == 0u,
++          "Legacy F6=false must retain all 4 hits (exact BASE_A)");
++
++  // 2) F6=true with production cut 10000: rejects 120-sigma outlier on plane 2.
++  std::atomic<std::size_t> nChi2Rej{0};
++  FaserActsOutlierFinder fProd{};
++  fProd.StateChiSquaredPerNumberDoFCut = 10000.0;
++  fProd.usePreUpdateInnovationChi2 = true;
++  fProd.idHelper = &sctId;
++  fProd.rejectedByChi2Counter = &nChi2Rej;
++  const auto [nMeasProd, nOutProd] = runWithFinder(fProd);
++  require(nMeasProd == 3u && nOutProd == 1u && nChi2Rej.load() == 1u,
++          "F6=true production cut must reject 120-sigma outlier");
++
++  // 3) F6=true with loose cut control arm: retains all 4 hits.
++  FaserActsOutlierFinder fLoose = fProd;
++  fLoose.StateChiSquaredPerNumberDoFCut = 1.0e9;
++  fLoose.rejectedByChi2Counter = nullptr;
++  const auto [nMeasLoose, nOutLoose] = runWithFinder(fLoose);
++  require(nMeasLoose == 4u && nOutLoose == 0u,
++          "F6=true loose cut control arm must retain all 4 hits");
++
++  // 4) B1-6: unbiased residual mode (removeIFTClusters=true, F5=true, cut=+inf)
++  // marks ONLY station==0 plane 0 as OutlierFlag, NOT downstream 120-sigma plane 2!
++  FaserActsOutlierFinder fUnbiased{};
++  fUnbiased.removeIFTClusters = true;
++  fUnbiased.useStationIdForIFT = true;
++  fUnbiased.usePreUpdateInnovationChi2 = true;
++  fUnbiased.StateChiSquaredPerNumberDoFCut = std::numeric_limits<double>::infinity();
++  fUnbiased.idHelper = &sctId;
++  FaserActsTrackContainer tracksB16(std::make_shared<Acts::VectorTrackContainer>(),
++                                    std::make_shared<Acts::VectorMultiTrajectory>());
++  auto resB16 = (*fitter)(sourceLinks, initParams, opts, calibrator, fUnbiased, tracksB16);
++  require(resB16.ok(), "B1-6 real fitter run failed");
++  require(resB16.value().nMeasurements() == 3u && resB16.value().nOutliers() == 1u,
++          "B1-6: expected exactly 1 outlier (station==0 IFT plane)");
++  std::size_t nExcludedOutliers = 0;
++  for (const auto& st : resB16.value().trackStatesReversed()) {
++    if (!st.typeFlags().test(Acts::TrackStateFlag::OutlierFlag)) continue;
++    const auto sl = st.getUncalibratedSourceLink().template get<IndexSourceLink>();
++    require(sl.hit() == &clusters[0] && fUnbiased.isExplicitlyExcludedCluster(sl.hit()),
++            "B1-6: unexpected non-IFT outlier returned in unbiased residual fit");
++    ++nExcludedOutliers;
++  }
++  require(nExcludedOutliers == 1u, "B1-6: expected exactly 1 IFT outlier state");
 +}
 +
 +}  // namespace
 +
 +int main() {
 +  try {
-+    testCovarianceConversionAndInflation();
-+    testStraightLineTransportAndBeamClamp();
++    testF2CovarianceInflation();
++    testF4PropagatorTransportAndClamping();
 +    FourStationSctIdFixture idFixture;
-+    testFourStationOutlierFinder(idFixture.sctId);
-+    testRealFitterRejectsOutlier(idFixture.sctId);
++    testF5AndF6OutlierFinder(idFixture.sctId);
++    testRealFitterRejectsOutlierAndB16(idFixture.sctId);
 +    std::cout << "KalmanFitterCovarianceInflation_test: ALL CHECKS PASSED\n";
 +    return 0;
 +  } catch (const std::exception& error) {

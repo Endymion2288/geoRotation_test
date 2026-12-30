@@ -1,0 +1,845 @@
+From f7b2d67e0936f1ed934047764471ba8fee0d4a7a Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:57:38 +0100
+Subject: [PATCH] fix(FaserActsGeometry): eliminate passive overlaps, preserve
+ St0 material plane, and fix approach ownership
+
+---
+ .../FaserActsGeometry/CuboidVolumeBuilder.h   |  14 +-
+ .../FaserActsGeometry/FaserActsLayerBuilder.h |   2 +
+ .../src/CuboidVolumeBuilder.cxx               |  66 ++++--
+ .../src/FaserActsLayerBuilder.cxx             | 222 ++++++++++++++----
+ .../src/FaserActsTrackingGeometrySvc.cxx      |  21 ++
+ .../src/FaserActsTrackingGeometrySvc.h        |   6 +
+ .../test/FaserActsFrameTransforms_test.cxx    | 135 +++++++++++
+ .../test/FaserActsGeometryBoundary_test.py    |  37 ++-
+ 8 files changed, 425 insertions(+), 78 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h
+index 87cd8e0a..3cc2c80b 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h
+@@ -10,9 +10,11 @@
+ 
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ #include "Acts/Geometry/GeometryContext.hpp"
+ #include "Acts/Geometry/ITrackingVolumeBuilder.hpp"
++#include "Acts/Geometry/ProtoLayer.hpp"
+ #include "Acts/Definitions/Common.hpp"
+ #include "Acts/Definitions/Algebra.hpp"
+ #include "Acts/Geometry/GenericApproachDescriptor.hpp"
+@@ -74,8 +76,12 @@ class CuboidVolumeBuilder : public Acts::ITrackingVolumeBuilder {
+     size_t binsX = 1;
+     // Bins in Y direction
+     size_t binsY = 1;
+-    // The approach descriptor
+-    Acts::GenericApproachDescriptor *approachDescriptor = nullptr;
++    // Approach surfaces owned via shared_ptr (safe across Config copies and repeated builds)
++    std::vector<std::shared_ptr<const Acts::Surface>> approachSurfaces;
++    // Optional explicit ProtoLayer carrying envelope along the beam axis
++    std::optional<Acts::ProtoLayer> protoLayer = std::nullopt;
++    // Optional explicit layer half-thickness along the beam axis [mm]
++    double layerHalfThickness = 0.0;
+   };
+ 
+   /// @brief This struct stores the data for the construction of a cuboid
+@@ -115,12 +121,12 @@ class CuboidVolumeBuilder : public Acts::ITrackingVolumeBuilder {
+   /// @brief Constructor that sets the config
+   ///
+   /// @param [in] cfg Configuration of the detector
+-  CuboidVolumeBuilder(Config& cfg) : m_cfg(cfg) {}
++  CuboidVolumeBuilder(const Config& cfg) : m_cfg(cfg) {}
+ 
+   /// @brief Setter of the config
+   ///
+   /// @param [in] cfg Configuration that is set
+-  void setConfig(Config& cfg) { m_cfg = cfg; }
++  void setConfig(const Config& cfg) { m_cfg = cfg; }
+ 
+   /// @brief This function creates a surface with a given configuration. A
+   /// detector element is attached if the template parameter is non-void.
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsLayerBuilder.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsLayerBuilder.h
+index 52aa7524..488c6c0c 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsLayerBuilder.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsLayerBuilder.h
+@@ -59,6 +59,8 @@ public:
+     std::shared_ptr<std::vector<std::shared_ptr<const FaserActsDetectorElement>>> elementStore;
+     std::shared_ptr<std::map<Identifier, Acts::GeometryIdentifier>> identifierMap;
+     std::pair<size_t, size_t> MaterialBins = {30, 30};
++    double IFTLayerEnvelopeMarginMm = 7.0;
++    double SpectrometerLayerEnvelopeMarginMm = 2.0;
+     int station;
+     int plane;
+   };
+diff --git a/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx b/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
+index 29d9a29a..9f87510e 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/CuboidVolumeBuilder.cxx
+@@ -14,6 +14,7 @@
+ #include "Acts/Geometry/LayerArrayCreator.hpp"
+ #include "Acts/Geometry/LayerCreator.hpp"
+ #include "Acts/Geometry/PlaneLayer.hpp"
++#include "Acts/Geometry/ProtoLayer.hpp"
+ #include "Acts/Geometry/SurfaceArrayCreator.hpp"
+ #include "Acts/Geometry/TrackingGeometry.hpp"
+ #include "Acts/Geometry/TrackingVolume.hpp"
+@@ -30,6 +31,11 @@
+ #include "Acts/Definitions/Units.hpp"
+ #include "Acts/Definitions/Algebra.hpp"
+ 
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <stdexcept>
++
+ 
+ namespace FaserActs{
+ 
+@@ -76,13 +82,29 @@ std::shared_ptr<const Acts::Layer> CuboidVolumeBuilder::buildLayer(
+   lCfg.surfaceArrayCreator = std::make_shared<const Acts::SurfaceArrayCreator>();
+   Acts::LayerCreator layerCreator(lCfg);
+ 
+-  std::unique_ptr<Acts::ApproachDescriptor> ap(cfg.approachDescriptor);
++  std::unique_ptr<Acts::ApproachDescriptor> ap = nullptr;
++  if (!cfg.approachSurfaces.empty()) {
++    ap = std::make_unique<Acts::GenericApproachDescriptor>(cfg.approachSurfaces);
++  }
+   auto binningValue = fgctx->beamAxis();
+ 
+   if ( !cfg.surfaces.empty() ) {
++    using namespace Acts::UnitLiterals;
++    std::optional<Acts::ProtoLayer> protoLayer = cfg.protoLayer;
++    if (!protoLayer.has_value() && cfg.surfaceCfg.thickness > 0.0) {
++      const double layerPos = cfg.surfaceCfg.position[binningValue];
++      Acts::ProtoLayer pl(gctx, cfg.surfaces);
++      if (pl.range(binningValue) < 1e-3_mm &&
++          std::abs(pl.medium(binningValue) - layerPos) < 1e-2_mm) {
++        const double thickness = cfg.surfaceCfg.thickness * 1_mm;
++        const double halfThick = thickness - std::min(1.0_mm, 0.1 * thickness);
++        pl.envelope[binningValue] = {halfThick, halfThick};
++        protoLayer = pl;
++      }
++    }
+     return layerCreator.planeLayer(gctx, cfg.surfaces, cfg.binsX, cfg.binsY,
+-                                 binningValue, std::nullopt, trafo,
+-				 std::move(ap));
++                                 binningValue, protoLayer, trafo,
++                                 std::move(ap));
+   } else {
+     return layerCreator.planeLayer(gctx, {cfg.surface}, cfg.binsX, cfg.binsY,
+                                  binningValue, std::nullopt, trafo, std::move(ap));
+@@ -98,29 +120,27 @@ std::pair<double, double> CuboidVolumeBuilder::binningRange(
+   
+   const Acts::BinningValue beamAxis = fgctx->beamAxis();
+ 
++  // Outer clearance beyond outermost active layers so Acts::LayerArrayCreator
++  // creates non-degenerate leading (lay=1) and trailing (lay=7) navigation
++  // layers cleanly above float32 rounding while staying strictly inside the
++  // 100 mm Station cuboid even at the max validated 9.0 mm IFT envelope margin.
++  constexpr double kOuterNavLayerMargin = 1.0_mm;
++
+   // Construct return value
+   std::pair<double, double> minMax = std::make_pair(
+       std::numeric_limits<double>::max(), -std::numeric_limits<double>::max());
+   for (const auto& layercfg : cfg.layerCfg) {
+-	  auto pos = layercfg.surfaceCfg.position[beamAxis];
+-    // Test if new extreme is found and set it
+-    
+-    // For Faser, the thickness of each layer is about 5 mm due to staggering structure of SCTs
+-    //if (layercfg.surfaceCfg.position.z() - 1_um < minMax.first) {
+-      //minMax.first = layercfg.surfaceCfg.position.z() - 1_um;
+-    //if (layercfg.surfaceCfg.position.z() - 8_mm < minMax.first) {
+-    //  minMax.first = layercfg.surfaceCfg.position.z() - 8_mm;
+-    //}
+-    if (pos - 8_mm < minMax.first) {
+-      minMax.first = pos - 8_mm;
++    const double pos = layercfg.surfaceCfg.position[beamAxis];
++    const double halfSpan = (layercfg.layerHalfThickness > 0.0)
++        ? (layercfg.layerHalfThickness + kOuterNavLayerMargin)
++        : ((layercfg.surfaceCfg.thickness > 0.0)
++               ? (layercfg.surfaceCfg.thickness * 1_mm)
++               : 8_mm);
++    if (pos - halfSpan < minMax.first) {
++      minMax.first = pos - halfSpan;
+     }
+-    //if (layercfg.surfaceCfg.position.z() + 1_um > minMax.second) {
+-      //minMax.second = layercfg.surfaceCfg.position.z() + 1_um;
+-    //if (layercfg.surfaceCfg.position.z() + 8_mm > minMax.second) {
+-    //  minMax.second = layercfg.surfaceCfg.position.z() + 8_mm;
+-    //}
+-    if (pos + 8_mm > minMax.second) {
+-      minMax.second = pos + 8_mm;
++    if (pos + halfSpan > minMax.second) {
++      minMax.second = pos + halfSpan;
+     }
+   }
+   return minMax;
+@@ -197,6 +217,10 @@ std::shared_ptr<Acts::TrackingVolume> CuboidVolumeBuilder::buildVolume(
+ Acts::MutableTrackingVolumePtr CuboidVolumeBuilder::trackingVolume(
+     const Acts::GeometryContext& gctx, Acts::TrackingVolumePtr /*unused*/,
+     Acts::VolumeBoundsPtr /*unused*/) const {
++  if (m_cfg.volumeCfg.empty()) {
++    throw std::invalid_argument(
++        "FaserActs::CuboidVolumeBuilder::trackingVolume: volumeCfg is empty");
++  }
+   
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+   
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+index 64dc445f..b24534f4 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+@@ -32,7 +32,11 @@
+ #include "Acts/Definitions/Units.hpp"
+ #include "Acts/Utilities/BinningType.hpp"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <stdexcept>
++#include <string>
++#include <vector>
+ 
+ using Acts::Surface;
+ using Acts::Transform3;
+@@ -40,6 +44,66 @@ using Acts::Translation3;
+ 
+ using namespace Acts::UnitLiterals;
+ 
++namespace {
++
++struct ScintChildDesc {
++  double xpos{0.0};
++  double ypos{0.0};
++  double zpos{0.0};
++  double xhl{0.0};
++  double yhl{0.0};
++  double zhl{0.0};
++  std::string name;
++};
++
++// Split coincident scintillator/wrapping child volumes (maximal contiguous runs
++// with |dz| < 1e-3 mm and |dzhl| < 1e-3 mm) into contiguous non-overlapping
++// slabs partitioning [zCenter - meanZhl, zCenter + meanZhl] equally, preserving
++// exact volume counts and downstream silicon volume IDs.
++void splitCoincidentScintChildren(std::vector<ScintChildDesc>& children) {
++  if (children.size() < 2) {
++    return;
++  }
++  std::stable_sort(children.begin(), children.end(),
++                   [](const ScintChildDesc& lhs, const ScintChildDesc& rhs) {
++                     if (lhs.zpos != rhs.zpos) {
++                       return lhs.zpos < rhs.zpos;
++                     }
++                     return lhs.zhl < rhs.zhl;
++                   });
++  for (size_t k = 0; k < children.size(); ) {
++    size_t end = k + 1;
++    if (children[k].zhl > 0.0) {
++      while (end < children.size() &&
++             std::abs(children[end].zpos - children[k].zpos) < 1e-3 &&
++             std::abs(children[end].zhl - children[k].zhl) < 1e-3) {
++        ++end;
++      }
++    }
++    const size_t count = end - k;
++    if (count >= 2) {
++      double sumZ = 0.0;
++      double sumZhl = 0.0;
++      for (size_t idx = k; idx < end; ++idx) {
++        sumZ += children[idx].zpos;
++        sumZhl += children[idx].zhl;
++      }
++      const double zCenter = sumZ / static_cast<double>(count);
++      const double meanZhl = sumZhl / static_cast<double>(count);
++      const double sliceZhl = meanZhl / static_cast<double>(count);
++      const double zStart = zCenter - meanZhl;
++      for (size_t s = 0; s < count; ++s) {
++        children[k + s].zpos =
++            zStart + (2.0 * static_cast<double>(s) + 1.0) * sliceZhl;
++        children[k + s].zhl = sliceZhl;
++      }
++    }
++    k = end;
++  }
++}
++
++}  // namespace
++
+ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const Acts::GeometryContext& gctx)
+ {
+   const FaserActsGeometryContext* fgctx = gctx.get<const FaserActsGeometryContext*>();
+@@ -115,13 +179,31 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+     const GeoBox* shape = dynamic_cast<const GeoBox*>(vol0->getShape());
+     auto trans = vetoManager->getTreeTop(i)->getX();
+     if(vetoManager->getTreeTop(i)->getNChildVols()==0){
+-      volumeConfigs.emplace_back(buildScintVolume(gctx, trans.translation().x(),trans.translation().y(),trans.translation().z(), shape->getXHalfLength(),shape->getYHalfLength(),shape->getZHalfLength(),vol0->getName()));
++      if (shape != nullptr) {
++        volumeConfigs.emplace_back(buildScintVolume(gctx, trans.translation().x(),trans.translation().y(),trans.translation().z(), shape->getXHalfLength(),shape->getYHalfLength(),shape->getZHalfLength(),vol0->getName()));
++      }
+     }
+     else{
++      std::vector<ScintChildDesc> children;
++      children.reserve(vetoManager->getTreeTop(i)->getNChildVols());
+       for(size_t j =0 ;j< vetoManager->getTreeTop(i)->getNChildVols();j++){
+ 	auto childtrans=vetoManager->getTreeTop(i)->getXToChildVol(j);
+ 	const GeoBox* childshape = dynamic_cast<const GeoBox*>(vetoManager->getTreeTop(i)->getChildVol(j)->getLogVol()->getShape());
+-	volumeConfigs.emplace_back(buildScintVolume(gctx, trans.translation().x() + childtrans.translation().x(),trans.translation().y() + childtrans.translation().y(),trans.translation().z() + childtrans.translation().z(), childshape->getXHalfLength(), childshape->getXHalfLength(), childshape->getZHalfLength(),vol0->getName()+std::string("_")+std::to_string(j)));
++	if (childshape == nullptr) continue;
++	children.push_back(ScintChildDesc{
++	    trans.translation().x() + childtrans.translation().x(),
++	    trans.translation().y() + childtrans.translation().y(),
++	    trans.translation().z() + childtrans.translation().z(),
++	    childshape->getXHalfLength(),
++	    childshape->getYHalfLength(),
++	    childshape->getZHalfLength(),
++	    vol0->getName() + std::string("_") + std::to_string(j)});
++      }
++      splitCoincidentScintChildren(children);
++      for (const auto& child : children) {
++	volumeConfigs.emplace_back(buildScintVolume(
++	    gctx, child.xpos, child.ypos, child.zpos,
++	    child.xhl, child.yhl, child.zhl, child.name));
+       }
+     }
+   }
+@@ -135,13 +217,31 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+     const GeoBox* shape = dynamic_cast<const GeoBox*>(vol0->getShape());
+     auto trans = triggerManager->getTreeTop(i)->getX();
+     if(triggerManager->getTreeTop(i)->getNChildVols()==0){
+-      volumeConfigs.emplace_back(buildScintVolume(gctx,  trans.translation().x(), trans.translation().y(),trans.translation().z(), shape->getXHalfLength(), shape->getYHalfLength(), shape->getZHalfLength(),vol0->getName()));
++      if (shape != nullptr) {
++        volumeConfigs.emplace_back(buildScintVolume(gctx,  trans.translation().x(), trans.translation().y(),trans.translation().z(), shape->getXHalfLength(), shape->getYHalfLength(), shape->getZHalfLength(),vol0->getName()));
++      }
+     }
+     else{
++      std::vector<ScintChildDesc> children;
++      children.reserve(triggerManager->getTreeTop(i)->getNChildVols());
+       for(size_t j =0 ;j< triggerManager->getTreeTop(i)->getNChildVols();j++){
+ 	auto childtrans=triggerManager->getTreeTop(i)->getXToChildVol(j);
+ 	const GeoBox* childshape = dynamic_cast<const GeoBox*>(triggerManager->getTreeTop(i)->getChildVol(j)->getLogVol()->getShape());
+-	volumeConfigs.emplace_back(buildScintVolume(gctx, trans.translation().x() + childtrans.translation().x(), trans.translation().y() + childtrans.translation().y(), trans.translation().z() + childtrans.translation().z(), childshape->getXHalfLength(), childshape->getYHalfLength(), childshape->getZHalfLength(),vol0->getName()+std::string("_")+std::to_string(j)));
++	if (childshape == nullptr) continue;
++	children.push_back(ScintChildDesc{
++	    trans.translation().x() + childtrans.translation().x(),
++	    trans.translation().y() + childtrans.translation().y(),
++	    trans.translation().z() + childtrans.translation().z(),
++	    childshape->getXHalfLength(),
++	    childshape->getYHalfLength(),
++	    childshape->getZHalfLength(),
++	    vol0->getName() + std::string("_") + std::to_string(j)});
++      }
++      splitCoincidentScintChildren(children);
++      for (const auto& child : children) {
++	volumeConfigs.emplace_back(buildScintVolume(
++	    gctx, child.xpos, child.ypos, child.zpos,
++	    child.xhl, child.yhl, child.zhl, child.name));
+       }
+     }
+   }
+@@ -149,22 +249,27 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+ 
+   //build dipole magnets
+   auto dipoleManager = static_cast<const GeoVDetectorManager*>(m_cfg.dipolemng);
++  if(dipoleManager!=nullptr){
+   for(unsigned int i=0; i<dipoleManager->getNumTreeTops(); i++){
+     auto vol0 = dipoleManager->getTreeTop(i)->getLogVol();
+     //get the shape params and translation
+     const GeoTube* shape = dynamic_cast<const GeoTube*>(vol0->getShape());
+     auto trans = dipoleManager->getTreeTop(i)->getX();
+     if(dipoleManager->getTreeTop(i)->getNChildVols()==0){
+-      volumeConfigs.emplace_back(buildDipoleVolume(gctx, trans.translation().z(), shape->getZHalfLength(), shape->getRMin(), shape->getRMax(), vol0->getName()+std::string("_")+std::to_string(i)));
++      if (shape != nullptr) {
++        volumeConfigs.emplace_back(buildDipoleVolume(gctx, trans.translation().z(), shape->getZHalfLength(), shape->getRMin(), shape->getRMax(), vol0->getName()+std::string("_")+std::to_string(i)));
++      }
+     }
+     else{
+       for(size_t j =0 ;j< dipoleManager->getTreeTop(i)->getNChildVols();j++){
+ 	auto childtrans=dipoleManager->getTreeTop(i)->getXToChildVol(j);
+ 	const GeoTube* childshape = dynamic_cast<const GeoTube*>(dipoleManager->getTreeTop(i)->getChildVol(j)->getLogVol()->getShape());
++	if (childshape == nullptr) continue;
+ 	volumeConfigs.emplace_back(buildDipoleVolume(gctx, trans.translation().z() + childtrans.translation().z(), childshape->getZHalfLength(), childshape->getRMin(), childshape->getRMax(), vol0->getName()+std::string("_")+std::to_string(j)));
+       }
+     }
+   }
++  }
+ 
+   //sort the geometry by the position along the beam axis, neccessary to have the correct boundary
+   auto sortFunc = [beamAxis](const FaserActs::CuboidVolumeBuilder::VolumeConfig& v1, const FaserActs::CuboidVolumeBuilder::VolumeConfig& v2){
+@@ -225,50 +330,67 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+ 
+ 
+   Acts::ProtoLayer pl(gctx, surfaces);
+-  double zMin = pl.min(beamAxis);
+-  double zMax = pl.max(beamAxis);
+-  
++  const double rawMin = pl.min(beamAxis, false);
++  const double rawMax = pl.max(beamAxis, false);
++  const double envMargin = (m_cfg.station == 0)
++      ? (m_cfg.IFTLayerEnvelopeMarginMm * 1_mm)
++      : (m_cfg.SpectrometerLayerEnvelopeMarginMm * 1_mm);
++  pl.envelope[beamAxis] = {envMargin, envMargin};
++
+   if (logger().doPrint(Acts::Logging::VERBOSE)) {
+-    //ACTS_VERBOSE(" Plane's zMin / zMax: " << pl.min(Acts::binZ) << " / " << pl.max(Acts::binZ));
+-    ACTS_VERBOSE(" Plane's zMin / zMax: " << zMin << " / " << zMax);
++    ACTS_VERBOSE(" Plane's raw min / max: " << rawMin << " / " << rawMax
++                 << " (with envelope +/-" << envMargin << "): "
++                 << pl.min(beamAxis, true) << " / " << pl.max(beamAxis, true));
+   }
+ 
+   std::shared_ptr<const Acts::ProtoSurfaceMaterial> materialProxy = nullptr;
+ 
+-  //double layerZ = 0.5 * (pl.min(Acts::binZ) + pl.max(Acts::binZ));
+-  //// increase layerThickness by 4 mm so that after alignment shifts all modules are still within the boundaries
+-  //double layerThickness = (pl.max(Acts::binZ) - pl.min(Acts::binZ)) + 4_mm;
+-  double layerZ = 0.5 * (zMin + zMax);
+-  // increase layerThickness by 4 mm so that after alignment shifts all modules are still within the boundaries
+-  double layerThickness = (zMax - zMin) + 4_mm;
+-  double layerZInner = layerZ - layerThickness/2.;
+-  double layerZOuter = layerZ + layerThickness/2.;
++  const double layerZ = pl.medium(beamAxis, true);
++  const double layerThickness = pl.range(beamAxis, true);
++  double envZInner = pl.min(beamAxis, true);
++  double envZOuter = pl.max(beamAxis, true);
++  if (std::abs(envZInner) > std::abs(envZOuter)) {
++    std::swap(envZInner, envZOuter);
++  }
+ 
+-  surfacecfg.position = trafo * Acts::Vector3(0, 0, layerZ);
++  // Decouple the alignment ProtoLayer envelope (default +/-7 mm for Station_0
++  // to accommodate multi-epoch IFT z-shifts) from the material-bearing approach==1
++  // plane so Station_0's physical material surface stays at its nominal +-2 mm
++  // position (-1883.11 / -1851.61 / -1820.11 mm on nominal FASERNU-04).
++  constexpr double kNominalIFTMaterialMargin = 2.0_mm;
++  const double materialMargin =
++      (m_cfg.station == 0) ? std::min(envMargin, kNominalIFTMaterialMargin) : envMargin;
++  double matZInner = rawMin - materialMargin;
++  double matZOuter = rawMax + materialMargin;
++  if (std::abs(matZInner) > std::abs(matZOuter)) {
++    std::swap(matZInner, matZOuter);
++  }
+ 
+-  if (std::abs(layerZInner) > std::abs(layerZOuter)) std::swap(layerZInner, layerZOuter);
++  surfacecfg.position = trafo * Acts::Vector3(0, 0, layerZ);
++  layercfg.protoLayer = pl;
++  layercfg.layerHalfThickness = 0.5 * layerThickness;
+ 
+   auto rBounds = std::make_shared<const Acts::RectangleBounds>( 0.5*layercfg.binsY*m_ModuleWidth, 0.5*layercfg.binsX*m_ModuleLength ) ;
+ 
+   Transform3 transformNominal = trafo * Transform3(Translation3(0., 0., layerZ));
+ 
+-  Transform3 transformInner = trafo * Transform3(Translation3(0., 0., layerZInner));
++  Transform3 transformInner = trafo * Transform3(Translation3(0., 0., matZInner));
+ 
+-  Transform3 transformOuter = trafo * Transform3(Translation3(0., 0., layerZOuter));
+-  
++  Transform3 transformOuter = trafo * Transform3(Translation3(0., 0., envZOuter));
+ 
+-  std::shared_ptr<Acts::PlaneSurface> innerBoundary 
++
++  std::shared_ptr<Acts::PlaneSurface> innerBoundary
+     = Acts::Surface::makeShared<Acts::PlaneSurface>(transformInner, rBounds);
+ 
+-  std::shared_ptr<Acts::PlaneSurface> nominalSurface 
++  std::shared_ptr<Acts::PlaneSurface> nominalSurface
+     = Acts::Surface::makeShared<Acts::PlaneSurface>(transformNominal, rBounds);
+ 
+-  std::shared_ptr<Acts::PlaneSurface> outerBoundary 
++  std::shared_ptr<Acts::PlaneSurface> outerBoundary
+     = Acts::Surface::makeShared<Acts::PlaneSurface>(transformOuter, rBounds);
+-  
++
+   size_t matBinsX = layercfg.binsX*m_cfg.MaterialBins.first;
+   size_t matBinsY = layercfg.binsY*m_cfg.MaterialBins.second;
+-  
++
+   Acts::BinUtility materialBinUtil(
+       matBinsX, -0.5*layercfg.binsY*m_ModuleWidth, 0.5*layercfg.binsY*m_ModuleWidth, Acts::open, Acts::binX);
+   materialBinUtil += Acts::BinUtility(
+@@ -282,22 +404,30 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+   ACTS_VERBOSE("with binning: [" << matBinsX << ", " << matBinsY << "]");
+ 
+   ACTS_VERBOSE("Created ApproachSurfaces for layer at:");
+-  ACTS_VERBOSE(" - inner:   Z=" << layerZInner);
+-  ACTS_VERBOSE(" - central: Z=" << layerZ);
+-  ACTS_VERBOSE(" - outer:   Z=" << layerZOuter);
++  ACTS_VERBOSE(" - material (approach=1): Z=" << matZInner);
++  ACTS_VERBOSE(" - central  (approach=2): Z=" << layerZ);
++  ACTS_VERBOSE(" - outer    (approach=3): Z=" << envZOuter);
+ 
+-
+-  // set material on inner
+-  // @TODO: make this configurable somehow
++  // set material on inner (approach==1)
+   innerBoundary->assignSurfaceMaterial(materialProxy);
+ 
+-
+   std::vector<std::shared_ptr<const Acts::Surface>> aSurfaces;
+   aSurfaces.push_back(std::move(innerBoundary));
+   aSurfaces.push_back(std::move(nominalSurface));
+   aSurfaces.push_back(std::move(outerBoundary));
++  // When the alignment envelope extends beyond the nominal material plane
++  // (e.g. Station_0 with 7 mm envelope vs 2 mm nominal material plane), add a
++  // passive envelope surface (approach==4, no material) at envZInner so both
++  // upstream and downstream approach boundaries enclose aligned modules.
++  if (std::abs(envZInner - matZInner) > 1e-6) {
++    Transform3 transformInnerEnv = trafo * Transform3(Translation3(0., 0., envZInner));
++    auto innerEnvBoundary =
++        Acts::Surface::makeShared<Acts::PlaneSurface>(transformInnerEnv, rBounds);
++    ACTS_VERBOSE(" - innerEnv (approach=4): Z=" << envZInner);
++    aSurfaces.push_back(std::move(innerEnvBoundary));
++  }
+ 
+-  layercfg.approachDescriptor = new Acts::GenericApproachDescriptor(aSurfaces);
++  layercfg.approachSurfaces = std::move(aSurfaces);
+ 
+ }
+ 
+@@ -372,7 +502,7 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildDipoleV
+   Acts::ProtoLayer pl(gctx, aSurfaces);
+ 
+   layercfg.surfaces = aSurfaces;
+-  layercfg.approachDescriptor = new Acts::GenericApproachDescriptor(aSurfaces);
++  layercfg.approachSurfaces = std::move(aSurfaces);
+ 
+   layerConfigs.push_back(layercfg);
+   volumeConfig.position = trafo * Acts::Vector3(0, 0, zpos);
+@@ -414,18 +544,14 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildScintVo
+ //  surfacecfg.rBounds=rBounds;
+ 
+ 
+-  // @note: 0.001 mm is added to avoid overlapping surfaces and volume boundarys; 
+-  // This can cause issue in boundary intersecton check as any tiny overstepLimit is not allowed here:
+-  // https://github.com/acts-project/acts/blob/v32.0.2/Core/src/Geometry/TrackingVolume.cpp#L485 
+-  Transform3 transformInner = trafo * (Translation3(xpos*1_mm, ypos*1_mm, (zpos-zhalflength+0.001)*1_mm));
++  // @note: small inset avoids overlapping surfaces and volume boundaries;
++  // bounded by 10% of zhalflength so inner < center < outer holds even for thin slices.
++  const double inset = std::min(0.001, 0.1 * zhalflength);
++  Transform3 transformInner = trafo * (Translation3(xpos*1_mm, ypos*1_mm, (zpos-zhalflength+inset)*1_mm));
+ 
+   Transform3 transformCenter = trafo * (Translation3(xpos*1_mm, ypos*1_mm, zpos*1_mm));
+-  
+-  // @note: 0.001 mm is added to avoid overlapping surfaces and volume boundarys; 
+-  // This can cause issue in boundary intersecton check as any tiny overstepLimit is not allowed here:
+-  // https://github.com/acts-project/acts/blob/v32.0.2/Core/src/Geometry/TrackingVolume.cpp#L485 
+-  // @todo: since no material is mapped to trigger or dipole station, will remove the trigger/dipole station building in ACTS 
+-  Transform3 transformOuter = trafo * (Translation3(xpos*1_mm, ypos*1_mm, (zpos+zhalflength-0.001)*1_mm));
++
++  Transform3 transformOuter = trafo * (Translation3(xpos*1_mm, ypos*1_mm, (zpos+zhalflength-inset)*1_mm));
+ 
+   std::shared_ptr<Acts::PlaneSurface> innerBoundary =
+    Acts::Surface::makeShared<Acts::PlaneSurface>(
+@@ -461,7 +587,7 @@ FaserActs::CuboidVolumeBuilder::VolumeConfig FaserActsLayerBuilder::buildScintVo
+   Acts::ProtoLayer pl(gctx, aSurfaces);
+ 
+   layercfg.surfaces = aSurfaces;
+-  layercfg.approachDescriptor = new Acts::GenericApproachDescriptor(aSurfaces);
++  layercfg.approachSurfaces = std::move(aSurfaces);
+ 
+   layerConfigs.push_back(layercfg);
+   volumeConfig.position = trafo * Acts::Vector3(0, 0, zpos);
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+index 88b9db49..61f38c40 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+@@ -43,6 +43,8 @@
+ #include "ActsInterop/IdentityHelper.h"
+ #include "ActsInterop/Logger.h"
+ 
++#include <cmath>
++
+ using namespace Acts::UnitLiterals;
+ 
+ FaserActsTrackingGeometrySvc::FaserActsTrackingGeometrySvc(const std::string& name, ISvcLocator* svc)
+@@ -62,6 +64,23 @@ FaserActsTrackingGeometrySvc::initialize()
+                                     << Acts::VersionPatch
+                                     << " [" << Acts::CommitHash << "]");
+ 
++  const double iftMarginMm = m_iftLayerEnvelopeMarginMm.value();
++  const double specMarginMm = m_spectrometerLayerEnvelopeMarginMm.value();
++  if (!std::isfinite(iftMarginMm) || iftMarginMm < 0.0 || iftMarginMm > 9.0) {
++    ATH_MSG_FATAL("IFTLayerEnvelopeMarginMm (" << iftMarginMm
++                  << " mm) must be finite and in [0.0, 9.0] mm");
++    return StatusCode::FAILURE;
++  }
++  if (!std::isfinite(specMarginMm) || specMarginMm < 0.0 || specMarginMm > 9.0) {
++    ATH_MSG_FATAL("SpectrometerLayerEnvelopeMarginMm (" << specMarginMm
++                  << " mm) must be finite and in [0.0, 9.0] mm");
++    return StatusCode::FAILURE;
++  }
++  if (m_MaterialBins.value().size() < 2) {
++    ATH_MSG_FATAL("MaterialBins must contain at least 2 entries");
++    return StatusCode::FAILURE;
++  }
++
+   ATH_CHECK ( m_detStore->retrieve(p_SCTManager, "SCT") );
+ 
+   //get all the subdetectors
+@@ -265,6 +284,8 @@ FaserActsTrackingGeometrySvc::makeVolumeBuilder(const Acts::GeometryContext& gct
+   cfg.identifierMap = m_identifierMap;
+   std::vector<size_t> matBins(m_MaterialBins);
+   cfg.MaterialBins = { matBins.at(0), matBins.at(1) };
++  cfg.IFTLayerEnvelopeMarginMm = m_iftLayerEnvelopeMarginMm.value();
++  cfg.SpectrometerLayerEnvelopeMarginMm = m_spectrometerLayerEnvelopeMarginMm.value();
+   gmLayerBuilder = std::make_shared<FaserActsLayerBuilder>(cfg,
+       makeActsAthenaLogger(this, std::string("GMLayBldr"), std::string("ActsTGSvc")));
+   auto cvbConfig = gmLayerBuilder->buildVolume(gctx);
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
+index 244f97a3..4c02763f 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.h
+@@ -89,6 +89,12 @@ private:
+   Gaudi::Property<bool> m_useMaterialMap{this, "UseMaterialMap", false, ""};
+   Gaudi::Property<std::string> m_materialMapInputFile{this, "MaterialMapInputFile", "", ""};
+   Gaudi::Property<std::vector<size_t>> m_MaterialBins{this, "MaterialBins", {30, 30}};
++  Gaudi::Property<double> m_iftLayerEnvelopeMarginMm{
++      this, "IFTLayerEnvelopeMarginMm", 7.0,
++      "Half-envelope margin [mm] added to Station_0 (IFT) ACTS layers for multi-epoch alignment"};
++  Gaudi::Property<double> m_spectrometerLayerEnvelopeMarginMm{
++      this, "SpectrometerLayerEnvelopeMarginMm", 2.0,
++      "Half-envelope margin [mm] added to spectrometer (Station_1..3) ACTS layers"};
+ };
+ 
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+index ea3361fc..7ff7b0bf 100644
+--- a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
+@@ -3,16 +3,23 @@
+ */
+ 
+ #include "ActsInterop/CurvilinearCovarianceTransforms.h"
++#include "FaserActsGeometry/CuboidVolumeBuilder.h"
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
+ 
+ #include "Acts/Definitions/Units.hpp"
++#include "Acts/Geometry/ApproachDescriptor.hpp"
++#include "Acts/Geometry/Layer.hpp"
++#include "Acts/Geometry/ProtoLayer.hpp"
++#include "Acts/Geometry/TrackingVolume.hpp"
+ #include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/HomogeneousSurfaceMaterial.hpp"
+ #include "Acts/Material/HomogeneousVolumeMaterial.hpp"
+ #include "Acts/Material/Material.hpp"
+ #include "Acts/Material/MaterialSlab.hpp"
+ #include "Acts/Surfaces/PlaneSurface.hpp"
++#include "Acts/Surfaces/RectangleBounds.hpp"
+ #include "Acts/Utilities/BinUtility.hpp"
+ #include "Acts/Utilities/Helpers.hpp"
+ #include "CLHEP/Units/SystemOfUnits.h"
+@@ -575,12 +582,140 @@ void testTransformingJsonMaterialDecorator() {
+          "Case J off-axis approach==1 plane does not use silicon z-fallback");
+ }
+ 
++void testCuboidVolumeBuilderOwnershipAndApproach() {
++  using namespace Acts::UnitLiterals;
++
++  const Acts::Material si =
++      Acts::Material::fromMassDensity(93.7f, 465.2f, 28.0855f, 14.0f, 2.329e-3f);
++  auto matPtr = std::make_shared<const Acts::HomogeneousSurfaceMaterial>(
++      Acts::MaterialSlab(si, 0.3f));
++  auto bounds = std::make_shared<const Acts::RectangleBounds>(120.0_mm, 120.0_mm);
++
++  // Test both unrotated and rotated frames, verifying:
++  // (1) Value-copied Config + repeated trackingVolume() calls have zero double-free (M-10).
++  // (2) Decoupled Station_0 7 mm alignment envelope preserves approach==1 material plane
++  //     at its nominal -1883.11 / -1851.61 / -1820.11 mm z_F positions (M-5).
++  constexpr double kPlaneCenters[3] = {-1887.6075, -1856.1075, -1824.6075};
++  constexpr double kRawHalfSpan = 2.5;
++  constexpr double kMaterialMargin = 2.0;
++  constexpr double kIftEnvMargin = 7.0;
++  constexpr double kExpectedApproach1Z[3] = {-1883.1075, -1851.6075, -1820.1075};
++
++  for (bool rotated : {false, true}) {
++    FaserActsGeometryContext fgctx;
++    fgctx.geometryRotation = rotated;
++    const Acts::GeometryContext gctx = fgctx.context();
++    const Acts::Transform3 trafo = fgctx.transformation();
++    const Acts::Transform3 invTrafo = trafo.inverse();
++    const Acts::BinningValue beamAxis = fgctx.beamAxis();
++
++    FaserActs::CuboidVolumeBuilder::VolumeConfig volCfg;
++    volCfg.name = "Station_0";
++    volCfg.position = trafo * Acts::Vector3(0.0, 0.0, kPlaneCenters[1]);
++    volCfg.length = Acts::Vector3(600.0_mm, 600.0_mm, 100.0_mm);
++
++    for (int p = 0; p < 3; ++p) {
++      const double zC = kPlaneCenters[p];
++      const double rawMin = zC - kRawHalfSpan;
++      const double rawMax = zC + kRawHalfSpan;
++
++      auto sLo = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, rawMin)), bounds);
++      auto sHi = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, rawMax)), bounds);
++      std::vector<std::shared_ptr<const Acts::Surface>> sens = {sLo, sHi};
++
++      Acts::ProtoLayer pl(gctx, sens);
++      pl.envelope[beamAxis] = {kIftEnvMargin, kIftEnvMargin};
++
++      const double matZInner = rawMax + kMaterialMargin;   // swapped for z < 0 -> approach==1
++      const double envZOuter = rawMin - kIftEnvMargin;     // upstream -7 mm envelope
++      const double envZInner = rawMax + kIftEnvMargin;     // downstream +7 mm envelope
++
++      auto innerMat = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, matZInner)), bounds);
++      innerMat->assignSurfaceMaterial(matPtr);
++      auto nominalSrf = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, zC)), bounds);
++      auto outerEnv = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, envZOuter)), bounds);
++      auto innerEnv = Acts::Surface::makeShared<Acts::PlaneSurface>(
++          trafo * Acts::Transform3(Acts::Translation3(0.0, 0.0, envZInner)), bounds);
++
++      FaserActs::CuboidVolumeBuilder::LayerConfig lCfg;
++      lCfg.active = true;
++      lCfg.binsX = 1;
++      lCfg.binsY = 2;
++      lCfg.surfaceCfg.position = trafo * Acts::Vector3(0.0, 0.0, zC);
++      lCfg.surfaces = sens;
++      lCfg.protoLayer = pl;
++      lCfg.layerHalfThickness = 0.5 * pl.range(beamAxis, true);
++      lCfg.approachSurfaces = {innerMat, nominalSrf, outerEnv, innerEnv};
++      volCfg.layerCfg.push_back(std::move(lCfg));
++    }
++
++    FaserActs::CuboidVolumeBuilder::Config cvbCfg;
++    cvbCfg.position = Acts::Vector3(0.0, 0.0, 0.0);
++    cvbCfg.length = Acts::Vector3(600.0_mm, 600.0_mm, 8000.0_mm);
++    cvbCfg.volumeCfg.push_back(volCfg);
++
++    // Value-copy Config and invoke trackingVolume() twice to verify safe RAII ownership.
++    FaserActs::CuboidVolumeBuilder::Config cvbCfgCopy = cvbCfg;
++    FaserActs::CuboidVolumeBuilder builder(cvbCfgCopy);
++    auto world1 = builder.trackingVolume(gctx, nullptr, nullptr);
++    auto world2 = builder.trackingVolume(gctx, nullptr, nullptr);
++    expect(world1 != nullptr && world2 != nullptr,
++           std::string("CuboidVolumeBuilder repeated trackingVolume() succeeds (rot=") +
++               (rotated ? "1" : "0") + ")");
++
++    const auto& vols = world2->confinedVolumes()->arrayObjects();
++    expect(vols.size() == 1 && vols.front()->volumeName() == "Station_0",
++           "CuboidVolumeBuilder built Station_0");
++    std::vector<const Acts::Layer*> activeLayers;
++    for (const auto& lay : vols.front()->confinedLayers()->arrayObjects()) {
++      if (lay != nullptr && lay->layerType() == Acts::LayerType::active) {
++        activeLayers.push_back(lay.get());
++      }
++    }
++    expect(activeLayers.size() == 3, "Station_0 has 3 active layers");
++    for (std::size_t p = 0; p < activeLayers.size(); ++p) {
++      const auto* ad = activeLayers[p]->approachDescriptor();
++      expect(ad != nullptr && ad->containedSurfaces().size() == 4,
++             "Station_0 layer has 4 approach surfaces");
++      if (ad == nullptr || ad->containedSurfaces().size() != 4) continue;
++      const auto& srfs = ad->containedSurfaces();
++      // approach==1 is the first contained surface (material-bearing at nominal z_F).
++      const double zApp1 = (invTrafo * srfs[0]->center(gctx)).z();
++      expect(std::abs(zApp1 - kExpectedApproach1Z[p]) < 1e-6,
++             "Station_0 approach==1 z_F preserved at nominal value");
++      expect(srfs[0]->surfaceMaterial() != nullptr,
++             "Station_0 approach==1 carries material");
++      expect(srfs[1]->surfaceMaterial() == nullptr &&
++                 srfs[2]->surfaceMaterial() == nullptr &&
++                 srfs[3]->surfaceMaterial() == nullptr,
++             "Station_0 passive approach surfaces carry no material");
++
++      double zMinEnv = 1e9;
++      double zMaxEnv = -1e9;
++      for (const Acts::Surface* s : srfs) {
++        const double zF = (invTrafo * s->center(gctx)).z();
++        zMinEnv = std::min(zMinEnv, zF);
++        zMaxEnv = std::max(zMaxEnv, zF);
++      }
++      expect(std::abs(zMinEnv - (kPlaneCenters[p] - kRawHalfSpan - kIftEnvMargin)) < 1e-6 &&
++                 std::abs(zMaxEnv - (kPlaneCenters[p] + kRawHalfSpan + kIftEnvMargin)) < 1e-6,
++             "Station_0 approach boundaries enclose full +/-7 mm alignment envelope");
++    }
++  }
++}
++
+ }  // namespace
+ 
+ int main() {
+   testContextAndMagneticField();
+   testCurvilinearCovarianceTransforms();
+   testTransformingJsonMaterialDecorator();
++  testCuboidVolumeBuilderOwnershipAndApproach();
+   if (g_failures > 0) {
+     std::cerr << "FaserActsFrameTransforms_test FAILED with " << g_failures << " error(s).\n";
+     return 1;
+diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+index 416aff57..d7a33fb6 100644
+--- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
++++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
+@@ -7,16 +7,22 @@ DEFAULT_MATERIAL_MAP = (
+     "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
+ )
+ 
+-# Use OFLCOND-FASER-04 for FASERNU-04/05 here so MR A tests Option 2B-Slim silicon material
+-# coverage (12/12 + 12/12 + 9/9) in both OFF and ON without tripping master's pre-existing
+-# +/-2 mm IFT layer envelope on TRACKER-ALIGN-05/06 (fixed separately by MR C2).
+ GEOMETRY_CONFIGS = {
+     "FASER-01": ("OFLCOND-FASER-01", 9, False),
+     "FASERNU-03": ("OFLCOND-FASER-04", 12, False),
+-    "FASERNU-04": ("OFLCOND-FASER-04", 12, False),
+-    "FASERNU-05": ("OFLCOND-FASER-04", 12, True),
++    "FASERNU-04": ("OFLCOND-FASER-06", 12, False),
++    "FASERNU-05": ("OFLCOND-FASER-06", 12, True),
+ }
+ 
++# Nominal FASERNU-04 Station_0 (IFT) approach==1 material plane z_F [mm]
++# must remain invariant when the 7 mm IFT alignment envelope is enabled (M-5).
++EXPECTED_FASERNU04_ST0_APPROACH1_Z_MM = {
++    ("Station_0", 2): -1883.1075,
++    ("Station_0", 4): -1851.6075,
++    ("Station_0", 6): -1820.1075,
++}
++ST0_APPROACH1_Z_TOL_MM = 0.05
++
+ 
+ def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestAlg", **kwargs):
+ 
+@@ -109,6 +115,14 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+                 print(proc.stdout[-2000:])
+                 print(proc.stderr[-2000:])
+                 return 1
++            combined_log = proc.stdout + "\n" + proc.stderr
++            n_overlaps = combined_log.count("Layers are overlapping at:")
++            if n_overlaps > 0:
++                print(
++                    f"FAIL: {geom} rotateACTS={rot} reported {n_overlaps} "
++                    "Acts::LayerArrayCreator overlap warning(s)"
++                )
++                return 1
+             found = {}
+             for line in proc.stdout.splitlines():
+                 m = audit_re.search(line)
+@@ -121,6 +135,19 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+                     f"(expected {expected_planes})"
+                 )
+                 return 1
++            if geom == "FASERNU-04":
++                for st0_key, expected_z in EXPECTED_FASERNU04_ST0_APPROACH1_Z_MM.items():
++                    if st0_key not in found:
++                        print(f"FAIL: {geom} rotateACTS={rot} missing {st0_key}")
++                        return 1
++                    actual_z = found[st0_key][0]
++                    if abs(actual_z - expected_z) > ST0_APPROACH1_Z_TOL_MM:
++                        print(
++                            f"FAIL: {geom} rotateACTS={rot} {st0_key} approach==1 shifted: "
++                            f"zFaser={actual_z:.4f} mm (expected {expected_z:.4f} +/- "
++                            f"{ST0_APPROACH1_Z_TOL_MM:.2f} mm)"
++                        )
++                        return 1
+             slabs[rot] = found
+ 
+         if set(slabs[False].keys()) != set(slabs[True].keys()):
+-- 
+2.52.1
+

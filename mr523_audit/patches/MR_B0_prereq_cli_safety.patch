@@ -1,0 +1,729 @@
+From 5420395eda416a479b501732b580c88f1b5e9292 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:22:36 +0100
+Subject: [PATCH] fix(tracking,cli): zero-drift prerequisite CLI, lifetime,
+ null-guard, and CKF2 safety fixes
+
+---
+ .../Reconstruction/scripts/faser_reco.py      |   2 +-
+ PhysicsAnalysis/NtupleDumper/CMakeLists.txt   |   6 +
+ .../scripts/faser_ntuple_maker.py             |  23 +--
+ .../test/test_faser_ntuple_maker_cli.py       | 151 ++++++++++++++++++
+ .../OverlayRDO/src/OverlayRDOAlg.cxx          |  29 +++-
+ .../OverlayRDO/src/SelectRDOAlg.cxx           |  23 ++-
+ .../ActsInterop/ActsInterop/Measurement.h     |   2 +-
+ .../src/FaserActsLayerBuilder.cxx             |  18 +++
+ .../Acts/FaserActsKalmanFilter/src/CKF2.cxx   |  64 +++++++-
+ .../Acts/FaserActsKalmanFilter/src/CKF2.h     |   5 +
+ .../src/KalmanFitterTool.cxx                  | 100 ++++++------
+ 11 files changed, 348 insertions(+), 75 deletions(-)
+ create mode 100644 PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
+
+diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+index 5b013496..6ceb869f 100755
+--- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
++++ b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+@@ -208,7 +208,7 @@ else:
+ # Check if we want to override global conditions tag
+ if len(args.cond):
+     configFlags.IOVDb.GlobalTag = args.cond
+-    print(f"Override global tag configFlags.IOVDb.GlobalTag = {args.config}") 
++    print(f"Override global tag configFlags.IOVDb.GlobalTag = {args.cond}")
+ 
+ if useCKF:
+     # Enable ACTS material corrections, this crashes testbeam geometries
+diff --git a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+index 2ada61ec..4fd1a6a1 100644
+--- a/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
++++ b/PhysicsAnalysis/NtupleDumper/CMakeLists.txt
+@@ -30,6 +30,12 @@ atlas_add_component(
+                 PixelRecHit
+     PRIVATE_LINK_LIBRARIES nlohmann_json::nlohmann_json )
+ 
++atlas_add_test( FaserNtupleMakerCLI_test
++    SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/test_faser_ntuple_maker_cli.py
++    PROPERTIES TIMEOUT 120
++    POST_EXEC_SCRIPT nopost.sh
++  )
++
+ atlas_install_python_modules( python/*.py )
+ atlas_install_scripts( scripts/*.py scripts/*.sh )
+  
+diff --git a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+index dc7af91e..20673694 100755
+--- a/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
++++ b/PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py
+@@ -364,23 +364,24 @@ if args.CKFTrackType == "backward":
+         grl_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionBackwardWithoutIFT"
+         grl_kwargs['TrackCollection'] = "CKFTrackCollectionBackward"
+ elif args.CKFTrackType == "merge":
+-    #A small hack to make merge track work with 4 stations with changing the source code
+     merge_kwargs = {}
++    merged_collection = "CKFTrackCollectionMergeWithoutIFT"
+     if args.useIFT:
+-        merge_kwargs["CKFTrackCollectionWithoutIFT"] = "CKFTrackCollection"
+-        merge_kwargs["CKFTrackCollectionBackwardWithoutIFT"] = "CKFTrackCollectionBackward"
+-        # merge_kwargs["CKFTrackCollectionMergeWithoutIFT"] = "CKFTrackCollectionMerge"
++        merge_kwargs["TrackCollectionForward"] = "CKFTrackCollection"
++        merge_kwargs["TrackCollectionBackward"] = "CKFTrackCollectionBackward"
++        merge_kwargs["MergeTrackCollection"] = "CKFTrackCollectionMerge"
++        merged_collection = "CKFTrackCollectionMerge"
+ 
+     # If we merge tracks we must first run the merge track algorithm to produce the collection
+     from TrkAlgorithms.MergeTracksConfig import MergeTrackCfg
+-    acc.merge(MergeTrackCfg(configFlags))
++    acc.merge(MergeTrackCfg(configFlags, **merge_kwargs))
+ 
+     if args.isMC:
+-        mc_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionMergeWithoutIFT"
+-        mc_kwargs['TrackCollection'] = 'CKFTrackCollectionMergeWithoutIFT'
++        mc_kwargs['TrackCollectionWithoutIFT'] = merged_collection
++        mc_kwargs['TrackCollection'] = merged_collection
+     else:
+-        grl_kwargs['TrackCollectionWithoutIFT'] = "CKFTrackCollectionMergeWithoutIFT"
+-        grl_kwargs['TrackCollection'] = "CKFTrackCollectionMergeWithoutIFT"
++        grl_kwargs['TrackCollectionWithoutIFT'] = merged_collection
++        grl_kwargs['TrackCollection'] = merged_collection
+ elif args.CKFTrackType != "forward":
+     #The value is neither forward, backward, or merge, therefore it is an invalid value
+     print(f"Unknown CKF Tracks Type {args.CKFTrackType}, possible values are forward, backward, and merge")
+@@ -399,10 +400,12 @@ else:
+     
+ # algorithm
+ from NtupleDumper.NtupleDumperConfig import NtupleDumperAlgCfg
++if args.overflowFilt:
++    log.warning("--overflowFilt is deprecated: DoOverflowFilter was removed upstream in NtupleDumperAlg")
+ if args.isMC:
+     acc.merge(NtupleDumperAlgCfg(configFlags, outfile, VetoVetoNuTimeDifference=27.21, PreshowerVetoNuTimeDifference=51.41, **mc_kwargs))
+ else:
+-    acc.merge(NtupleDumperAlgCfg(configFlags, outfile, DoBlinding=(not args.unblind), OnlyBlinded=args.onlyblind, DoScintFilter = args.scintFilt, DoTrackFilter = (not args.NoTrackFilt), DoOverflowFilter = args.overflowFilt, DoTrigFilter = args.trigFilt, UseLateTriggers = args.useLateTriggers, StableOnly = (not args.no_stable), CosmicsOnly = args.cosmics, DoRandomFilter = args.randomTrigFilt, DoRandomOnlyFilter=args.randomOnlyTrigFilt , VetoVetoNuTimeDifference=33.165, PreshowerVetoNuTimeDifference=53.625, **grl_kwargs))
++    acc.merge(NtupleDumperAlgCfg(configFlags, outfile, DoBlinding=(not args.unblind), OnlyBlinded=args.onlyblind, DoScintFilter = args.scintFilt, DoTrackFilter = (not args.NoTrackFilt), DoTrigFilter = args.trigFilt, UseLateTriggers = args.useLateTriggers, StableOnly = (not args.no_stable), CosmicsOnly = args.cosmics, DoRandomFilter = args.randomTrigFilt, DoRandomOnlyFilter=args.randomOnlyTrigFilt , VetoVetoNuTimeDifference=33.165, PreshowerVetoNuTimeDifference=53.625, **grl_kwargs))
+ 
+ from AthenaConfiguration.ComponentFactory import CompFactory
+ AthenaEventLoopMgr = CompFactory.AthenaEventLoopMgr()
+diff --git a/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py b/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
+new file mode 100644
+index 00000000..143ab9d7
+--- /dev/null
++++ b/PhysicsAnalysis/NtupleDumper/test/test_faser_ntuple_maker_cli.py
+@@ -0,0 +1,151 @@
++#!/usr/bin/env python3
++"""Compact CLI/configuration regression test for faser_ntuple_maker.py.
++
++Exercises real Athena ComponentAccumulator / CompFactory configuration paths for:
++  1. MC 4-station merge (--isMC --geom TI12MC04 --useIFT --CKFTrackType merge)
++  2. MC 3-station merge (--isMC --geom TI12MC04 --CKFTrackType merge)
++  3. Real data without --overflowFilt (--geom TI12Data04) -- guards removed DoOverflowFilter
++  4. Real data with --overflowFilt (--geom TI12Data04 --overflowFilt) -- warns cleanly without crash
++  5. Real data 4-station merge (--geom TI12Data04 --useIFT --CKFTrackType merge)
++"""
++
++from pathlib import Path
++import runpy
++import sys
++import unittest
++from unittest import mock
++
++from AthenaCommon.Logging import log as athena_log
++from AthenaConfiguration.ComponentAccumulator import ComponentAccumulator
++
++SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "faser_ntuple_maker.py"
++
++
++class _DummyStatusCode:
++    def isSuccess(self):
++        return True
++
++
++def _run_cli_config(cli_args):
++    """Execute faser_ntuple_maker.py through configuration, capturing ComponentAccumulator."""
++    captured = {}
++
++    def _fake_run(self, maxEvents=-1):
++        captured["acc"] = self
++        captured["maxEvents"] = maxEvents
++        self.wasMerged()
++        return _DummyStatusCode()
++
++    argv = [str(SCRIPT_PATH), *cli_args]
++    with (
++        mock.patch.object(sys, "argv", argv),
++        mock.patch("AthenaConfiguration.AutoConfigFlags.GetFileMD", return_value={}),
++        mock.patch("AthenaConfiguration.AllConfigFlags.GetFileMD", return_value={}),
++        mock.patch.object(ComponentAccumulator, "run", _fake_run),
++    ):
++        try:
++            runpy.run_path(str(SCRIPT_PATH), run_name="__main__")
++        except SystemExit as exc:
++            captured["exit_code"] = exc.code
++        else:
++            captured["exit_code"] = 0
++
++    return captured
++
++
++def _handle_key(val):
++    raw = str(val.Path) if hasattr(val, "Path") else str(val)
++    return raw.split("+", 1)[-1]
++
++
++class TestFaserNtupleMakerCLI(unittest.TestCase):
++    def test_mc_4st_merge_wires_merge_tracks_and_ntuple_dumper(self):
++        res = _run_cli_config([
++            "--isMC",
++            "--geom", "TI12MC04",
++            "--useIFT",
++            "--CKFTrackType", "merge",
++            "--nevents", "0",
++            "dummy-mc-xAOD.root",
++        ])
++        self.assertEqual(res["exit_code"], 0)
++        acc = res["acc"]
++        merge_alg = acc.getEventAlgo("MergeTrackAlg")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionForward), "CKFTrackCollection")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionBackward), "CKFTrackCollectionBackward")
++        self.assertEqual(_handle_key(merge_alg.MergeTrackCollection), "CKFTrackCollectionMerge")
++
++        dumper = acc.getEventAlgo("NtupleDumperAlg")
++        self.assertTrue(bool(dumper.UseIFT))
++        self.assertEqual(str(dumper.TrackType), "merge")
++        self.assertEqual(_handle_key(dumper.TrackCollection), "CKFTrackCollectionMerge")
++        self.assertEqual(_handle_key(dumper.TrackCollectionWithoutIFT), "CKFTrackCollectionMerge")
++
++    def test_mc_3st_merge_uses_without_ift_collections(self):
++        res = _run_cli_config([
++            "--isMC",
++            "--geom", "TI12MC04",
++            "--CKFTrackType", "merge",
++            "--nevents", "0",
++            "dummy-mc-xAOD.root",
++        ])
++        self.assertEqual(res["exit_code"], 0)
++        acc = res["acc"]
++        merge_alg = acc.getEventAlgo("MergeTrackAlg")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionForward), "CKFTrackCollectionWithoutIFT")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionBackward), "CKFTrackCollectionBackwardWithoutIFT")
++        self.assertEqual(_handle_key(merge_alg.MergeTrackCollection), "CKFTrackCollectionMergeWithoutIFT")
++
++        dumper = acc.getEventAlgo("NtupleDumperAlg")
++        self.assertFalse(bool(dumper.UseIFT))
++        self.assertEqual(str(dumper.TrackType), "merge")
++        self.assertEqual(_handle_key(dumper.TrackCollectionWithoutIFT), "CKFTrackCollectionMergeWithoutIFT")
++
++    def test_real_data_default_does_not_pass_removed_do_overflow_filter(self):
++        res = _run_cli_config([
++            "--geom", "TI12Data04",
++            "--nevents", "0",
++            "Faser-Physics-015849-00010-xAOD.root",
++        ])
++        self.assertEqual(res["exit_code"], 0)
++        acc = res["acc"]
++        dumper = acc.getEventAlgo("NtupleDumperAlg")
++        self.assertEqual(int(dumper.ForceIsMC), 0)
++        self.assertTrue(bool(dumper.DoTrackFilter))
++
++    def test_real_data_overflow_filt_warns_and_succeeds(self):
++        with mock.patch.object(athena_log, "warning", wraps=athena_log.warning) as warn_spy:
++            res = _run_cli_config([
++                "--geom", "TI12Data04",
++                "--overflowFilt",
++                "--nevents", "0",
++                "Faser-Physics-015849-00010-xAOD.root",
++            ])
++        self.assertEqual(res["exit_code"], 0)
++        warn_msgs = [" ".join(str(a) for a in call.args) for call in warn_spy.call_args_list]
++        self.assertTrue(
++            any("DoOverflowFilter" in msg for msg in warn_msgs),
++            f"Expected DoOverflowFilter deprecation warning, got: {warn_msgs}",
++        )
++
++    def test_real_data_4st_merge_wires_collections(self):
++        res = _run_cli_config([
++            "--geom", "TI12Data04",
++            "--useIFT",
++            "--CKFTrackType", "merge",
++            "--nevents", "0",
++            "Faser-Physics-015849-00010-xAOD.root",
++        ])
++        self.assertEqual(res["exit_code"], 0)
++        acc = res["acc"]
++        merge_alg = acc.getEventAlgo("MergeTrackAlg")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionForward), "CKFTrackCollection")
++        self.assertEqual(_handle_key(merge_alg.TrackCollectionBackward), "CKFTrackCollectionBackward")
++        self.assertEqual(_handle_key(merge_alg.MergeTrackCollection), "CKFTrackCollectionMerge")
++        dumper = acc.getEventAlgo("NtupleDumperAlg")
++        self.assertTrue(bool(dumper.UseIFT))
++        self.assertEqual(_handle_key(dumper.TrackCollection), "CKFTrackCollectionMerge")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx b/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
+index 8412936f..12fc1014 100644
+--- a/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
++++ b/Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx
+@@ -79,12 +79,18 @@ StatusCode OverlayRDOAlg::execute(const EventContext &ctx) const
+ 
+   for (auto theTrack : *posTrackCollection)
+   {
+-    outputTracks->push_back(cloneTrack(theTrack) );
++    if (Trk::Track* cloned = cloneTrack(theTrack); cloned != nullptr)
++    {
++      outputTracks->push_back(cloned);
++    }
+   }
+ 
+   for (auto theTrack : *negTrackCollection)
+   {
+-    outputTracks->push_back(cloneTrack(theTrack) );
++    if (Trk::Track* cloned = cloneTrack(theTrack); cloned != nullptr)
++    {
++      outputTracks->push_back(cloned);
++    }
+   }
+ 
+   ATH_CHECK(outputTrackCollection.record(std::move(outputTracks)));
+@@ -139,14 +145,27 @@ OverlayRDOAlg::processDB(const std::map<IdentifierHash, std::vector<const FaserS
+ 
+ Trk::Track* OverlayRDOAlg::cloneTrack(const Trk::Track* theTrack) const
+ {
++  if (theTrack == nullptr)
++  {
++    ATH_MSG_WARNING("Skipping null track in OverlayRDOAlg::cloneTrack");
++    return nullptr;
++  }
++  if (theTrack->fitQuality() == nullptr || theTrack->trackStateOnSurfaces() == nullptr)
++  {
++    ATH_MSG_WARNING("Skipping track with null FitQuality or TrackStateOnSurfaces in OverlayRDOAlg::cloneTrack");
++    return nullptr;
++  }
++
+   Trk::TrackInfo i { theTrack->info() };
+   auto q = std::make_unique<Trk::FitQuality>( *(theTrack->fitQuality()) );
+-  auto s = std::make_unique<Trk::TrackStates>();  
++  auto s = std::make_unique<Trk::TrackStates>();
+ 
+   for (auto oldState : (*theTrack->trackStateOnSurfaces()))
+   {
+-    const Trk::CurvilinearParameters* oldParam = dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters());
+-    std::unique_ptr<Trk::TrackParameters> newParam { new Trk::CurvilinearParameters { *oldParam } };
++    if (oldState == nullptr) continue;
++    std::unique_ptr<Trk::TrackParameters> newParam {
++      oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr
++    };
+     Trk::TrackStateOnSurface* newState = new Trk::TrackStateOnSurface { nullptr, std::move(newParam) };
+     s->push_back(newState);
+   }
+diff --git a/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx b/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
+index aa84fd6d..84b188af 100644
+--- a/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
++++ b/Tracker/TrackerRecAlgs/OverlayRDO/src/SelectRDOAlg.cxx
+@@ -65,6 +65,7 @@ StatusCode SelectRDOAlg::execute(const EventContext &ctx) const
+   {
+     if (segment == nullptr) continue;
+     nSegments++;
++    if (segment->measurementsOnTrack() == nullptr) continue;
+     for (auto measurement : *(segment->measurementsOnTrack()))
+     {
+         const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+@@ -104,6 +105,7 @@ StatusCode SelectRDOAlg::execute(const EventContext &ctx) const
+     std::set<std::pair<int, int>> layerMap;
+ 
+     // Check for hit in the three downstream stations
++    if (track->measurementsOnTrack() == nullptr) continue;
+     for (auto measurement : *(track->measurementsOnTrack()))
+     {
+         const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+@@ -121,22 +123,26 @@ StatusCode SelectRDOAlg::execute(const EventContext &ctx) const
+     int nLayers = std::count_if(layerMap.begin(), layerMap.end(), [](std::pair<int,int> p){return p.first != 0;});
+     if (nLayers < m_minLayers) continue;
+     nLongTracks++;
++    if (track->trackParameters() == nullptr) continue;
+     const Trk::TrackParameters* upstreamParameters {nullptr};
+     for (auto params : *(track->trackParameters()))
+     {
++        if (params == nullptr) continue;
+         if (params->position().z() < 0) continue;  // Ignore IFT hits
+         double radius = sqrt(pow(params->position().x(), 2) + pow(params->position().y(), 2));
+         if (radius > maxRadius) maxRadius = radius;
+         if (upstreamParameters == nullptr || params->position().z() < upstreamParameters->position().z()) upstreamParameters = params;
+     }
+ 
++    if (upstreamParameters == nullptr || track->fitQuality() == nullptr || track->fitQuality()->numberDoF() <= 0) continue;
++
+     momentum = upstreamParameters->momentum().mag()/1000;
+     chi2PerDoF = track->fitQuality()->chiSquared() / track->fitQuality()->numberDoF();
+     charge = upstreamParameters->charge();
+     theTrack = track;
+   }
+ 
+-  if ((nTracks != 1) || (nLongTracks != 1) || (momentum < m_minMomentum) || (momentum > m_maxMomentum) || (chi2PerDoF > m_maxChi2PerDoF) || ((charge>0) != m_acceptPositive) || (maxRadius > m_maxRadius))
++  if ((nTracks != 1) || (nLongTracks != 1) || (theTrack == nullptr) || (momentum < m_minMomentum) || (momentum > m_maxMomentum) || (chi2PerDoF > m_maxChi2PerDoF) || ((charge>0) != m_acceptPositive) || (maxRadius > m_maxRadius))
+   {
+     ATH_MSG_DEBUG("Event " << ctx.eventID() << " failed track cuts, skipping");
+     return StatusCode::SUCCESS;
+@@ -169,19 +175,26 @@ StatusCode SelectRDOAlg::execute(const EventContext &ctx) const
+   // passes all cuts
+ 
+   // copy track without associated clusters
+-  
++  if (theTrack->fitQuality() == nullptr || theTrack->trackStateOnSurfaces() == nullptr)
++  {
++    ATH_MSG_DEBUG("Event " << ctx.eventID() << " selected track missing fitQuality or trackStateOnSurfaces, skipping");
++    return StatusCode::SUCCESS;
++  }
++
+   SG::WriteHandle<TrackCollection> outputTrackCollection {m_outputTrackCollection, ctx};
+   std::unique_ptr<TrackCollection> outputTracks = std::make_unique<TrackCollection>();
+ 
+   Trk::TrackInfo i { theTrack->info() };
+   auto q = std::make_unique<Trk::FitQuality>(*(theTrack->fitQuality()) );
+-  // DataVector<const Trk::TrackStateOnSurface>* s = new DataVector<const Trk::TrackStateOnSurface> {};  
++  // DataVector<const Trk::TrackStateOnSurface>* s = new DataVector<const Trk::TrackStateOnSurface> {};
+   auto s = std::make_unique<Trk::TrackStates>();
+ 
+   for (auto oldState : (*theTrack->trackStateOnSurfaces()))
+   {
+-    const Trk::CurvilinearParameters* oldParam = dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters());
+-    std::unique_ptr<Trk::TrackParameters> newParam { new Trk::CurvilinearParameters { *oldParam } };
++    if (oldState == nullptr) continue;
++    std::unique_ptr<Trk::TrackParameters> newParam {
++      oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr
++    };
+     Trk::TrackStateOnSurface* newState = new Trk::TrackStateOnSurface { nullptr, std::move(newParam) };
+     s->push_back(newState);
+   }
+diff --git a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
+index 16a4185f..06890517 100644
+--- a/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
++++ b/Tracking/Acts/ActsInterop/ActsInterop/Measurement.h
+@@ -89,7 +89,7 @@ class MeasurementCalibratorAdapter {
+   }
+ 
+  private:
+-  const MeasurementCalibrator& m_calibrator;
++  MeasurementCalibrator m_calibrator;
+   const MeasurementContainer& m_measurements;
+   const ClusterContainer* m_clusters;
+ };
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+index 18d30a04..4febdc80 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx
+@@ -31,6 +31,8 @@
+ #include "Acts/Definitions/Units.hpp"
+ #include "Acts/Utilities/BinningType.hpp"
+ 
++#include <stdexcept>
++
+ using Acts::Surface;
+ using Acts::Transform3;
+ using Acts::Translation3;
+@@ -45,7 +47,18 @@ FaserActs::CuboidVolumeBuilder::Config FaserActsLayerBuilder::buildVolume(const
+   //build the tracker stations 
+   // iStation starts from 1 for the main detector (Faser-01 geometry) and from 0 if we include the IFT (Faser-02 geometry)
+   auto siDetMng = static_cast<const TrackerDD::SCT_DetectorManager*>(m_cfg.mng);
++  if (siDetMng == nullptr) {
++    ACTS_ERROR("SCT_DetectorManager is null in FaserActsLayerBuilder::buildVolume");
++    throw std::invalid_argument("FaserActsLayerBuilder: SCT_DetectorManager is null");
++  }
+   int nStations = siDetMng->numerology().numStations();
++  if (nStations != 3 && nStations != 4) {
++    ACTS_ERROR("Unsupported number of tracker stations (" << nStations
++               << "); FaserActsLayerBuilder requires 3 or 4 stations.");
++    throw std::invalid_argument(
++        "FaserActsLayerBuilder: unsupported numStations=" + std::to_string(nStations) +
++        " (expected 3 or 4)");
++  }
+ 
+   for (int iStation=4-nStations; iStation<4; iStation++) {
+ 
+@@ -179,6 +192,11 @@ FaserActsLayerBuilder::buildLayers(const Acts::GeometryContext& gctx,
+ 
+ 	if (iModule == 0) continue;
+ 	const TrackerDD::SiDetectorElement* siDetElement = siDetMng->getDetectorElement(m_cfg.station, m_cfg.plane, iRow, iModule, iSensor) ;
++	if (siDetElement == nullptr) {
++	  ACTS_WARNING("Null SCT SiDetectorElement for (" << m_cfg.station << "/" << m_cfg.plane
++	               << "/" << iRow << "/" << iModule << "/" << iSensor << "); skipping.");
++	  continue;
++	}
+ 
+ 	if (logger().doPrint(Acts::Logging::VERBOSE)) {
+ 	  ACTS_VERBOSE("Found SCT sensor (" << m_cfg.station << "/" << m_cfg.plane << "/" << iRow << "/" << iModule << "/" << iSensor << ") with global center at (" << siDetElement->center().x() << ", " << siDetElement->center().y() << ", " << siDetElement->center().z() << ")." );
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+index 27a49d96..590c3b91 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
+@@ -20,6 +20,7 @@
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ #include "TrackSelection.h"
+ #include <algorithm>
++#include <cmath>
+ 
+ #include "FaserActsGeometry/FASERMagneticFieldWrapper.h"
+ 
+@@ -47,6 +48,16 @@ StatusCode CKF2::initialize() {
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
+   ATH_CHECK(m_trackSeedTool.retrieve());
+   ATH_CHECK(m_kalmanFitterTool1.retrieve());
++  m_refitMinMeasurements = static_cast<std::size_t>(std::max(0, m_minNumberMeasurements.value()));
++  if (m_kalmanFitterTool1->hasProperty("MinMeasurements")) {
++    const auto& prop = m_kalmanFitterTool1->getProperty("MinMeasurements");
++    try {
++      m_refitMinMeasurements = std::stoull(prop.toString());
++    } catch (const std::exception&) {
++      ATH_MSG_WARNING("Failed to parse KalmanFitterTool MinMeasurements property '" << prop.toString()
++                      << "'; falling back to " << m_refitMinMeasurements);
++    }
++  }
+   ATH_CHECK(m_createTrkTrackTool.retrieve());
+   ATH_CHECK(m_trackCollection.initialize());
+   // ATH_CHECK(m_allTrackCollection.initialize());
+@@ -209,8 +220,6 @@ StatusCode CKF2::execute() {
+   m_numberOfTrackSeeds += initialParameters->size();
+   ATH_MSG_DEBUG("Invoke track finding with " << initialParameters->size() << " seeds.");
+ 
+-  unsigned int nSeed = 0;
+-
+   for (std::size_t iseed = 0; iseed < (*initialParameters).size(); ++iseed) {
+     ATH_MSG_DEBUG("  position: " << (*initialParameters)[iseed].position(gctx).transpose());
+     ATH_MSG_DEBUG("  momentum: " << (*initialParameters)[iseed].momentum().transpose());
+@@ -231,7 +240,8 @@ StatusCode CKF2::execute() {
+     for (auto& track : tracksForSeed) {
+       // Set the seed number, this number decrease by 1 since the seed number
+       // has already been updated
+-      seedNumber(track) = nSeed - 1;
++      //seedNumber(track) = nSeed - 1;
++      seedNumber(track) = static_cast<unsigned int>(iseed);
+       auto destProxy = tracks.getTrack(tracks.addTrack());
+       destProxy.copyFrom(track, true);  // make sure we copy track states!
+     }
+@@ -246,8 +256,11 @@ StatusCode CKF2::execute() {
+   allTracks.sort([](const TrackInfo &left, const TrackInfo &right) {
+     if (left.nMeasurements > right.nMeasurements) return true;
+     if (left.nMeasurements < right.nMeasurements) return false;
+-    if (left.chi2 < right.chi2) return true;
+-    else return false;
++    const bool leftFinite = std::isfinite(left.chi2);
++    const bool rightFinite = std::isfinite(right.chi2);
++    if (leftFinite != rightFinite) return leftFinite;
++    if (!leftFinite) return false;
++    return left.chi2 < right.chi2;
+   });
+ 
+   while (not allTracks.empty()) {
+@@ -284,15 +297,36 @@ StatusCode CKF2::execute() {
+ 
+     std::unique_ptr<Trk::Track> trk = m_createTrkTrackTool->createTrack(gctx, track, fittedParams, m_backwardPropagation);
+     m_numberOfSelectedTracks++;
+-    //@todo: make the KF refit configurable 
+-    std::unique_ptr<Trk::Track> trk2 = m_kalmanFitterTool1->fit(
+-      ctx, gctx, trk.get(), Acts::BoundVector::Zero(), m_isMC);
++    if (trk == nullptr) {
++      m_refitFailedDropped++;
++      refitStatus[track.index()] = false;
++      ATH_MSG_WARNING("Failed to create Trk::Track for selected CKF candidate; dropping track.");
++      continue;
++    }
++
++    const bool hasMeasurements = (trk->measurementsOnTrack() != nullptr);
++    const bool hasTrackParams = (trk->trackParameters() != nullptr && !trk->trackParameters()->empty());
++    const bool refitEligible =
++        hasMeasurements && (trk->measurementsOnTrack()->size() >= m_refitMinMeasurements) && hasTrackParams;
++
++    //@todo: make the KF refit configurable
++    std::unique_ptr<Trk::Track> trk2 = nullptr;
++    if (refitEligible || hasMeasurements) {
++      trk2 = m_kalmanFitterTool1->fit(
++        ctx, gctx, trk.get(), Acts::BoundVector::Zero(), m_isMC);
++    }
+     if (trk2 != nullptr) {
+       outputTracks->push_back(std::move(trk2));
+       refitStatus[track.index()] = true;
++      m_refitSucceeded++;
+     } else {
+       outputTracks->push_back(std::move(trk));
+       refitStatus[track.index()] = false;
++      if (!refitEligible) {
++        m_refitNotAttempted++;
++      } else {
++        m_refitFailedKeptCKF++;
++      }
+       ATH_MSG_WARNING("Re-Fit either not performed or failed.");
+     }
+   }
+@@ -328,6 +362,20 @@ StatusCode CKF2::finalize() {
+   ATH_MSG_INFO(m_numberOfTrackSeeds << " seeds.");
+   ATH_MSG_INFO(m_numberOfFittedTracks << " fitted tracks.");
+   ATH_MSG_INFO(m_numberOfSelectedTracks << " selected and re-fitted tracks.");
++  const size_t refitFailed = m_refitFailedKeptCKF + m_refitFailedDropped;
++  const size_t refitTotal =
++      m_refitNotAttempted + m_refitSucceeded + m_refitFailedKeptCKF + m_refitFailedDropped;
++  ATH_MSG_INFO("Refit summary: not_attempted=" << m_refitNotAttempted
++               << " succeeded=" << m_refitSucceeded
++               << " failed=" << refitFailed
++               << " fallback_ckf=" << m_refitFailedKeptCKF
++               << " no_output=" << m_refitFailedDropped
++               << " total=" << refitTotal
++               << " selected=" << m_numberOfSelectedTracks);
++  if (refitTotal != m_numberOfSelectedTracks) {
++    ATH_MSG_ERROR("CKF2 refit counter closure mismatch: total=" << refitTotal
++                  << " != selected=" << m_numberOfSelectedTracks);
++  }
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+index bc0674d1..6bd14ae2 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
+@@ -80,6 +80,11 @@ private:
+   size_t m_numberOfTrackSeeds {0};
+   size_t m_numberOfFittedTracks {0};
+   size_t m_numberOfSelectedTracks {0};
++  size_t m_refitNotAttempted {0};
++  size_t m_refitSucceeded {0};
++  size_t m_refitFailedKeptCKF {0};
++  size_t m_refitFailedDropped {0};
++  size_t m_refitMinMeasurements {12};
+ 
+   void computeSharedHits(std::vector<IndexSourceLink>* sourceLinks, FaserActsTrackContainer& tracks) const;
+   std::shared_ptr<TrackFinderFunction> m_finder;
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+index b30f7156..c5574cb2 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx
+@@ -315,6 +315,7 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+   std::vector<IndexSourceLink> sourceLinks;
+   std::vector<Measurement> measurements;
+   for(auto cluster : clusters){
++      if (cluster == nullptr) continue;
+       Identifier id = cluster->identify();
+       int ista = m_idHelper->station(id);
+       int ilay = m_idHelper->layer(id);
+@@ -326,25 +327,28 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, std::vector<const
+         IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+         Eigen::Matrix<double, 1, 1> pos {cluster->localPosition().x()};
+         Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
+-        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
+-        sourceLinks.push_back(sourceLink);
++        ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
++        sourceLinks.push_back(std::move(sourceLink));
+         measurements.emplace_back(std::move(actsMeas));
+       }
+   }
+-  for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
+-    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
+-    const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
+-    if (clusterOnTrack) {
+-      Identifier id = clusterOnTrack->identify();
+-      Identifier waferId = m_idHelper->wafer_id(id);
+-      if (identifierMap->count(waferId) != 0) {
+-        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+-        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+-        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
+-        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
+-        sourceLinks.push_back(sourceLink);
+-        measurements.emplace_back(std::move(actsMeas));
++  if (track != nullptr && track->measurementsOnTrack() != nullptr) {
++    for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
++      const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
++      if (clusterOnTrack) {
++        const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
++        if (cluster == nullptr) continue;
++        Identifier id = clusterOnTrack->identify();
++        Identifier waferId = m_idHelper->wafer_id(id);
++        if (identifierMap->count(waferId) != 0) {
++          Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
++          IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
++          Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
++          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
++          sourceLinks.push_back(std::move(sourceLink));
++          measurements.emplace_back(std::move(actsMeas));
++        }
+       }
+     }
+   }
+@@ -361,21 +365,24 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track, Identifier& /*wafe
+   std::shared_ptr<IdentifierMap> identifierMap = m_trackingGeometryTool->getIdentifierMap();
+   std::vector<IndexSourceLink> sourceLinks;
+   std::vector<Measurement> measurements;
+-  for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
+-    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
+-    const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
+-    if (clusterOnTrack) {
+-      Identifier id = clusterOnTrack->identify();
+-      Identifier waferId = m_idHelper->wafer_id(id);
+-
+-      if (identifierMap->count(waferId) != 0) {
+-        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+-        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+-        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
+-        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
+-        sourceLinks.push_back(sourceLink);
+-        measurements.emplace_back(std::move(actsMeas));
++  if (track != nullptr && track->measurementsOnTrack() != nullptr) {
++    for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
++      const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
++      if (clusterOnTrack) {
++        const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
++        if (cluster == nullptr) continue;
++        Identifier id = clusterOnTrack->identify();
++        Identifier waferId = m_idHelper->wafer_id(id);
++
++        if (identifierMap->count(waferId) != 0) {
++          Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
++          IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
++          Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
++          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
++          sourceLinks.push_back(std::move(sourceLink));
++          measurements.emplace_back(std::move(actsMeas));
++        }
+       }
+     }
+   }
+@@ -391,20 +398,23 @@ KalmanFitterTool::getMeasurementsFromTrack(Trk::Track *track) const {
+   std::shared_ptr<IdentifierMap> identifierMap = m_trackingGeometryTool->getIdentifierMap();
+   std::vector<IndexSourceLink> sourceLinks;
+   std::vector<Measurement> measurements;
+-  for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
+-    const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
+-    const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
+-    if (clusterOnTrack) {
+-      Identifier id = clusterOnTrack->identify();
+-      Identifier waferId = m_idHelper->wafer_id(id);
+-      if (identifierMap->count(waferId) != 0) {
+-        Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
+-        IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
+-        Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
+-        Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
+-        ThisMeasurement actsMeas(Acts::SourceLink{std::move(sourceLink)}, Indices, pos, cov);
+-        sourceLinks.push_back(sourceLink);
+-        measurements.emplace_back(std::move(actsMeas));
++  if (track != nullptr && track->measurementsOnTrack() != nullptr) {
++    for (const Trk::MeasurementBase *meas : *track->measurementsOnTrack()) {
++      const auto* clusterOnTrack = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(meas);
++      if (clusterOnTrack) {
++        const Tracker::FaserSCT_Cluster* cluster = clusterOnTrack->prepRawData();
++        if (cluster == nullptr) continue;
++        Identifier id = clusterOnTrack->identify();
++        Identifier waferId = m_idHelper->wafer_id(id);
++        if (identifierMap->count(waferId) != 0) {
++          Acts::GeometryIdentifier geoId = identifierMap->at(waferId);
++          IndexSourceLink sourceLink(geoId, measurements.size(), cluster);
++          Eigen::Matrix<double, 1, 1> pos {meas->localParameters()[Trk::locX],};
++          Eigen::Matrix<double, 1, 1> cov {0.08 * 0.08 / 12};
++          ThisMeasurement actsMeas(Acts::SourceLink{sourceLink}, Indices, pos, cov);
++          sourceLinks.push_back(std::move(sourceLink));
++          measurements.emplace_back(std::move(actsMeas));
++        }
+       }
+     }
+   }
+-- 
+2.52.1
+

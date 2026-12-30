@@ -1,0 +1,2705 @@
+From cf4cf105c1de4fa01d136859df8249663af8d561 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:57:30 +0100
+Subject: [PATCH] fix(FaserActsGeometry): rotate material mapping/writers, wire
+ configs, and normalize JSON maps
+
+---
+ .../Acts/FaserActsGeometry/CMakeLists.txt     |  22 +-
+ .../MaterialMapJsonNormalization.h            |  79 +++
+ .../doc/material_map_regeneration.md          |  42 ++
+ .../python/ActsGeometryConfig.py              |  10 +-
+ .../FaserActsMaterialMapping_jobOptions.py    |  10 +-
+ .../FaserActsWriteTrackingGeometryConfig.py   |  26 +-
+ ...FaserActsWriteTrackingGeometryConfigNew.py |  26 +-
+ .../validate_or_rotate_material_map.py        | 469 ++++++++++++++++++
+ .../src/FaserActsMaterialJsonWriterTool.cxx   |  23 +
+ .../src/FaserActsMaterialJsonWriterTool.h     |  10 +-
+ .../src/FaserActsMaterialMapping.cxx          | 234 ++++++---
+ .../src/FaserActsMaterialMapping.h            |   9 +-
+ .../src/FaserActsMaterialTrackWriterSvc.cxx   | 393 ++++++++-------
+ .../src/FaserActsMaterialTrackWriterSvc.h     | 103 ++--
+ .../src/FaserActsSurfaceMappingTool.cxx       |   3 +-
+ .../src/FaserActsSurfaceMappingTool.h         |   2 +
+ .../src/FaserActsVolumeMappingTool.cxx        |   5 +-
+ .../src/FaserActsVolumeMappingTool.h          |   4 +-
+ .../test/MaterialMapMapping_test.cxx          | 273 ++++++++++
+ .../test/test_material_mapping_configs.py     | 103 ++++
+ .../test/test_validate_material_map.py        | 300 +++++++++++
+ 21 files changed, 1796 insertions(+), 350 deletions(-)
+ create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h
+ create mode 100644 Tracking/Acts/FaserActsGeometry/doc/material_map_regeneration.md
+ create mode 100755 Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
+ create mode 100644 Tracking/Acts/FaserActsGeometry/test/MaterialMapMapping_test.cxx
+ create mode 100755 Tracking/Acts/FaserActsGeometry/test/test_material_mapping_configs.py
+ create mode 100755 Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py
+
+diff --git a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+index 12b07955..54d9b192 100755
+--- a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+@@ -85,7 +85,7 @@ atlas_add_component( FaserActsGeometry
+ # Install files from the package:
+ # atlas_install_headers( FaserActsGeometry )
+ atlas_install_python_modules( python/*.py )
+-atlas_install_scripts( test/*.py )
++atlas_install_scripts( scripts/*.py test/*.py )
+ 
+ atlas_add_test( FaserActsGeometryBoundary_test
+                 SCRIPT python ${CMAKE_CURRENT_SOURCE_DIR}/test/FaserActsGeometryBoundary_test.py
+@@ -117,3 +117,23 @@ atlas_add_test( FaserActsFrameTransforms_test
+                 MagFieldElements
+                 nlohmann_json::nlohmann_json
+                 POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( MaterialMapMapping_test
++                SOURCES test/MaterialMapMapping_test.cxx
++                INCLUDE_DIRS ${CLHEP_INCLUDE_DIRS} ${EIGEN_INCLUDE_DIRS}
++                LINK_LIBRARIES ${CLHEP_LIBRARIES} ${EIGEN_LIBRARIES}
++                FaserActsGeometryLib
++                ActsCore
++                ActsPluginJson
++                nlohmann_json::nlohmann_json
++                POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( MaterialMappingConfigs_test
++                SCRIPT python3 ${CMAKE_CURRENT_SOURCE_DIR}/test/test_material_mapping_configs.py
++                PROPERTIES TIMEOUT 120
++                POST_EXEC_SCRIPT nopost.sh)
++
++atlas_add_test( MaterialMapValidator_test
++                SCRIPT python3 ${CMAKE_CURRENT_SOURCE_DIR}/test/test_validate_material_map.py
++                PROPERTIES TIMEOUT 60
++                POST_EXEC_SCRIPT nopost.sh)
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h
+new file mode 100644
+index 00000000..5beb2225
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h
+@@ -0,0 +1,79 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef FASERACTSGEOMETRY_MATERIALMAPJSONNORMALIZATION_H
++#define FASERACTSGEOMETRY_MATERIALMAPJSONNORMALIZATION_H
++
++#include <nlohmann/json.hpp>
++
++#include <utility>
++
++namespace FaserActs {
++
++inline void transposeJsonRotationArray(nlohmann::json& jTransform) {
++  if (!jTransform.is_object()) {
++    return;
++  }
++  auto rotIt = jTransform.find("rotation");
++  if (rotIt == jTransform.end() || !rotIt->is_array() || rotIt->size() != 9) {
++    return;
++  }
++  std::swap((*rotIt)[1], (*rotIt)[3]);
++  std::swap((*rotIt)[2], (*rotIt)[6]);
++  std::swap((*rotIt)[5], (*rotIt)[7]);
++}
++
++inline void normalizeTransformContainer(nlohmann::json& obj) {
++  if (!obj.is_object()) {
++    return;
++  }
++  if (auto trfIt = obj.find("transform"); trfIt != obj.end()) {
++    transposeJsonRotationArray(*trfIt);
++  }
++  if (auto buIt = obj.find("binUtility"); buIt != obj.end() && buIt->is_object()) {
++    if (auto trfIt = buIt->find("transform"); trfIt != buIt->end()) {
++      transposeJsonRotationArray(*trfIt);
++    }
++  }
++}
++
++/// ACTS v32.0.2 Transform3JsonConverter::toJson defaults to Options::transpose = true
++/// while fromJson reads rotation matrices in row-major order, causing non-symmetric
++/// rotations (R != R^T, such as Ry(+pi/2)) to roundtrip as R^T. Normalize serialized
++/// rotation arrays in both Surfaces and Volumes back to row-major order so output JSON
++/// roundtrips identically through MaterialMapJsonConverter::jsonToMaterialMaps and
++/// TransformingJsonMaterialDecorator.
++inline void normalizeMaterialMapRotationsToRowMajor(nlohmann::json& root) {
++  if (!root.is_object()) {
++    return;
++  }
++  for (const char* section : {"Surfaces", "Volumes"}) {
++    auto secIt = root.find(section);
++    if (secIt == root.end() || !secIt->is_object()) {
++      continue;
++    }
++    auto entriesIt = secIt->find("entries");
++    if (entriesIt == secIt->end() || !entriesIt->is_array()) {
++      continue;
++    }
++    for (auto& entry : *entriesIt) {
++      if (!entry.is_object()) {
++        continue;
++      }
++      auto valIt = entry.find("value");
++      if (valIt == entry.end() || !valIt->is_object()) {
++        continue;
++      }
++      normalizeTransformContainer(*valIt);
++      if (auto matIt = valIt->find("material");
++          matIt != valIt->end() && matIt->is_object()) {
++        normalizeTransformContainer(*matIt);
++      }
++    }
++  }
++}
++
++}  // namespace FaserActs
++
++#endif
+diff --git a/Tracking/Acts/FaserActsGeometry/doc/material_map_regeneration.md b/Tracking/Acts/FaserActsGeometry/doc/material_map_regeneration.md
+new file mode 100644
+index 00000000..54ac9dc7
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/doc/material_map_regeneration.md
+@@ -0,0 +1,42 @@
++# Regenerating and Validating ACTS Material Maps
++
++Large JSON or compressed material maps (`.json` / `.json.gz`) are intentionally
++not committed to the Calypso Git repository. Production material maps are
++published to CVMFS DBRelease under:
++
++```text
++/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/
++```
++
++and referenced via `TrackingGeometry.MaterialSource`.
++
++## Material Mapping & JSON Dumping Pipeline
++
++1. **Geometry template dump (`FaserActsWriteTrackingGeometryCfg`)**:
++   Uses `ActsMaterialJsonWriterToolCfg(flags, ...)` with `TrackingGeometryTool`
++   wired to the nominal `FaserActsGeometryContext` and `processNonMaterial = False`.
++   `FaserActsMaterialJsonWriterTool` normalizes ACTS v32.0.2 serialized rotation
++   arrays back to row-major order on both `Surfaces` and `Volumes` entries so
++   non-symmetric rotations such as `Ry(+pi/2)` roundtrip identically through
++   `Acts::MaterialMapJsonConverter::jsonToMaterialMaps`.
++2. **Geantino material mapping (`ActsMaterialMappingCfg`)**:
++   Transforms Geant4 `MaterialStep` positions and directions into the active
++   ACTS geometry frame, starts tracks strictly inside the `600 x 600 x 8000 mm`
++   World cuboid, serializes accumulation under `AthReentrantAlgorithm`, and
++   writes validation tracks synchronously in the physical GeoModel frame via
++   `FaserActsMaterialTrackWriterSvc` (so `v_phi` and `v_eta` are always defined
++   around the physical beam axis `+z`).
++3. **Validation and optional offline rotation (`validate_or_rotate_material_map.py`)**:
++
++   ```bash
++   validate_or_rotate_material_map.py validate <map.json> --frame unrotated
++   validate_or_rotate_material_map.py rotate <map.json> <map-rotated.json>
++   ```
++
++   Validates JSON structure, unique 1D/2D binning axes, row-major rotation
++   matrices on both `value.transform` and `binUtility.transform`, and transverse
++   centering (`|x_F|, |y_F| <= 1 mm`) on silicon approach planes without
++   rejecting off-axis passive scintillator surfaces.
++4. **Publishing**:
++   Publish the validated uncompressed `.json` map to CVMFS DBRelease and verify
++   matched `X/X0` profiles in both unrotated and `--rotateACTS` reconstruction.
+diff --git a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+index d34f711a..8e99aa4f 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
++++ b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+@@ -149,9 +149,13 @@ def ActsVolumeMappingToolCfg(configFlags, name = "ActsVolumeMappingTool" ) :
+   result.addPublicTool(FaserActsVolumeMappingTool, primary=True)
+   return result
+ 
+-def ActsMaterialJsonWriterToolCfg(name= "ActsMaterialJsonWriterTool", **kwargs) :
+-  result=ComponentAccumulator()
+-    
++def ActsMaterialJsonWriterToolCfg(configFlags, name="ActsMaterialJsonWriterTool", **kwargs):
++  result = ComponentAccumulator()
++
++  acc, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(configFlags)
++  result.merge(acc)
++
++  kwargs.setdefault("TrackingGeometryTool", actsTrackingGeometryTool)
+   Acts_ActsMaterialJsonWriterTool = CompFactory.FaserActsMaterialJsonWriterTool
+   ActsMaterialJsonWriterTool = Acts_ActsMaterialJsonWriterTool(name, **kwargs)
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/python/FaserActsMaterialMapping_jobOptions.py b/Tracking/Acts/FaserActsGeometry/python/FaserActsMaterialMapping_jobOptions.py
+index d67c288c..0af1151f 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/FaserActsMaterialMapping_jobOptions.py
++++ b/Tracking/Acts/FaserActsGeometry/python/FaserActsMaterialMapping_jobOptions.py
+@@ -16,7 +16,6 @@
+ from AthenaConfiguration.ComponentAccumulator import ComponentAccumulator
+ from AthenaConfiguration.ComponentFactory import CompFactory
+ 
+-from FaserActsGeometry.ActsGeometryConfig import ActsMaterialStepConverterToolCfg
+ from FaserActsGeometry.ActsGeometryConfig import ActsSurfaceMappingToolCfg, ActsVolumeMappingToolCfg
+ from FaserActsGeometry.ActsGeometryConfig import ActsMaterialJsonWriterToolCfg
+ 
+@@ -34,9 +33,10 @@ def ActsMaterialMappingCfg(configFlags, name = "FaserActsMaterialMapping", **kwa
+   kwargs["VolumeMappingTool"] = FaserActsVolumeMappingTool.getPrimary()
+   result.merge(FaserActsVolumeMappingTool)
+ 
+-  ActsMaterialJsonWriterTool = ActsMaterialJsonWriterToolCfg(OutputFile = "material-maps.json",
++  ActsMaterialJsonWriterTool = ActsMaterialJsonWriterToolCfg(configFlags,
++                                                            OutputFile = "material-maps.json",
+                                                             processSensitives = False,
+-                                                            processnonmaterial = False)
++                                                            processNonMaterial = False)
+                                                             
+   kwargs["MaterialJsonWriterTool"] = ActsMaterialJsonWriterTool.getPrimary()   
+   result.merge(ActsMaterialJsonWriterTool)
+@@ -51,6 +51,7 @@ if "__main__" == __name__:
+   from AthenaCommon.Configurable import Configurable
+   from AthenaCommon.Logging import log
+   from AthenaCommon.Constants import INFO
++  from AthenaConfiguration.Enums import BeamType
+   from CalypsoConfiguration.AllConfigFlags import initConfigFlags
+   from CalypsoConfiguration.MainServicesConfig import MainServicesCfg
+   from AthenaPoolCnvSvc.PoolReadConfig import PoolReadCfg
+@@ -59,8 +60,9 @@ if "__main__" == __name__:
+ 
+   ## Just enable ID for the moment.
+   configFlags = initConfigFlags()
++  configFlags.Input.Files            = ["MaterialStepCollection.root"]
+   configFlags.Input.isMC             = True
+-  configFlags.Beam.Type = "collisions" 
++  configFlags.Beam.Type              = BeamType.Collisions
+   configFlags.GeoModel.FaserVersion  = "FASERNU-03"
+   configFlags.IOVDb.GlobalTag = "OFLCOND-FASER-03"             # Always needed; must match FaserVersion
+   configFlags.TrackingGeometry.MaterialSource = "geometry-maps.json"
+diff --git a/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfig.py b/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfig.py
+index 77e6921b..2bb87405 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfig.py
++++ b/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfig.py
+@@ -24,14 +24,26 @@ def FaserActsAlignmentCondAlgCfg(flags, **kwargs):
+ def FaserActsWriteTrackingGeometryBasicCfg(flags, **kwargs):
+     acc = ComponentAccumulator()
+     actsWriteTrackingGeometry=FaserActsWriteTrackingGeometry(**kwargs)
+-    from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometryToolCfg
+-    result, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(flags) 
++    from FaserActsGeometry.ActsGeometryConfig import (
++        ActsMaterialJsonWriterToolCfg,
++        ActsTrackingGeometryToolCfg,
++    )
++    result, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(flags)
+     acc.merge(result)
+-    actsWriteTrackingGeometry.TrackingGeometryTool=actsTrackingGeometryTool
+-    actsWriteTrackingGeometry.ObjWriterTool=FaserActsObjWriterTool("FaserActsObjWriterTool",OutputDirectory="./", SubDetectors=["Station_0","Station_1","Station_2","Station_3"])
+-    actsWriteTrackingGeometry.MaterialJsonWriterTool= FaserActsMaterialJsonWriterTool(OutputFile = "geometry-maps.json",
+-       processSensitives = False,
+-       processnonmaterial = False)
++    actsWriteTrackingGeometry.TrackingGeometryTool = actsTrackingGeometryTool
++    actsWriteTrackingGeometry.ObjWriterTool = FaserActsObjWriterTool(
++        "FaserActsObjWriterTool",
++        OutputDirectory="./",
++        SubDetectors=["Station_0", "Station_1", "Station_2", "Station_3"],
++    )
++    matWriterAcc = ActsMaterialJsonWriterToolCfg(
++        flags,
++        OutputFile="geometry-maps.json",
++        processSensitives=False,
++        processNonMaterial=False,
++    )
++    actsWriteTrackingGeometry.MaterialJsonWriterTool = matWriterAcc.getPrimary()
++    acc.merge(matWriterAcc)
+ 
+     acc.addEventAlgo(actsWriteTrackingGeometry)
+     return acc
+diff --git a/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfigNew.py b/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfigNew.py
+index a09daddb..e9da2871 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfigNew.py
++++ b/Tracking/Acts/FaserActsGeometry/python/FaserActsWriteTrackingGeometryConfigNew.py
+@@ -10,14 +10,26 @@ FaserActsMaterialJsonWriterTool,FaserActsWriteTrackingGeometry,FaserActsTracking
+ def FaserActsWriteTrackingGeometryBasicCfg(flags, **kwargs):
+     acc = ComponentAccumulator()
+     actsWriteTrackingGeometry=FaserActsWriteTrackingGeometry(**kwargs)
+-    from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometryToolCfg
+-    result, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(flags) 
++    from FaserActsGeometry.ActsGeometryConfig import (
++        ActsMaterialJsonWriterToolCfg,
++        ActsTrackingGeometryToolCfg,
++    )
++    result, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(flags)
+     acc.merge(result)
+-    actsWriteTrackingGeometry.TrackingGeometryTool=actsTrackingGeometryTool
+-    actsWriteTrackingGeometry.ObjWriterTool=FaserActsObjWriterTool("FaserActsObjWriterTool",OutputDirectory="./", SubDetectors=["Station_0","Station_1","Station_2","Station_3"])
+-    actsWriteTrackingGeometry.MaterialJsonWriterTool= FaserActsMaterialJsonWriterTool(OutputFile = "geometry-maps.json",
+-       processSensitives = False,
+-       processnonmaterial = False)
++    actsWriteTrackingGeometry.TrackingGeometryTool = actsTrackingGeometryTool
++    actsWriteTrackingGeometry.ObjWriterTool = FaserActsObjWriterTool(
++        "FaserActsObjWriterTool",
++        OutputDirectory="./",
++        SubDetectors=["Station_0", "Station_1", "Station_2", "Station_3"],
++    )
++    matWriterAcc = ActsMaterialJsonWriterToolCfg(
++        flags,
++        OutputFile="geometry-maps.json",
++        processSensitives=False,
++        processNonMaterial=False,
++    )
++    actsWriteTrackingGeometry.MaterialJsonWriterTool = matWriterAcc.getPrimary()
++    acc.merge(matWriterAcc)
+ 
+     acc.addEventAlgo(actsWriteTrackingGeometry)
+     return acc
+diff --git a/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py b/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
+new file mode 100755
+index 00000000..6a77b7a1
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py
+@@ -0,0 +1,469 @@
++#!/usr/bin/env python3
++# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++"""Validate ACTS material maps or regenerate a row-major rotated map from an unrotated map."""
++
++from __future__ import annotations
++
++import argparse
++import gzip
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import sys
++import uuid
++
++_IDENTITY_ROWMAJOR = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
++_ROTATED_ROWMAJOR = (0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0)
++_TRANSPOSED_ROWMAJOR = (0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
++_MATRIX_TOL = 1e-4
++_MAX_SILICON_TRANSVERSE_MM = 1.0
++# Silicon station approach planes use fine 2D binning (60x120 in production),
++# whereas passive scintillator surfaces use coarse 2x2 binning and dipole discs
++# use 1xN phi/r binning.
++_MIN_SILICON_BINS = 10
++
++
++def is_gzip_file(path: Path) -> bool:
++    with path.open("rb") as fin:
++        return fin.read(2) == b"\x1f\x8b"
++
++
++def sha256_file(path: Path) -> str:
++    h = hashlib.sha256()
++    with path.open("rb") as fin:
++        for chunk in iter(lambda: fin.read(65536), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def load_json_payload(path: Path) -> dict:
++    if is_gzip_file(path):
++        with gzip.open(path, "rt", encoding="utf-8") as fin:
++            payload = json.load(fin)
++    else:
++        with path.open("rt", encoding="utf-8") as fin:
++            payload = json.load(fin)
++    if not isinstance(payload, dict):
++        raise ValueError(f"Expected top-level JSON object in '{path}'.")
++    return payload
++
++
++def _mat_close(a: list[float], b: tuple[float, ...]) -> bool:
++    return len(a) == 9 and all(math.isfinite(x) and abs(x - y) <= _MATRIX_TOL for x, y in zip(a, b))
++
++
++def _classify_rotation(raw_rot) -> str:
++    if raw_rot is None:
++        return "unrotated"
++    if not isinstance(raw_rot, list) or len(raw_rot) != 9:
++        raise ValueError(f"Invalid rotation matrix (expected 9 elements): {raw_rot!r}")
++    rot = [float(v) for v in raw_rot]
++    if not all(math.isfinite(v) for v in rot):
++        raise ValueError(f"Non-finite rotation matrix entries: {rot!r}")
++    if _mat_close(rot, _IDENTITY_ROWMAJOR):
++        return "unrotated"
++    if _mat_close(rot, _ROTATED_ROWMAJOR):
++        return "rotated"
++    if _mat_close(rot, _TRANSPOSED_ROWMAJOR):
++        raise ValueError(
++            "Detected transposed/column-major rotation matrix R^T "
++            "[0,0,-1, 0,1,0, 1,0,0]; ACTS JSON requires row-major Ry(+pi/2) "
++            "[0,0,1, 0,1,0, -1,0,0]."
++        )
++    raise ValueError(f"Unsupported rotation matrix: {rot!r}")
++
++
++def _validate_transform(trf, section: str, idx: int, field_name: str) -> tuple[str, tuple[float, float, float]]:
++    if not isinstance(trf, dict):
++        raise ValueError(f"{section} entry #{idx} has non-object '{field_name}'.")
++    frame = _classify_rotation(trf.get("rotation"))
++    raw_trans = trf.get("translation")
++    if raw_trans is None:
++        raw_trans = [0.0, 0.0, 0.0]
++    if not isinstance(raw_trans, list) or len(raw_trans) != 3:
++        raise ValueError(f"{section} entry #{idx} has invalid {field_name}.translation: {raw_trans!r}")
++    tx, ty, tz = (float(v) for v in raw_trans)
++    if not all(math.isfinite(v) for v in (tx, ty, tz)):
++        raise ValueError(f"{section} entry #{idx} has non-finite {field_name}.translation: {raw_trans!r}")
++    return frame, (tx, ty, tz)
++
++
++def _rotate_transform_inplace(trf: dict) -> None:
++    raw_trans = trf.get("translation")
++    if raw_trans is None:
++        raw_trans = [0.0, 0.0, 0.0]
++    tx, ty, tz = (float(v) for v in raw_trans)
++    # Exact Ry(+pi/2): (x_A, y_A, z_A) = (z_F, y_F, -x_F), row-major matrix.
++    trf["rotation"] = list(_ROTATED_ROWMAJOR)
++    trf["translation"] = [tz, ty, -tx if tx != 0.0 else 0.0]
++
++
++def inspect_material_map(
++    path: Path,
++    expected_frame: str = "auto",
++    allow_volumes: bool = False,
++    silicon_volumes: set[int] | None = None,
++) -> dict:
++    if not path.is_file():
++        raise FileNotFoundError(f"Material map file does not exist: '{path}'")
++    payload = load_json_payload(path)
++
++    surfaces_obj = payload.get("Surfaces")
++    if not isinstance(surfaces_obj, dict) or not isinstance(surfaces_obj.get("entries"), list):
++        raise ValueError(f"Missing or malformed 'Surfaces.entries' in '{path}'.")
++    entries = surfaces_obj["entries"]
++    if not entries:
++        raise ValueError(f"'Surfaces.entries' is empty in '{path}'.")
++
++    if "Volumes" in payload and payload["Volumes"] is not None:
++        volumes_obj = payload["Volumes"]
++        if not isinstance(volumes_obj, dict):
++            raise ValueError(f"Malformed 'Volumes' (expected object) in '{path}'.")
++        volume_entries = volumes_obj.get("entries", [])
++        if not isinstance(volume_entries, list):
++            raise ValueError(f"Malformed 'Volumes.entries' in '{path}'.")
++    else:
++        volume_entries = []
++
++    detected_frame = None
++    silicon_approach_count = 0
++
++    def _record_frame(frame: str, section: str, idx: int) -> None:
++        nonlocal detected_frame
++        if detected_frame is None:
++            detected_frame = frame
++        elif detected_frame != frame:
++            raise ValueError(
++                f"Mixed rotation frames in '{path}': saw both '{detected_frame}' "
++                f"and '{frame}' ({section} entry #{idx})."
++            )
++
++    for idx, entry in enumerate(entries):
++        if not isinstance(entry, dict):
++            raise ValueError(f"Surface entry #{idx} is not an object.")
++        val = entry.get("value")
++        if not isinstance(val, dict):
++            raise ValueError(f"Surface entry #{idx} missing or non-object 'value'.")
++        if "transform" in val and val["transform"] is not None:
++            val_frame, _ = _validate_transform(val["transform"], "Surface", idx, "value.transform")
++            _record_frame(val_frame, "Surface", idx)
++
++        if "material" not in val or not isinstance(val["material"], dict):
++            raise ValueError(f"Surface entry #{idx} missing or non-object 'value.material'.")
++        mat = val["material"]
++
++        bu = mat.get("binUtility")
++        if bu is None:
++            continue  # HomogeneousSurfaceMaterial has no BinUtility
++        if not isinstance(bu, dict):
++            raise ValueError(f"Surface entry #{idx} has non-object 'binUtility'.")
++
++        bdata = bu.get("binningdata", [])
++        if not isinstance(bdata, list) or not bdata:
++            raise ValueError(f"Surface entry #{idx} has empty 'binningdata'.")
++
++        seen_axes: set[str] = set()
++        bins_dims: list[int] = []
++        for axis in bdata:
++            if not isinstance(axis, dict) or "value" not in axis or "bins" not in axis:
++                raise ValueError(f"Surface entry #{idx} has malformed binningdata entry.")
++            axis_name = str(axis["value"])
++            if axis_name in seen_axes:
++                raise ValueError(
++                    f"Surface entry #{idx} has duplicate binning axis '{axis_name}'."
++                )
++            seen_axes.add(axis_name)
++            nbins = int(axis["bins"])
++            if nbins <= 0:
++                raise ValueError(f"Surface entry #{idx} has non-positive bin count {nbins}.")
++            bins_dims.append(nbins)
++        if len(bins_dims) > 2:
++            raise ValueError(
++                f"Surface entry #{idx} has {len(bins_dims)}D binningdata; "
++                "surface material maps support at most 2 dimensions."
++            )
++
++        trf = bu.get("transform", {})
++        entry_frame, (tx, ty, tz) = _validate_transform(
++            trf, "Surface", idx, "binUtility.transform"
++        )
++        _record_frame(entry_frame, "Surface", idx)
++
++        if entry_frame == "rotated":
++            x_f, y_f = -tz, ty
++        else:
++            x_f, y_f = tx, ty
++
++        raw_app = entry.get("approach")
++        if raw_app is None:
++            approach = 0
++        elif isinstance(raw_app, bool) or not isinstance(raw_app, int):
++            raise ValueError(f"Surface entry #{idx} has invalid approach: {raw_app!r}")
++        else:
++            approach = raw_app
++
++        # Scope transverse centering check to silicon station approach==1 planes
++        # so off-axis passive scintillator layers with approach==1 are not rejected.
++        vol_id = entry.get("volume")
++        if approach == 1:
++            if silicon_volumes is not None:
++                is_silicon_plane = (
++                    isinstance(vol_id, int)
++                    and not isinstance(vol_id, bool)
++                    and vol_id in silicon_volumes
++                )
++            else:
++                is_silicon_plane = (
++                    len(bins_dims) == 2
++                    and bins_dims[0] >= _MIN_SILICON_BINS
++                    and bins_dims[1] >= _MIN_SILICON_BINS
++                )
++            if is_silicon_plane:
++                silicon_approach_count += 1
++                if abs(x_f) > _MAX_SILICON_TRANSVERSE_MM or abs(y_f) > _MAX_SILICON_TRANSVERSE_MM:
++                    raise ValueError(
++                        f"Silicon approach surface entry #{idx} (vol={vol_id}, "
++                        f"lay={entry.get('layer')}, app={approach}) exceeds transverse "
++                        f"centering tolerance ({_MAX_SILICON_TRANSVERSE_MM} mm): "
++                        f"GeoModel (x, y) = ({x_f:.3f}, {y_f:.3f}) mm."
++                    )
++
++        data = mat.get("data")
++        if data is not None:
++            n0 = bins_dims[0]
++            n1 = bins_dims[1] if len(bins_dims) > 1 else 1
++            if not isinstance(data, list) or len(data) != n1:
++                raise ValueError(
++                    f"Surface entry #{idx} data outer dim mismatch: expected {n1}, "
++                    f"got {len(data) if isinstance(data, list) else type(data).__name__}."
++                )
++            for row in data:
++                if not isinstance(row, list) or len(row) != n0:
++                    raise ValueError(
++                        f"Surface entry #{idx} data inner dim mismatch: expected {n0}."
++                    )
++
++    for idx, entry in enumerate(volume_entries):
++        if not isinstance(entry, dict):
++            raise ValueError(f"Volume entry #{idx} is not an object.")
++        val = entry.get("value")
++        if isinstance(val, dict):
++            if "transform" in val and val["transform"] is not None:
++                v_frame, _ = _validate_transform(val["transform"], "Volume", idx, "value.transform")
++                _record_frame(v_frame, "Volume", idx)
++            v_direct_bu = val.get("binUtility")
++            if isinstance(v_direct_bu, dict) and "transform" in v_direct_bu and v_direct_bu["transform"] is not None:
++                v_dbu_frame, _ = _validate_transform(
++                    v_direct_bu["transform"], "Volume", idx, "value.binUtility.transform"
++                )
++                _record_frame(v_dbu_frame, "Volume", idx)
++            v_mat = val.get("material")
++            if isinstance(v_mat, dict):
++                v_bu = v_mat.get("binUtility")
++                if isinstance(v_bu, dict) and "transform" in v_bu and v_bu["transform"] is not None:
++                    v_bu_frame, _ = _validate_transform(
++                        v_bu["transform"], "Volume", idx, "binUtility.transform"
++                    )
++                    _record_frame(v_bu_frame, "Volume", idx)
++
++    if detected_frame is None:
++        detected_frame = "unrotated"
++
++    if expected_frame != "auto" and detected_frame != expected_frame:
++        raise ValueError(
++            f"Frame mismatch for '{path}': expected '{expected_frame}', got '{detected_frame}'."
++        )
++
++    if volume_entries:
++        if detected_frame == "rotated" or expected_frame == "rotated" or not allow_volumes:
++            raise ValueError(
++                f"Non-empty 'Volumes.entries' ({len(volume_entries)} entries) in '{path}'; "
++                "volume material maps cannot be rotated in memory and must be regenerated."
++            )
++
++    return {
++        "path": str(path),
++        "frame": detected_frame,
++        "num_surfaces": len(entries),
++        "num_silicon_approach": silicon_approach_count,
++        "num_volumes": len(volume_entries),
++        "size_bytes": path.stat().st_size,
++        "is_gzip": is_gzip_file(path),
++        "sha256": sha256_file(path),
++    }
++
++
++def _parse_silicon_volumes(raw: str | None) -> set[int] | None:
++    if not raw:
++        return None
++    return {int(tok.strip()) for tok in raw.split(",") if tok.strip()}
++
++
++def _cmd_validate(args: argparse.Namespace) -> int:
++    in_path = Path(args.input)
++    info = inspect_material_map(
++        in_path,
++        expected_frame=args.frame,
++        allow_volumes=args.allow_volumes,
++        silicon_volumes=_parse_silicon_volumes(args.silicon_volumes),
++    )
++    if args.expected_sha256 and info["sha256"].lower() != args.expected_sha256.lower():
++        raise ValueError(
++            f"SHA-256 mismatch for '{in_path}': expected {args.expected_sha256}, "
++            f"got {info['sha256']}."
++        )
++    if args.expected_surfaces is not None and info["num_surfaces"] != args.expected_surfaces:
++        raise ValueError(
++            f"Surface count mismatch for '{in_path}': expected {args.expected_surfaces}, "
++            f"got {info['num_surfaces']}."
++        )
++    if args.json:
++        print(json.dumps(info, indent=2, sort_keys=True))
++    else:
++        print(
++            f"VALID {info['path']}\n"
++            f"  frame        : {info['frame']}\n"
++            f"  num_surfaces : {info['num_surfaces']} "
++            f"(silicon approach: {info['num_silicon_approach']})\n"
++            f"  num_volumes  : {info['num_volumes']}\n"
++            f"  size_bytes   : {info['size_bytes']}\n"
++            f"  is_gzip      : {info['is_gzip']}\n"
++            f"  sha256       : {info['sha256']}"
++        )
++    return 0
++
++
++def _cmd_rotate(args: argparse.Namespace) -> int:
++    in_path = Path(args.input)
++    out_path = Path(args.output)
++    if out_path.exists() and not args.force:
++        raise FileExistsError(
++            f"Output file '{out_path}' already exists; pass --force to overwrite."
++        )
++
++    si_vols = _parse_silicon_volumes(args.silicon_volumes)
++    in_info = inspect_material_map(
++        in_path, expected_frame="unrotated", allow_volumes=False, silicon_volumes=si_vols
++    )
++    payload = load_json_payload(in_path)
++
++    for entry in payload["Surfaces"]["entries"]:
++        val = entry["value"]
++        if isinstance(val.get("transform"), dict):
++            _rotate_transform_inplace(val["transform"])
++        mat = val["material"]
++        bu = mat.get("binUtility")
++        if bu is None:
++            continue
++        trf = bu.setdefault("transform", {})
++        _rotate_transform_inplace(trf)
++
++    out_path.parent.mkdir(parents=True, exist_ok=True)
++    compress = args.compress or str(out_path).endswith(".gz")
++    tmp_path = (
++        out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
++    )
++    serialized = json.dumps(payload, separators=(",", ":"))
++
++    try:
++        if compress:
++            with tmp_path.open("wb") as raw_out:
++                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
++                    gz_out.write(serialized.encode("utf-8"))
++        else:
++            tmp_path.write_text(serialized, encoding="utf-8")
++
++        out_info = inspect_material_map(
++            tmp_path, expected_frame="rotated", allow_volumes=False, silicon_volumes=si_vols
++        )
++        if args.expected_sha256 and out_info["sha256"].lower() != args.expected_sha256.lower():
++            raise ValueError(
++                f"Output SHA-256 mismatch: expected {args.expected_sha256}, "
++                f"got {out_info['sha256']}."
++            )
++        os.replace(tmp_path, out_path)
++    except Exception:
++        if tmp_path.exists():
++            try:
++                tmp_path.unlink()
++            except OSError:
++                pass
++        raise
++
++    out_info["path"] = str(out_path)
++    if args.json:
++        print(json.dumps({"input": in_info, "output": out_info}, indent=2, sort_keys=True))
++    else:
++        print(
++            f"ROTATED {in_info['path']} -> {out_info['path']}\n"
++            f"  input_sha256  : {in_info['sha256']} ({in_info['num_surfaces']} surfaces)\n"
++            f"  output_sha256 : {out_info['sha256']} ({out_info['num_surfaces']} surfaces, "
++            f"frame={out_info['frame']}, is_gzip={out_info['is_gzip']})"
++        )
++    return 0
++
++
++def build_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Validate ACTS material maps or regenerate a rotated row-major map."
++    )
++    subparsers = parser.add_subparsers(dest="command", required=True)
++
++    p_val = subparsers.add_parser(
++        "validate", help="Validate JSON schema, unique axes, transforms, and silicon centering."
++    )
++    p_val.add_argument("input", help="Path to material map JSON or .json.gz file.")
++    p_val.add_argument(
++        "--frame",
++        choices=("auto", "rotated", "unrotated"),
++        default="auto",
++        help="Expected coordinate frame (default: auto).",
++    )
++    p_val.add_argument("--expected-surfaces", type=int, default=None)
++    p_val.add_argument("--expected-sha256", default=None)
++    p_val.add_argument(
++        "--silicon-volumes",
++        default=None,
++        help="Optional comma-separated silicon station volume IDs for centering checks.",
++    )
++    p_val.add_argument(
++        "--allow-volumes",
++        action="store_true",
++        help="Allow non-empty Volumes.entries when validating an unrotated map.",
++    )
++    p_val.add_argument("--json", action="store_true")
++    p_val.set_defaults(func=_cmd_validate)
++
++    p_rot = subparsers.add_parser(
++        "rotate", help="Rotate an unrotated material map into row-major Ry(+pi/2) frame."
++    )
++    p_rot.add_argument("input", help="Path to unrotated JSON or .json.gz material map.")
++    p_rot.add_argument("output", help="Destination path (.json or .json.gz).")
++    p_rot.add_argument("--compress", action="store_true")
++    p_rot.add_argument("--force", action="store_true")
++    p_rot.add_argument("--expected-sha256", default=None)
++    p_rot.add_argument(
++        "--silicon-volumes",
++        default=None,
++        help="Optional comma-separated silicon station volume IDs for centering checks.",
++    )
++    p_rot.add_argument("--json", action="store_true")
++    p_rot.set_defaults(func=_cmd_rotate)
++
++    return parser
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = build_parser()
++    args = parser.parse_args(argv)
++    try:
++        return args.func(args)
++    except Exception as exc:
++        print(f"ERROR: {exc}", file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
+index b138bc60..0af4aa32 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx
+@@ -5,9 +5,12 @@
+ #include "FaserActsMaterialJsonWriterTool.h"
+ 
+ #include "ActsInterop/Logger.h"
++#include "FaserActsGeometry/MaterialMapJsonNormalization.h"
+ 
++#include <nlohmann/json.hpp>
+ 
+ #include <fstream>
++#include <iomanip>
+ #include <ios>
+ #include <iostream>
+ #include <stdexcept>
+@@ -29,6 +32,10 @@ FaserActsMaterialJsonWriterTool::initialize()
+ 
+ //  m_cfg.name = "FaserActsJsonGeometryConverter";
+ //  m_cfg.logger = makeActsAthenaLogger(this, "FaserActsJsonGeometryConverter");
++  ATH_CHECK(m_trackingGeometryTool.retrieve());
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_cfg.context = m_faserGeoContext.context();
++
+   m_cfg.processSensitives = m_processSensitives;
+   m_cfg.processApproaches = m_processApproaches;
+   m_cfg.processRepresenting = m_processRepresenting;
+@@ -47,9 +54,17 @@ FaserActsMaterialJsonWriterTool::write(const Acts::MaterialMapJsonConverter::Det
+   // Evoke the converter
+   Acts::MaterialMapJsonConverter jmConverter(m_cfg, Acts::Logging::INFO);
+   auto jout = jmConverter.materialMapsToJson(detMaterial);
++  FaserActs::normalizeMaterialMapRotationsToRowMajor(jout);
+   // And write the file
+   std::ofstream ofj(m_filePath);
++  if (!ofj.is_open()) {
++    throw std::runtime_error("Unable to open material JSON output file: " + m_filePath.value());
++  }
+   ofj << std::setw(4) << jout << std::endl;
++  ofj.close();
++  if (!ofj.good()) {
++    throw std::runtime_error("Failed writing material JSON output file: " + m_filePath.value());
++  }
+ }
+ 
+ void
+@@ -59,7 +74,15 @@ FaserActsMaterialJsonWriterTool::write(const Acts::TrackingGeometry& tGeometry)
+   // Evoke the converter
+   Acts::MaterialMapJsonConverter jmConverter(m_cfg, Acts::Logging::INFO);
+   auto jout = jmConverter.trackingGeometryToJson(tGeometry);
++  FaserActs::normalizeMaterialMapRotationsToRowMajor(jout);
+   // And write the file
+   std::ofstream ofj(m_filePath);
++  if (!ofj.is_open()) {
++    throw std::runtime_error("Unable to open geometry JSON output file: " + m_filePath.value());
++  }
+   ofj << std::setw(4) << jout << std::endl;
++  ofj.close();
++  if (!ofj.good()) {
++    throw std::runtime_error("Failed writing geometry JSON output file: " + m_filePath.value());
++  }
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
+index 2e3b95fa..c5c6ec97 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.h
+@@ -9,10 +9,13 @@
+ #include "AthenaBaseComps/AthAlgTool.h"
+ #include "AthenaBaseComps/AthService.h"
+ #include "GaudiKernel/IInterface.h"
++#include "GaudiKernel/ToolHandle.h"
+ #include "Gaudi/Property.h"  /*no forward decl: typedef*/
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsMaterialJsonWriterTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+ // ACTS
+ #include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
+@@ -43,7 +46,10 @@ public:
+ 
+ private:
+ 
+-Acts::MaterialMapJsonConverter::Config m_cfg;
++  ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool{
++      this, "TrackingGeometryTool", "FaserActsTrackingGeometryTool"};
++  FaserActsGeometryContext m_faserGeoContext;
++  Acts::MaterialMapJsonConverter::Config m_cfg;
+ 
+   Gaudi::Property<std::string> m_filePath{this, "OutputFile", "material-maps.json", "Output json file for the Material Map"};
+   Gaudi::Property<bool> m_processSensitives{this, "processSensitives", true, "Write sensitive surface to the json file"};
+@@ -52,7 +58,7 @@ Acts::MaterialMapJsonConverter::Config m_cfg;
+   Gaudi::Property<bool> m_processBoundaries{this, "processBoundaries", true, "Write boundary surface to the json file"};
+   Gaudi::Property<bool> m_processVolumes{this, "processVolumes", true, "Write volume to the json file"};
+   Gaudi::Property<bool> m_processDenseVolumes{this, "processDenseVolumes", false, "Write dense volume to the json file"};
+-  Gaudi::Property<bool> m_processNonMaterial{this, "processnonmaterial", false, "Add proto material to all surfaces and volumes"};
++  Gaudi::Property<bool> m_processNonMaterial{this, "processNonMaterial", false, "Add proto material to all surfaces and volumes"};
+ };
+ 
+ #endif
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
+index f2605b14..d05a48b9 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx
+@@ -21,8 +21,13 @@
+ #include "FaserActsGeometryInterfaces/IFaserActsPropStepRootWriterSvc.h"
+ 
+ // STL
++#include <algorithm>
++#include <cmath>
+ #include <fstream>
++#include <functional>
++#include <limits>
+ #include <string>
++#include <vector>
+ 
+ //TEST
+ #include "Acts/Propagator/ActionList.hpp"
+@@ -36,8 +41,8 @@ FaserActsMaterialMapping::FaserActsMaterialMapping(const std::string &name,
+   : AthReentrantAlgorithm(name, pSvcLocator),
+   m_materialTrackWriterSvc("FaserActsMaterialTrackWriterSvc", name),
+   m_inputMaterialStepCollection("MaterialStepRecords"),
+-  m_mappingState(m_gctx,m_mctx),
+-  m_mappingStateVol(m_gctx,m_mctx)
++  m_mappingState(m_gctx, m_mctx),
++  m_mappingStateVol(m_volumeGctx, m_mctx)
+ {}
+ 
+ StatusCode FaserActsMaterialMapping::initialize() {
+@@ -48,79 +53,160 @@ StatusCode FaserActsMaterialMapping::initialize() {
+     return StatusCode::FAILURE;
+   }
+ 
+-  ATH_CHECK(m_materialTrackWriterSvc.retrieve() );
+-  if(m_mapSurfaces){
+-    ATH_CHECK(m_surfaceMappingTool.retrieve() );
++  ATH_CHECK(m_materialTrackWriterSvc.retrieve());
++  if (m_mapSurfaces) {
++    ATH_CHECK(m_surfaceMappingTool.retrieve());
++    const IFaserActsTrackingGeometryTool* surfTgTool =
++        m_surfaceMappingTool->trackingGeometryTool();
++    if (surfTgTool == nullptr) {
++      ATH_MSG_ERROR("SurfaceMappingTool TrackingGeometryTool is null in " << name());
++      return StatusCode::FAILURE;
++    }
++    m_faserGeoContext = surfTgTool->getNominalGeometryContext();
++    m_gctx = m_faserGeoContext.context();
+     m_mappingState = m_surfaceMappingTool->mappingState();
++    m_mappingState.geoContext = std::cref(m_gctx);
++    m_mappingState.magFieldContext = std::cref(m_mctx);
+   }
+-  if(m_mapVolumes){
+-    ATH_CHECK(m_volumeMappingTool.retrieve() );
++  if (m_mapVolumes) {
++    ATH_CHECK(m_volumeMappingTool.retrieve());
++    const IFaserActsTrackingGeometryTool* volTgTool =
++        m_volumeMappingTool->trackingGeometryTool();
++    if (volTgTool == nullptr) {
++      ATH_MSG_ERROR("VolumeMappingTool TrackingGeometryTool is null in " << name());
++      return StatusCode::FAILURE;
++    }
++    m_volumeFaserGeoContext = volTgTool->getNominalGeometryContext();
++    m_volumeGctx = m_volumeFaserGeoContext.context();
+     m_mappingStateVol = m_volumeMappingTool->mappingState();
++    m_mappingStateVol.geoContext = std::cref(m_volumeGctx);
++    m_mappingStateVol.magFieldContext = std::cref(m_mctx);
++  }
++  if (m_mapSurfaces && m_mapVolumes &&
++      m_volumeFaserGeoContext.geometryRotation != m_faserGeoContext.geometryRotation) {
++    ATH_MSG_ERROR("GeometryRotation mismatch between SurfaceMappingTool ("
++                  << m_faserGeoContext.geometryRotation << ") and VolumeMappingTool ("
++                  << m_volumeFaserGeoContext.geometryRotation << ") in " << name());
++    return StatusCode::FAILURE;
+   }
+-  ATH_CHECK(m_materialJsonWriterTool.retrieve() );
+-  ATH_CHECK(m_inputMaterialStepCollection.initialize() );
++  ATH_CHECK(m_materialJsonWriterTool.retrieve());
++  ATH_CHECK(m_inputMaterialStepCollection.initialize());
+   return StatusCode::SUCCESS;
+ }
+ 
+ StatusCode FaserActsMaterialMapping::execute(const EventContext &ctx) const {
+   ATH_MSG_VERBOSE(name() << "::" << __FUNCTION__);
+ 
++  const Acts::Transform3 trafo = m_mapSurfaces
++                                     ? m_faserGeoContext.transformation()
++                                     : m_volumeFaserGeoContext.transformation();
++
+   Acts::RecordedMaterialTrack mTrack;
+   SG::ReadHandle<Trk::MaterialStepCollection> materialStepCollection(m_inputMaterialStepCollection, ctx);
++  if (!materialStepCollection.isValid()) {
++    ATH_MSG_ERROR("Invalid MaterialStepCollection handle in " << name());
++    return StatusCode::FAILURE;
++  }
++
++  // Filter physical Geant4 material steps within the active detector z range (-1920, 2500) mm.
++  std::vector<const Trk::MaterialStep*> filteredSteps;
++  filteredSteps.reserve(materialStepCollection->size());
++  for (const Trk::MaterialStep* mat : *materialStepCollection) {
++    if (mat != nullptr && mat->hitZ() > -1920.0 && mat->hitZ() < 2500.0) {
++      filteredSteps.push_back(mat);
++    }
++  }
++  if (filteredSteps.size() < 2) {
++    return StatusCode::SUCCESS;
++  }
++
++  const Trk::MaterialStep* frontStep = filteredSteps.front();
++  const Trk::MaterialStep* backStep = filteredSteps.back();
++  const double x_length = backStep->hitX() - frontStep->hitX();
++  const double y_length = backStep->hitY() - frontStep->hitY();
++  const double z_length = backStep->hitZ() - frontStep->hitZ();
+ 
+-  //make material track collection
+-  Trk::MaterialStepCollection::const_iterator iter = materialStepCollection->begin();
+-  Trk::MaterialStepCollection::const_iterator iter_end = materialStepCollection->end();
+-  Trk::MaterialStepCollection* newmaterialStepCollection= new Trk::MaterialStepCollection;
+-  //remove the material at Z>2500mm
+-  //need further study
+-  for(; iter != iter_end; ++iter){
+-    const Trk::MaterialStep* mat = *iter;
+-    Trk::MaterialStep* newmat  = const_cast<Trk::MaterialStep*>(mat);
+-    //remove the magnets, need to be updated
+-//    if((newmat->hitZ()<-1600&&newmat->hitZ()>-1920)||(newmat->hitZ()>-200&&newmat->hitZ()<100)||(newmat->hitZ()>1000&&newmat->hitZ()<1300)||(newmat->hitZ()>2000&&newmat->hitZ()<2500))
+-    if(newmat->hitZ()>-1920&&newmat->hitZ()<2500)
+-      newmaterialStepCollection->push_back(newmat);
++  const double total_len = std::sqrt(
++      x_length * x_length + y_length * y_length + z_length * z_length);
++  if (!std::isfinite(total_len) || total_len <= 0.0 ||
++      !std::isfinite(z_length) || std::abs(z_length) <= 1e-9) {
++    ATH_MSG_WARNING("Skipping material track with degenerate or non-finite span "
++                    "(total_len=" << total_len << ", z_length=" << z_length << ")");
++    return StatusCode::SUCCESS;
+   }
+-  if(newmaterialStepCollection->size()<1)
++
++  const double inv_total_len = 1.0 / total_len;
++  const Acts::Vector3 front_pos_faser{
++      frontStep->hitX(), frontStep->hitY(), frontStep->hitZ()};
++  const Acts::Vector3 v_imp_faser{
++      x_length * inv_total_len,
++      y_length * inv_total_len,
++      z_length * inv_total_len};
++  if (!front_pos_faser.allFinite() || !v_imp_faser.allFinite()) {
++    ATH_MSG_WARNING("Skipping material track with non-finite initial direction");
+     return StatusCode::SUCCESS;
++  }
++
++  // Project initial vertex strictly inside the 600 x 600 x 8000 mm World cuboid
++  // ([-299, 299] x [-299, 299] x [-3990, 3990] mm) along the reverse track ray
++  // so neither forward/backward nor angled tracks start on or outside the boundary.
++  constexpr double kWorldSafeXYMm = 299.0;
++  constexpr double kWorldSafeZMm = 3990.0;
++  constexpr double kWorldHalfXYMm = 300.0;
++  constexpr double kWorldHalfZMm = 4000.0;
++
++  const double z_ini = (v_imp_faser.z() >= 0.0) ? -kWorldSafeZMm : kWorldSafeZMm;
++  double t_back = (front_pos_faser.z() - z_ini) / v_imp_faser.z();
++  auto clampAxis = [&](double coord, double dir, double limit) {
++    if (std::abs(dir) <= 1e-12) {
++      return;
++    }
++    const double bound = (dir > 0.0) ? -limit : limit;
++    const double t_axis = (coord - bound) / dir;
++    t_back = std::min(t_back, t_axis);
++  };
++  clampAxis(front_pos_faser.x(), v_imp_faser.x(), kWorldSafeXYMm);
++  clampAxis(front_pos_faser.y(), v_imp_faser.y(), kWorldSafeXYMm);
++  t_back = std::max(0.0, t_back);
++
++  const Acts::Vector3 v_pos_faser = front_pos_faser - t_back * v_imp_faser;
++  if (!v_pos_faser.allFinite() ||
++      std::abs(v_pos_faser.x()) >= kWorldHalfXYMm ||
++      std::abs(v_pos_faser.y()) >= kWorldHalfXYMm ||
++      std::abs(v_pos_faser.z()) >= kWorldHalfZMm) {
++    ATH_MSG_WARNING("Skipping material track with initial state outside World cuboid: ("
++                    << v_pos_faser.x() << ", " << v_pos_faser.y() << ", "
++                    << v_pos_faser.z() << ") mm");
++    return StatusCode::SUCCESS;
++  }
+ 
+-  /* test */
+   std::vector<Acts::MaterialInteraction> nStep;
++  nStep.reserve(filteredSteps.size());
+   Acts::RecordedMaterial recorded;
+-  double sum_X0 = 0;
+-  double sum_L0 = 0;
+-
+-  double x_length = newmaterialStepCollection->back()->hitX() - newmaterialStepCollection->front()->hitX();
+-  double y_length = newmaterialStepCollection->back()->hitY() - newmaterialStepCollection->front()->hitY();
+-  double z_length = newmaterialStepCollection->back()->hitZ() - newmaterialStepCollection->front()->hitZ();
+-
+-  double norm = 1/(std::sqrt(x_length*x_length +
+-	y_length*y_length +
+-	z_length*z_length));
+-  //set the initial z position to -4000
+-  double z_ini=-4000.;
+-  Acts::Vector3 v_pos{newmaterialStepCollection->front()->hitX()-(newmaterialStepCollection->front()->hitZ()-z_ini)*(newmaterialStepCollection->front()->hitX()-newmaterialStepCollection->back()->hitX())/(newmaterialStepCollection->front()->hitZ()-newmaterialStepCollection->back()->hitZ()),newmaterialStepCollection->front()->hitY()-(newmaterialStepCollection->front()->hitZ()-z_ini)*(newmaterialStepCollection->front()->hitY()-newmaterialStepCollection->back()->hitY())/(newmaterialStepCollection->front()->hitZ()-newmaterialStepCollection->back()->hitZ()),z_ini};
+-  Acts::Vector3 v_imp{x_length*norm, y_length*norm, z_length*norm};
+-  Acts::Vector3 prev_pos = v_pos;
+-  for(auto const step: *newmaterialStepCollection) {
++  double sum_X0 = 0.0;
++  double sum_L0 = 0.0;
+ 
++  Acts::Vector3 prev_pos_faser = v_pos_faser;
++  for (const Trk::MaterialStep* step : filteredSteps) {
+     Acts::MaterialInteraction interaction;
+ 
+-    Acts::Vector3 pos{step->hitX(), step->hitY(), step->hitZ()};
+-    Acts::MaterialSlab matProp(Acts::Material::fromMassDensity(step->x0(), step->l0(), step->A(), step->Z(), (step->rho() * Acts::UnitConstants::g) ),step->steplength());
+-    interaction.position = pos;
++    const Acts::Vector3 pos_faser{step->hitX(), step->hitY(), step->hitZ()};
++    const Acts::MaterialSlab matProp(
++        Acts::Material::fromMassDensity(
++            step->x0(), step->l0(), step->A(), step->Z(),
++            (step->rho() * Acts::UnitConstants::g)),
++        step->steplength());
+ 
+-    double x_dir = pos.x() - prev_pos.x();
+-    double y_dir = pos.y() - prev_pos.y();
+-    double z_dir = pos.z() - prev_pos.z();
+-    double norm_dir = 1/(std::sqrt(x_dir*x_dir +
+-	  y_dir*y_dir +
+-	  z_dir*z_dir));
++    const Acts::Vector3 delta_faser = pos_faser - prev_pos_faser;
++    const double step_dist = delta_faser.norm();
++    const Acts::Vector3 dir_faser =
++        (std::isfinite(step_dist) && step_dist > 0.0)
++            ? Acts::Vector3(delta_faser / step_dist)
++            : v_imp_faser;
+ 
+-    Acts::Vector3 dir{x_dir * norm_dir, y_dir * norm_dir, z_dir * norm_dir};
+-    interaction.direction = dir;
+-    prev_pos = pos;
++    interaction.position = trafo * pos_faser;
++    interaction.direction = trafo.linear() * dir_faser;
++    prev_pos_faser = pos_faser;
+     interaction.materialSlab = matProp;
+     sum_X0 += step->steplengthInX0();
+     sum_L0 += step->steplengthInL0();
+@@ -128,28 +214,24 @@ StatusCode FaserActsMaterialMapping::execute(const EventContext &ctx) const {
+   }
+   recorded.materialInX0 = sum_X0;
+   recorded.materialInL0 = sum_L0;
+-  recorded.materialInteractions = nStep;
+-
+-  mTrack = std::make_pair(std::make_pair(v_pos, v_imp), recorded);
++  recorded.materialInteractions = std::move(nStep);
+ 
+-  if(m_mapSurfaces){
+-    ATH_MSG_INFO(name() << " start surface mapping");
+-    auto mappingState
+-      = const_cast<Acts::SurfaceMaterialMapper::State *>(&m_mappingState);
+-    auto context = m_surfaceMappingTool->trackingGeometryTool()->getNominalGeometryContext().context();
+-    std::reference_wrapper<const Acts::GeometryContext> geoContext(context);
+-    mappingState->geoContext = geoContext;
++  const Acts::Vector3 v_pos = trafo * v_pos_faser;
++  const Acts::Vector3 v_imp = trafo.linear() * v_imp_faser;
++  mTrack = std::make_pair(std::make_pair(v_pos, v_imp), std::move(recorded));
+ 
+-    m_surfaceMappingTool->mapper()->mapMaterialTrack(*mappingState, mTrack);
+-  }
+-  if(m_mapVolumes){
+-    ATH_MSG_INFO(name() << " start volume mapping");
+-    auto mappingStateVol
+-      = const_cast<Acts::VolumeMaterialMapper::State *>(&m_mappingStateVol);
+-    auto context = m_volumeMappingTool->trackingGeometryTool()->getNominalGeometryContext().context();
+-    std::reference_wrapper<const Acts::GeometryContext> geoContext(context);
+-    mappingStateVol->geoContext = geoContext;
+-    m_volumeMappingTool->mapper()->mapMaterialTrack(*mappingStateVol, mTrack);
++  {
++    // Serialize accumulation into member mapping states under AthReentrantAlgorithm;
++    // State::geoContext remains bound to member-owned m_gctx / m_volumeGctx.
++    std::lock_guard<std::mutex> lock(m_mappingMutex);
++    if (m_mapSurfaces) {
++      ATH_MSG_DEBUG(name() << " start surface mapping");
++      m_surfaceMappingTool->mapper()->mapMaterialTrack(m_mappingState, mTrack);
++    }
++    if (m_mapVolumes) {
++      ATH_MSG_DEBUG(name() << " start volume mapping");
++      m_volumeMappingTool->mapper()->mapMaterialTrack(m_mappingStateVol, mTrack);
++    }
+   }
+   m_materialTrackWriterSvc->write(mTrack);
+   ATH_MSG_VERBOSE(name() << " execute done");
+@@ -178,22 +260,22 @@ StatusCode FaserActsMaterialMapping::finalize() {
+       m_surfaceMappingTool->mapper()->finalizeMaps(m_mappingState);
+       // Loop over the state, and collect the maps for surfaces
+       for (auto& [key, value] : m_mappingState.surfaceMaterial) {
+-	detectorMaterial.first.insert({key, std::move(value)});
++        detectorMaterial.first.insert({key, std::move(value)});
+       }
+       // Loop over the state, and collect the maps for volumes
+       for (auto& [key, value] : m_mappingState.volumeMaterial) {
+-	detectorMaterial.second.insert({key, std::move(value)});
++        detectorMaterial.second.insert({key, std::move(value)});
+       }
+     }
+     if(m_mapVolumes){
+       m_volumeMappingTool->mapper()->finalizeMaps(m_mappingStateVol);
+       // Loop over the state, and collect the maps for surfaces
+       for (auto& [key, value] : m_mappingStateVol.surfaceMaterial) {
+-	detectorMaterial.first.insert({key, std::move(value)});
++        detectorMaterial.first.insert({key, std::move(value)});
+       }
+       // Loop over the state, and collect the maps for volumes
+       for (auto& [key, value] : m_mappingStateVol.volumeMaterial) {
+-	detectorMaterial.second.insert({key, std::move(value)});
++        detectorMaterial.second.insert({key, std::move(value)});
+       }
+     }
+   }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
+index 8ddd2a38..5d3c2485 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.h
+@@ -22,6 +22,7 @@
+ #include "Acts/Material/VolumeMaterialMapper.hpp"
+ // PACKAGE
+ #include "ActsGeometryInterfaces/IActsMaterialTrackWriterSvc.h"
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsSurfaceMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsVolumeMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsMaterialJsonWriterTool.h"
+@@ -63,10 +64,14 @@ private:
+   ToolHandle<IFaserActsVolumeMappingTool>         m_volumeMappingTool{this, "VolumeMappingTool", "FaserActsVolumeMappingTool"};
+   ToolHandle<IFaserActsMaterialJsonWriterTool>    m_materialJsonWriterTool{this, "MaterialJsonWriterTool", "FaserActsMaterialJsonWriterTool"};
+ 
++  FaserActsGeometryContext                        m_faserGeoContext;
++  FaserActsGeometryContext                        m_volumeFaserGeoContext;
+   Acts::MagneticFieldContext                      m_mctx;
+   Acts::GeometryContext                           m_gctx;
+-  Acts::SurfaceMaterialMapper::State              m_mappingState;
+-  Acts::VolumeMaterialMapper::State               m_mappingStateVol;
++  Acts::GeometryContext                           m_volumeGctx;
++  mutable std::mutex                              m_mappingMutex;
++  mutable Acts::SurfaceMaterialMapper::State      m_mappingState;
++  mutable Acts::VolumeMaterialMapper::State       m_mappingStateVol;
+ };
+ 
+ #endif // ActsGeometry_ActsExtrapolation_h
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
+index 2070de63..55a81582 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx
+@@ -6,8 +6,9 @@
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "GaudiKernel/IInterface.h"
+ 
+-#include "TTree.h"
++#include "TDirectory.h"
+ #include "TFile.h"
++#include "TTree.h"
+ 
+ #include "Acts/Material/MaterialSlab.hpp"
+ #include <Acts/Geometry/GeometryIdentifier.hpp>
+@@ -17,25 +18,54 @@
+ 
+ using namespace Acts::VectorHelpers;
+ 
+-#include <vector>
+-#include <deque>
++#include <cmath>
+ #include <mutex>
+-#include <thread>
++#include <string>
++#include <vector>
+ 
+ FaserActsMaterialTrackWriterSvc::FaserActsMaterialTrackWriterSvc( const std::string& name, ISvcLocator* svc )
+   : base_class(name, svc),
+   m_trackingGeometrySvc("FaserActsTrackingGeometrySvc", name) {
++}
++
++FaserActsMaterialTrackWriterSvc::~FaserActsMaterialTrackWriterSvc() {
++  std::lock_guard<std::mutex> lock(m_writeMutex);
++  m_finalized = true;
++  if (p_tFile != nullptr) {
++    TDirectory::TContext dirGuard;
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    p_tree = nullptr;
+   }
++}
+ 
+-  StatusCode
++StatusCode
+ FaserActsMaterialTrackWriterSvc::initialize()
+ {
++  ATH_CHECK(m_trackingGeometrySvc.retrieve());
++
++  std::lock_guard<std::mutex> lock(m_writeMutex);
++  TDirectory::TContext dirGuard;
+ 
+-  std::string filePath = m_filePath;
+-  std::string treeName = m_treeName;
++  const std::string filePath = m_filePath;
++  const std::string treeName = m_treeName;
+   p_tFile = TFile::Open(filePath.c_str(), "RECREATE");
++  if (p_tFile == nullptr || p_tFile->IsZombie()) {
++    ATH_MSG_ERROR("Unable to open material track output file: " << filePath);
++    delete p_tFile;
++    p_tFile = nullptr;
++    return StatusCode::FAILURE;
++  }
+   p_tFile->cd();
+   p_tree = new TTree(treeName.c_str(), treeName.c_str());
++  if (p_tree == nullptr) {
++    ATH_MSG_ERROR("Unable to create material track TTree: " << treeName);
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    return StatusCode::FAILURE;
++  }
+ 
+   p_tree->Branch("v_x", &m_v_x);
+   p_tree->Branch("v_y", &m_v_y);
+@@ -75,114 +105,92 @@ FaserActsMaterialTrackWriterSvc::initialize()
+     p_tree->Branch("vol_id", &m_vol_id);
+   }
+ 
+-  ATH_MSG_INFO("Starting writer thread");
+-  ATH_MSG_DEBUG("Maximum queue size is set to:" << m_maxQueueSize);
+-  m_doEnd = false;
+-  m_writeThread = std::thread(&FaserActsMaterialTrackWriterSvc::writerThread, this);
++  m_finalized = false;
++  m_writtenTracks = 0;
++  m_writeFailed.store(false);
++  ATH_MSG_INFO("Initialized synchronous material track writer for " << filePath
++               << " (tree=" << treeName << ")");
+ 
+   return StatusCode::SUCCESS;
+ }
+ 
+-  StatusCode
++StatusCode
+ FaserActsMaterialTrackWriterSvc::finalize()
+ {
++  std::lock_guard<std::mutex> lock(m_writeMutex);
++  m_finalized = true;
++
++  bool ioOk = !m_writeFailed.load();
++  if (p_tFile != nullptr && p_tree != nullptr) {
++    TDirectory::TContext dirGuard;
++    ATH_MSG_INFO("Closing material track TFile (written=" << m_writtenTracks << ")");
++    p_tFile->cd();
++    if (p_tree->FlushBaskets() < 0) {
++      ATH_MSG_ERROR("Failed flushing TTree baskets for " << m_filePath.value());
++      ioOk = false;
++    }
++    if (p_tree->Write("", TObject::kOverwrite) <= 0) {
++      ATH_MSG_ERROR("Failed writing material track TTree for " << m_filePath.value());
++      ioOk = false;
++    }
++    if (p_tFile->TestBit(TFile::kWriteError)) {
++      ATH_MSG_ERROR("TFile write error flagged on " << m_filePath.value());
++      ioOk = false;
++    }
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    p_tree = nullptr;
++  } else if (p_tFile != nullptr) {
++    TDirectory::TContext dirGuard;
++    p_tFile->Close();
++    delete p_tFile;
++    p_tFile = nullptr;
++    ioOk = false;
++  } else {
++    ioOk = false;
++  }
+ 
+-  ATH_MSG_INFO("Waiting for writer thread to finish.");
+-  m_doEnd = true;
+-  m_writeThread.join();
+-  ATH_MSG_INFO("Writer thread has terminated.");
+-
+-  ATH_MSG_INFO("Closing TFile");
+-  p_tFile->cd();
+-  p_tree->FlushBaskets();
+-  p_tree->AutoSave();
+-  p_tree->Write();
+-  p_tFile->Write();
+-  p_tFile->Close();
+-
+-  return StatusCode::SUCCESS;
++  return ioOk ? StatusCode::SUCCESS : StatusCode::FAILURE;
+ }
+ 
+-  void
++void
+ FaserActsMaterialTrackWriterSvc::write(const Acts::RecordedMaterialTrack& mTrack)
+ {
+   std::lock_guard<std::mutex> lock(m_writeMutex);
+-
+-  ATH_MSG_VERBOSE("Appending material track to write queue");
+-  m_mTracks.push_back(mTrack);
++  if (m_finalized) {
++    ATH_MSG_WARNING("Ignoring material track write after finalize was requested");
++    return;
++  }
++  doWrite(mTrack);
+ }
+ 
+-  void
+-FaserActsMaterialTrackWriterSvc::writerThread()
++void
++FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTrack)
+ {
+-  using namespace std::chrono_literals;
+-  // wait until we have events
+-  while(m_mTracks.size() == 0) {
+-    std::this_thread::sleep_for(2s);
+-    if (m_doEnd) return;
++  if (p_tree == nullptr) {
++    ATH_MSG_ERROR("Output TTree is null during material track write");
++    m_writeFailed.store(true);
++    return;
+   }
++  ATH_MSG_VERBOSE("Write to tree");
+ 
+-  ATH_MSG_DEBUG("Begin regular write loop");
+-  while(true) {
+-    ATH_MSG_VERBOSE("Obtaining write lock");
+-    std::unique_lock<std::mutex> lock(m_writeMutex);
+-
+-    if (m_mTracks.empty()) {
+-      lock.unlock();
+-      if (!m_doEnd) {
+-	ATH_MSG_VERBOSE("Queue was empty, delay next execution");
+-	std::this_thread::sleep_for(0.1s);
+-	continue;
+-      } else {
+-	ATH_MSG_INFO("Writer thread caught termination signal. Shutting down.");
+-
+-	return;
+-      }
+-    }
+-
+-
+-    if(m_mTracks.size() < m_maxQueueSize) {
+-      // just pop one
+-      ATH_MSG_VERBOSE("Queue at " << m_mTracks.size() << "/" << m_maxQueueSize
+-	  << ": Pop entry and write");
+-      Acts::RecordedMaterialTrack mTrack = std::move(m_mTracks.front());
+-      m_mTracks.pop_front();
+-      // writing can now happen without lock
+-      lock.unlock();
+-      doWrite(std::move(mTrack));
+-    }
+-    else {
+-      ATH_MSG_DEBUG("Queue at " << m_mTracks.size() << "/" << m_maxQueueSize
+-	  << ": Lock and write until empty");
+-      while(!m_mTracks.empty()) {
+-	ATH_MSG_VERBOSE("Pop entry and write");
+-	// keep the lock!
+-	Acts::RecordedMaterialTrack mTrack = std::move(m_mTracks.front());
+-	m_mTracks.pop_front();
+-	doWrite(std::move(mTrack));
+-      }
+-      ATH_MSG_DEBUG("Queue is empty, continue");
+-
+-    }
++  FaserActsGeometryContext gctx;
++  gctx.geometryRotation = m_trackingGeometrySvc->geometryRotation();
++  gctx.alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
++  if (m_storeSurface && gctx.alignmentStore == nullptr) {
++    ATH_MSG_ERROR("Nominal alignment store is null during material track write");
++    m_writeFailed.store(true);
++    return;
+   }
+-}
++  const Acts::Transform3 invTrafo = gctx.transformation().inverse();
+ 
+-  void
+-FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTrack)
+-{
+-  ATH_MSG_VERBOSE("Write to tree");
+-  size_t mints = mTrack.second.materialInteractions.size();
++  const size_t mints = mTrack.second.materialInteractions.size();
+ 
+-  // Clearing the vector first
+-  m_step_sx.clear();
+-  m_step_sy.clear();
+-  m_step_sz.clear();
++  // Clear per-track step vectors
+   m_step_x.clear();
+   m_step_y.clear();
+   m_step_z.clear();
+-  m_step_ex.clear();
+-  m_step_ey.clear();
+-  m_step_ez.clear();
+   m_step_dx.clear();
+   m_step_dy.clear();
+   m_step_dz.clear();
+@@ -193,7 +201,7 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+   m_step_Z.clear();
+   m_step_rho.clear();
+ 
+-  if(m_storeSurface){
++  if (m_storeSurface) {
+     m_sur_id.clear();
+     m_sur_type.clear();
+     m_sur_x.clear();
+@@ -202,20 +210,14 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+     m_sur_range_min.clear();
+     m_sur_range_max.clear();
+   }
+-
+   if (m_storeVolume) {
+     m_vol_id.clear();
+-  }  
+-  // Reserve the vector then
+-  m_step_sx.reserve(mints);
+-  m_step_sy.reserve(mints);
+-  m_step_sz.reserve(mints);
++  }
++
++  // Reserve per-track step vectors
+   m_step_x.reserve(mints);
+   m_step_y.reserve(mints);
+-  m_step_ez.reserve(mints);
+-  m_step_ex.reserve(mints);
+-  m_step_ey.reserve(mints);
+-  m_step_ez.reserve(mints);
++  m_step_z.reserve(mints);
+   m_step_dx.reserve(mints);
+   m_step_dy.reserve(mints);
+   m_step_dz.reserve(mints);
+@@ -226,7 +228,7 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+   m_step_Z.reserve(mints);
+   m_step_rho.reserve(mints);
+ 
+-  if(m_storeSurface){
++  if (m_storeSurface) {
+     m_sur_id.reserve(mints);
+     m_sur_type.reserve(mints);
+     m_sur_x.reserve(mints);
+@@ -237,109 +239,114 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+   }
+   if (m_storeVolume) {
+     m_vol_id.reserve(mints);
+-  }  
++  }
+ 
+-  // reset the global counter
++  // Reset global material totals
+   m_tX0 = mTrack.second.materialInX0;
+   m_tL0 = mTrack.second.materialInL0;
+ 
+-  // set the track information at vertex
+-  m_v_x   = mTrack.first.first.x();
+-  m_v_y   = mTrack.first.first.y();
+-  m_v_z   = mTrack.first.first.z();
+-  m_v_px  = mTrack.first.second.x();
+-  m_v_py  = mTrack.first.second.y();
+-  m_v_pz  = mTrack.first.second.z();
+-  m_v_phi = phi(mTrack.first.second);
+-  m_v_eta = eta(mTrack.first.second);
+-
+-  // an now loop over the material
+-  for (auto& mint : mTrack.second.materialInteractions) {
+-    // The material step position information
+-    m_step_x.push_back(mint.position.x());
+-    m_step_y.push_back(mint.position.y());
+-    m_step_z.push_back(mint.position.z());
+-    m_step_dx.push_back(mint.direction.x());
+-    m_step_dy.push_back(mint.direction.y());
+-    m_step_dz.push_back(mint.direction.z());
+-
+-    Acts::Vector3 prePos
+-      = mint.position - 0.5 * mint.pathCorrection * mint.direction;
+-    Acts::Vector3 posPos
+-      = mint.position + 0.5 * mint.pathCorrection * mint.direction;
+-    m_step_sx.push_back(prePos.x());
+-    m_step_sy.push_back(prePos.y());
+-    m_step_sz.push_back(prePos.z());
+-    m_step_ex.push_back(posPos.x());
+-    m_step_ey.push_back(posPos.y());
+-    m_step_ez.push_back(posPos.z());
++  // Export vertex kinematics in the physical GeoModel frame so v_phi and v_eta
++  // are computed around the physical beam axis (+z_F) even when rotated.
++  const Acts::Vector3 vPosFaser = invTrafo * mTrack.first.first;
++  const Acts::Vector3 vMomFaser = invTrafo.linear() * mTrack.first.second;
++  m_v_x   = vPosFaser.x();
++  m_v_y   = vPosFaser.y();
++  m_v_z   = vPosFaser.z();
++  m_v_px  = vMomFaser.x();
++  m_v_py  = vMomFaser.y();
++  m_v_pz  = vMomFaser.z();
++  m_v_phi = phi(vMomFaser);
++  m_v_eta = eta(vMomFaser);
++
++  // Loop over material interactions
++  for (const auto& mint : mTrack.second.materialInteractions) {
++    const Acts::Vector3 stepPosFaser = invTrafo * mint.position;
++    const Acts::Vector3 stepDirFaser = invTrafo.linear() * mint.direction;
++    m_step_x.push_back(stepPosFaser.x());
++    m_step_y.push_back(stepPosFaser.y());
++    m_step_z.push_back(stepPosFaser.z());
++    m_step_dx.push_back(stepDirFaser.x());
++    m_step_dy.push_back(stepDirFaser.y());
++    m_step_dz.push_back(stepDirFaser.z());
+ 
+     if (m_storeSurface) {
+       const Acts::Surface* surface = mint.surface;
+       Acts::GeometryIdentifier layerID;
+-      if (surface) {
+-	auto gctx = std::make_unique<FaserActsGeometryContext>();
+-	gctx->alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
+-	auto sfIntersection = surface->intersect(
+-	    gctx->context(), mint.position, mint.direction, Acts::BoundaryCheck(true)).closest();
+-	layerID = surface->geometryId();
+-	m_sur_id.push_back(layerID.value());
+-	m_sur_type.push_back(surface->type());
+-	m_sur_x.push_back(sfIntersection.position().x());
+-	m_sur_y.push_back(sfIntersection.position().y());
+-	m_sur_z.push_back(sfIntersection.position().z());
+-
+-	const Acts::SurfaceBounds& surfaceBounds = surface->bounds();
+-	const Acts::RadialBounds* radialBounds =
+-	  dynamic_cast<const Acts::RadialBounds*>(&surfaceBounds);
+-	const Acts::CylinderBounds* cylinderBounds =
+-	  dynamic_cast<const Acts::CylinderBounds*>(&surfaceBounds);
+-
+-	if (radialBounds) {
+-	  m_sur_range_min.push_back(radialBounds->rMin());
+-	  m_sur_range_max.push_back(radialBounds->rMax());
+-	} else if (cylinderBounds) {
+-	  m_sur_range_min.push_back(
+-	      -cylinderBounds->get(Acts::CylinderBounds::eHalfLengthZ));
+-	  m_sur_range_max.push_back(
+-	      cylinderBounds->get(Acts::CylinderBounds::eHalfLengthZ));
+-	} else {
+-	  m_sur_range_min.push_back(0);
+-	  m_sur_range_max.push_back(0);
+-	}
++      if (surface != nullptr) {
++        const auto sfIntersection = surface->intersect(
++            gctx.context(), mint.position, mint.direction, Acts::BoundaryCheck(true)).closest();
++        layerID = surface->geometryId();
++        m_sur_id.push_back(layerID.value());
++        m_sur_type.push_back(surface->type());
++        if (sfIntersection && sfIntersection.position().allFinite()) {
++          const Acts::Vector3 surPosFaser = invTrafo * sfIntersection.position();
++          m_sur_x.push_back(surPosFaser.x());
++          m_sur_y.push_back(surPosFaser.y());
++          m_sur_z.push_back(surPosFaser.z());
++        } else {
++          const Acts::Vector3 surCenterFaser = invTrafo * surface->center(gctx.context());
++          if (surCenterFaser.allFinite()) {
++            m_sur_x.push_back(surCenterFaser.x());
++            m_sur_y.push_back(surCenterFaser.y());
++            m_sur_z.push_back(surCenterFaser.z());
++          } else {
++            m_sur_x.push_back(0.0f);
++            m_sur_y.push_back(0.0f);
++            m_sur_z.push_back(0.0f);
++          }
++        }
++
++        const Acts::SurfaceBounds& surfaceBounds = surface->bounds();
++        const Acts::RadialBounds* radialBounds =
++            dynamic_cast<const Acts::RadialBounds*>(&surfaceBounds);
++        const Acts::CylinderBounds* cylinderBounds =
++            dynamic_cast<const Acts::CylinderBounds*>(&surfaceBounds);
++
++        if (radialBounds != nullptr) {
++          m_sur_range_min.push_back(radialBounds->rMin());
++          m_sur_range_max.push_back(radialBounds->rMax());
++        } else if (cylinderBounds != nullptr) {
++          m_sur_range_min.push_back(
++              -cylinderBounds->get(Acts::CylinderBounds::eHalfLengthZ));
++          m_sur_range_max.push_back(
++              cylinderBounds->get(Acts::CylinderBounds::eHalfLengthZ));
++        } else {
++          m_sur_range_min.push_back(0.0f);
++          m_sur_range_max.push_back(0.0f);
++        }
+       } else {
+-	layerID.setVolume(0);
+-	layerID.setBoundary(0);
+-	layerID.setLayer(0);
+-	layerID.setApproach(0);
+-	layerID.setSensitive(0);
+-	m_sur_id.push_back(layerID.value());
+-	m_sur_type.push_back(-1);
+-
+-	m_sur_x.push_back(0);
+-	m_sur_y.push_back(0);
+-	m_sur_z.push_back(0);
+-	m_sur_range_min.push_back(0);
+-	m_sur_range_max.push_back(0);
++        layerID.setVolume(0);
++        layerID.setBoundary(0);
++        layerID.setLayer(0);
++        layerID.setApproach(0);
++        layerID.setSensitive(0);
++        m_sur_id.push_back(layerID.value());
++        m_sur_type.push_back(-1);
++
++        m_sur_x.push_back(0.0f);
++        m_sur_y.push_back(0.0f);
++        m_sur_z.push_back(0.0f);
++        m_sur_range_min.push_back(0.0f);
++        m_sur_range_max.push_back(0.0f);
+       }
+     }
+-    // store volume information
++
+     if (m_storeVolume) {
+       const Acts::InteractionVolume& volume = mint.volume;
+       Acts::GeometryIdentifier vlayerID;
+       if (!volume.empty()) {
+-	vlayerID = volume.geometryId();
+-	m_vol_id.push_back(vlayerID.value());
++        vlayerID = volume.geometryId();
++        m_vol_id.push_back(vlayerID.value());
+       } else {
+-	vlayerID.setVolume(0);
+-	vlayerID.setBoundary(0);
+-	vlayerID.setLayer(0);
+-	vlayerID.setApproach(0);
+-	vlayerID.setSensitive(0);
+-	m_vol_id.push_back(vlayerID.value());
++        vlayerID.setVolume(0);
++        vlayerID.setBoundary(0);
++        vlayerID.setLayer(0);
++        vlayerID.setApproach(0);
++        vlayerID.setSensitive(0);
++        m_vol_id.push_back(vlayerID.value());
+       }
+     }
+-    // the material information
++
+     const auto& mprops = mint.materialSlab;
+     m_step_length.push_back(mprops.thickness());
+     m_step_X0.push_back(mprops.material().X0());
+@@ -347,8 +354,14 @@ FaserActsMaterialTrackWriterSvc::doWrite(const Acts::RecordedMaterialTrack& mTra
+     m_step_A.push_back(mprops.material().Ar());
+     m_step_Z.push_back(mprops.material().Z());
+     m_step_rho.push_back(mprops.material().massDensity());
++  }
+ 
++  TDirectory::TContext dirGuard;
++  if (p_tree->Fill() < 0) {
++    ATH_MSG_ERROR("Failed filling material track TTree for " << m_filePath.value());
++    m_writeFailed.store(true);
++  } else {
++    ++m_writtenTracks;
+   }
+-  p_tree->Fill();
+   ATH_MSG_VERBOSE("Write complete");
+ }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
+index 962ffbb9..187d0c0e 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.h
+@@ -10,18 +10,23 @@
+ 
+ #include "AthenaBaseComps/AthService.h"
+ #include "StoreGate/StoreGateSvc.h"
+-//#include "GaudiKernel/IInterface.h"
+-//#include "Gaudi/Property.h"  /*no forward decl: typedef*/
+ 
+-#include <vector>
+-#include <deque>
+-#include <mutex>
+-#include <thread>
+ #include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <vector>
+ 
+-#include "TTree.h"
+ #include "TFile.h"
++#include "TTree.h"
+ 
++/// Service writing recorded ACTS material tracks to a ROOT TTree.
++///
++/// All exported positions, directions, and vertex angles (v_phi, v_eta) are
++/// transformed into the physical FASER GeoModel frame (beam axis +z) regardless
++/// of TrackingGeometry.ActsGeometryRotation. Writes are serialized synchronously
++/// under m_writeMutex on the caller thread so ROOT TTree::Fill() is never called
++/// from an unguarded background thread.
+ class FaserActsMaterialTrackWriterSvc : public extends<AthService, IActsMaterialTrackWriterSvc> {
+   public:
+ 
+@@ -29,81 +34,71 @@ class FaserActsMaterialTrackWriterSvc : public extends<AthService, IActsMaterial
+     virtual StatusCode finalize() override;
+ 
+     FaserActsMaterialTrackWriterSvc( const std::string& name, ISvcLocator* svc );
++    ~FaserActsMaterialTrackWriterSvc() override;
+ 
+     virtual void
+       write(const Acts::RecordedMaterialTrack& mTrack) override;
+ 
+   private:
+ 
+-    std::deque<Acts::RecordedMaterialTrack> m_mTracks;
+     std::mutex m_writeMutex;
+-    std::thread m_writeThread;
+-    std::atomic<bool> m_doEnd;
+-    TFile* p_tFile;
+-    TTree* p_tree;
+-
+-    float m_v_x;    ///< start global x
+-    float m_v_y;    ///< start global y
+-    float m_v_z;    ///< start global z
+-    float m_v_px;   ///< start global momentum x
+-    float m_v_py;   ///< start global momentum y
+-    float m_v_pz;   ///< start global momentum z
+-    float m_v_phi;  ///< start phi direction
+-    float m_v_eta;  ///< start eta direction
+-    float m_tX0;    ///< thickness in X0/L0
+-    float m_tL0;    ///< thickness in X0/L0
+-
+-    std::vector<float> m_step_sx;      ///< step x (start) position (optional)
+-    std::vector<float> m_step_sy;      ///< step y (start) position (optional)
+-    std::vector<float> m_step_sz;      ///< step z (start) position (optional)
+-    std::vector<float> m_step_x;       ///< step x position
+-    std::vector<float> m_step_y;       ///< step y position
+-    std::vector<float> m_step_z;       ///< step z position
+-    std::vector<float> m_step_ex;      ///< step x (end) position (optional)
+-    std::vector<float> m_step_ey;      ///< step y (end) position (optional)
+-    std::vector<float> m_step_ez;      ///< step z (end) position (optional)
+-    std::vector<float> m_step_dx;      ///< step x direction
+-    std::vector<float> m_step_dy;      ///< step y direction
+-    std::vector<float> m_step_dz;      ///< step z direction  
++    bool m_finalized{false};
++    std::atomic<bool> m_writeFailed{false};
++    size_t m_writtenTracks{0};
++    TFile* p_tFile{nullptr};
++    TTree* p_tree{nullptr};
++
++    float m_v_x{0.0f};    ///< start global x (GeoModel frame)
++    float m_v_y{0.0f};    ///< start global y (GeoModel frame)
++    float m_v_z{0.0f};    ///< start global z (GeoModel frame)
++    float m_v_px{0.0f};   ///< start global direction/momentum x (GeoModel frame)
++    float m_v_py{0.0f};   ///< start global direction/momentum y (GeoModel frame)
++    float m_v_pz{0.0f};   ///< start global direction/momentum z (GeoModel frame)
++    float m_v_phi{0.0f};  ///< start phi around physical beam axis +z (GeoModel frame)
++    float m_v_eta{0.0f};  ///< start pseudorapidity around physical beam axis +z (GeoModel frame)
++    float m_tX0{0.0f};    ///< total thickness in X0
++    float m_tL0{0.0f};    ///< total thickness in L0
++
++    std::vector<float> m_step_x;       ///< step x position (GeoModel frame)
++    std::vector<float> m_step_y;       ///< step y position (GeoModel frame)
++    std::vector<float> m_step_z;       ///< step z position (GeoModel frame)
++    std::vector<float> m_step_dx;      ///< step x direction (GeoModel frame)
++    std::vector<float> m_step_dy;      ///< step y direction (GeoModel frame)
++    std::vector<float> m_step_dz;      ///< step z direction (GeoModel frame)
+     std::vector<float> m_step_length;  ///< step length
+-    std::vector<float> m_step_X0;      ///< step material x0
+-    std::vector<float> m_step_L0;      ///< step material l0
++    std::vector<float> m_step_X0;      ///< step material X0
++    std::vector<float> m_step_L0;      ///< step material L0
+     std::vector<float> m_step_A;       ///< step material A
+     std::vector<float> m_step_Z;       ///< step material Z
+     std::vector<float> m_step_rho;     ///< step material rho
+ 
+     std::vector<std::uint64_t>
+-      m_sur_id;  ///< ID of the suface associated with the step
++      m_sur_id;  ///< ID of the surface associated with the step
+     std::vector<int32_t>
+-      m_sur_type;              ///< Type of the suface associated with the step
+-    std::vector<float> m_sur_x;  ///< x position of the center of the suface
+-    ///< associated with the step
+-    std::vector<float> m_sur_y;  ///< y position of the center of the suface
+-    ///< associated with the step
+-    std::vector<float> m_sur_z;  ///< z position of the center of the suface
+-    ///< associated with the step
++      m_sur_type;              ///< Type of the surface associated with the step
++    std::vector<float> m_sur_x;  ///< x position on the surface associated with the step (GeoModel frame)
++    std::vector<float> m_sur_y;  ///< y position on the surface associated with the step (GeoModel frame)
++    std::vector<float> m_sur_z;  ///< z position on the surface associated with the step (GeoModel frame)
+ 
+     std::vector<float>
+-      m_sur_range_min;  ///< Min range of the suface associated with the step
++      m_sur_range_min;  ///< Min range of the surface associated with the step
+     std::vector<float>
+-      m_sur_range_max;  ///< Max range of the suface associated with the step
++      m_sur_range_max;  ///< Max range of the surface associated with the step
+ 
+     std::vector<std::uint64_t>
+-      m_vol_id;  ///< ID of the volume associated with the step      
++      m_vol_id;  ///< ID of the volume associated with the step
+ 
+-    void writerThread();
+     void doWrite(const Acts::RecordedMaterialTrack &mTrack);
+ 
+     ServiceHandle<IFaserActsTrackingGeometrySvc> m_trackingGeometrySvc;
+ 
+     // jobOptions properties
+-    Gaudi::Property<std::string> m_filePath{this, "FilePath", "MaterialTracks.root", "Output root file for charged particle"};
+-    Gaudi::Property<std::string> m_treeName{this, "TreeName", "material-tracks", ""};
++    Gaudi::Property<std::string> m_filePath{this, "FilePath", "MaterialTracks.root", "Output root file for material tracks"};
++    Gaudi::Property<std::string> m_treeName{this, "TreeName", "material-tracks", "Output TTree name"};
+     Gaudi::Property<bool> m_storeSurface{this, "StoreSurface", true, "Store the surface info in the root file"};
+     Gaudi::Property<bool> m_storeVolume{this, "StoreVolume", true, "Store the volume info in the root file"};
+-    Gaudi::Property<size_t> m_maxQueueSize{this, "MaxQueueSize", 5000, "Limit the write queue to this size"};
++    Gaudi::Property<size_t> m_maxQueueSize{this, "MaxQueueSize", 5000, "Retained for job-option compatibility (writes are synchronous under mutex)"};
+ 
+ };
+ 
+-
+ #endif
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
+index eff504bb..0670205b 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.cxx
+@@ -51,7 +51,8 @@ FaserActsSurfaceMappingTool::initialize()
+       std::move(propagator),
+       makeActsAthenaLogger(this, "SurfaceMaterialMapper"));
+ 
+-  m_geoContext = m_trackingGeometryTool->getNominalGeometryContext().context();
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_geoContext = m_faserGeoContext.context();
+ 
+   ATH_MSG_INFO("ACTS Surface Mapper successfully initialized");
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
+index 6dab4848..7c26b5cc 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsSurfaceMappingTool.h
+@@ -13,6 +13,7 @@
+ #include "GaudiKernel/EventContext.h"
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsSurfaceMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+@@ -53,6 +54,7 @@ public:
+ 
+ private:
+   // Straight line stepper
++  FaserActsGeometryContext   m_faserGeoContext;
+   Acts::MagneticFieldContext m_magFieldContext;
+   Acts::GeometryContext      m_geoContext;
+   using SlStepper  = Acts::StraightLineStepper;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
+index 5e893ade..37911c64 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.cxx
+@@ -52,9 +52,10 @@ FaserActsVolumeMappingTool::initialize()
+       std::move(propagator),
+       makeActsAthenaLogger(this, "VolumeMaterialMapper"));
+ 
+-  m_geoContext = m_trackingGeometryTool->getNominalGeometryContext().context();
++  m_faserGeoContext = m_trackingGeometryTool->getNominalGeometryContext();
++  m_geoContext = m_faserGeoContext.context();
+ 
+-  ATH_MSG_INFO("ACTS Surface Mapper successfully initialized");
++  ATH_MSG_INFO("ACTS Volume Mapper successfully initialized");
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
+index 699509d3..81b9995c 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsVolumeMappingTool.h
+@@ -13,6 +13,7 @@
+ #include "GaudiKernel/EventContext.h"
+ 
+ // PACKAGE
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsVolumeMappingTool.h"
+ #include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ 
+@@ -52,11 +53,12 @@ public:
+ 
+ private:
+   // Straight line stepper
++  FaserActsGeometryContext   m_faserGeoContext;
+   Acts::MagneticFieldContext m_magFieldContext;
+   Acts::GeometryContext      m_geoContext;
+   using SlStepper  = Acts::StraightLineStepper;
+   using StraightLinePropagator = Acts::Propagator<SlStepper, Acts::Navigator>;
+-  ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool{this, "TrackingGeometryTool", "ActsTrackingGeometryTool"};
++  ToolHandle<IFaserActsTrackingGeometryTool> m_trackingGeometryTool{this, "TrackingGeometryTool", "FaserActsTrackingGeometryTool"};
+   std::shared_ptr<Acts::VolumeMaterialMapper> m_mapper;
+   std::shared_ptr<const Acts::TrackingGeometry> m_trackingGeometry;
+ };
+diff --git a/Tracking/Acts/FaserActsGeometry/test/MaterialMapMapping_test.cxx b/Tracking/Acts/FaserActsGeometry/test/MaterialMapMapping_test.cxx
+new file mode 100644
+index 00000000..48350e8d
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/test/MaterialMapMapping_test.cxx
+@@ -0,0 +1,273 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "FaserActsGeometry/MaterialMapJsonNormalization.h"
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Geometry/GeometryIdentifier.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/Material.hpp"
++#include "Acts/Material/MaterialSlab.hpp"
++#include "Acts/Material/ProtoVolumeMaterial.hpp"
++#include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
++#include "Acts/Utilities/BinUtility.hpp"
++
++#include <nlohmann/json.hpp>
++
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <memory>
++#include <string>
++
++namespace {
++
++int g_failures = 0;
++
++void expect(bool cond, const std::string& msg) {
++  if (!cond) {
++    std::cerr << "FAIL: " << msg << "\n";
++    ++g_failures;
++  }
++}
++
++bool rotationArrayMatches(const nlohmann::json& jRot,
++                          const std::array<double, 9>& expected,
++                          double tol = 1e-6) {
++  if (!jRot.is_array() || jRot.size() != 9) {
++    return false;
++  }
++  for (std::size_t i = 0; i < 9; ++i) {
++    if (std::abs(jRot.at(i).get<double>() - expected[i]) > tol) {
++      return false;
++    }
++  }
++  return true;
++}
++
++void testSurfacesAndVolumesRowMajorRoundtrip() {
++  constexpr std::array<double, 9> kRowMajorRy = {
++      0.0, 0.0, 1.0,
++      0.0, 1.0, 0.0,
++     -1.0, 0.0, 0.0};
++  constexpr std::array<double, 9> kTransposedRy = {
++      0.0, 0.0, -1.0,
++      0.0, 1.0,  0.0,
++      1.0, 0.0,  0.0};
++  constexpr std::array<double, 9> kIdentity = {
++      1.0, 0.0, 0.0,
++      0.0, 1.0, 0.0,
++      0.0, 0.0, 1.0};
++
++  FaserActsGeometryContext rotCtx;
++  rotCtx.geometryRotation = true;
++  const Acts::Transform3 rotTrafo = rotCtx.transformation();
++
++  const Acts::Material si =
++      Acts::Material::fromMassDensity(93.7f, 465.2f, 28.0855f, 14.0f, 2.329e-3f);
++  Acts::MaterialSlabMatrix slabs(2, Acts::MaterialSlabVector(2));
++  slabs[0][0] = Acts::MaterialSlab(si, 0.1f);
++  slabs[0][1] = Acts::MaterialSlab(si, 0.2f);
++  slabs[1][0] = Acts::MaterialSlab(si, 0.3f);
++  slabs[1][1] = Acts::MaterialSlab(si, 0.4f);
++
++  // Build rotated surface material (Surfaces) and rotated volume material (Volumes).
++  const Acts::Transform3 surfTrf = rotTrafo * Acts::Translation3(0.0, 0.0, 9.36);
++  Acts::BinUtility surfBu(2, -100.0f, 100.0f, Acts::open, Acts::binX, surfTrf);
++  surfBu += Acts::BinUtility(2, -100.0f, 100.0f, Acts::open, Acts::binY);
++  auto surfMat = std::make_shared<const Acts::BinnedSurfaceMaterial>(
++      surfBu, slabs, 0.5, Acts::MappingType::Default);
++
++  const Acts::Transform3 volTrf = rotTrafo * Acts::Translation3(0.0, 0.0, 1200.0);
++  Acts::BinUtility volBu(2, -150.0f, 150.0f, Acts::open, Acts::binX, volTrf);
++  volBu += Acts::BinUtility(2, -150.0f, 150.0f, Acts::open, Acts::binY);
++  volBu += Acts::BinUtility(2, -50.0f, 50.0f, Acts::open, Acts::binZ);
++  auto volMat = std::make_shared<const Acts::ProtoVolumeMaterial>(volBu);
++
++  const Acts::GeometryIdentifier surfGid =
++      Acts::GeometryIdentifier().setVolume(25).setLayer(2).setApproach(1);
++  const Acts::GeometryIdentifier volGid =
++      Acts::GeometryIdentifier().setVolume(25);
++
++  Acts::MaterialMapJsonConverter::Config cfg;
++  cfg.context = rotCtx.context();
++  Acts::MaterialMapJsonConverter converter(cfg, Acts::Logging::WARNING);
++
++  nlohmann::json j = converter.materialMapsToJson(
++      {{{surfGid, surfMat}}, {{volGid, volMat}}});
++
++  auto getBinUtilityTransform = [](const nlohmann::json& entry) -> const nlohmann::json& {
++    const auto& val = entry.at("value");
++    if (val.contains("material") && val.at("material").is_object()) {
++      return val.at("material").at("binUtility").at("transform");
++    }
++    return val.at("binUtility").at("transform");
++  };
++
++  // Confirm ACTS v32.0.2 emits transposed R^T on both Surfaces and Volumes before normalization.
++  const auto& rawSurfRot =
++      getBinUtilityTransform(j.at("Surfaces").at("entries").at(0)).at("rotation");
++  const auto& rawVolRot =
++      getBinUtilityTransform(j.at("Volumes").at("entries").at(0)).at("rotation");
++  expect(rotationArrayMatches(rawSurfRot, kTransposedRy),
++         "ACTS v32 raw Surfaces binUtility rotation is transposed R^T");
++  expect(rotationArrayMatches(rawVolRot, kTransposedRy),
++         "ACTS v32 raw Volumes binUtility rotation is transposed R^T");
++
++  // Also attach transposed value.transform entries on both Surfaces and Volumes (as in geometry dumps).
++  j.at("Surfaces").at("entries").at(0).at("value")["transform"] = {
++      {"rotation", nlohmann::json::array({0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0})},
++      {"translation", nlohmann::json::array({9.36, 0.0, 0.0})}};
++  j.at("Volumes").at("entries").at(0).at("value")["transform"] = {
++      {"rotation", nlohmann::json::array({0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0})},
++      {"translation", nlohmann::json::array({1200.0, 0.0, 0.0})}};
++
++  // Normalize to row-major order and verify both value.transform and binUtility.transform.
++  FaserActs::normalizeMaterialMapRotationsToRowMajor(j);
++
++  expect(rotationArrayMatches(
++             j.at("Surfaces").at("entries").at(0).at("value").at("transform").at("rotation"),
++             kRowMajorRy),
++         "Normalized Surfaces value.transform is row-major Ry(+pi/2)");
++  expect(rotationArrayMatches(
++             getBinUtilityTransform(j.at("Surfaces").at("entries").at(0)).at("rotation"),
++             kRowMajorRy),
++         "Normalized Surfaces binUtility.transform is row-major Ry(+pi/2)");
++  expect(rotationArrayMatches(
++             j.at("Volumes").at("entries").at(0).at("value").at("transform").at("rotation"),
++             kRowMajorRy),
++         "Normalized Volumes value.transform is row-major Ry(+pi/2)");
++  expect(rotationArrayMatches(
++             getBinUtilityTransform(j.at("Volumes").at("entries").at(0)).at("rotation"),
++             kRowMajorRy),
++         "Normalized Volumes binUtility.transform is row-major Ry(+pi/2)");
++
++  // Roundtrip back through ACTS MaterialMapJsonConverter::jsonToMaterialMaps on BOTH Surfaces and Volumes.
++  auto [rtSurfaces, rtVolumes] = converter.jsonToMaterialMaps(j);
++  expect(rtSurfaces.size() == 1, "Roundtripped 1 surface material entry");
++  expect(rtVolumes.size() == 1, "Roundtripped 1 volume material entry");
++
++  const auto* rtBsm =
++      dynamic_cast<const Acts::BinnedSurfaceMaterial*>(rtSurfaces.at(surfGid).get());
++  expect(rtBsm != nullptr, "Roundtripped surface material is BinnedSurfaceMaterial");
++  if (rtBsm != nullptr) {
++    expect(rtBsm->binUtility().transform().isApprox(surfTrf, 1e-6),
++           "Roundtripped Surfaces BinUtility transform matches Ry(+pi/2)");
++    const Acts::Vector3 probeA = rotTrafo * Acts::Vector3(50.0, 50.0, 9.36);
++    expect(std::abs(rtBsm->materialSlab(probeA).thickness() - 0.4f) < 1e-6f,
++           "Roundtripped Surfaces slab lookup matches expected bin (1,1)");
++  }
++
++  const auto* rtVol =
++      dynamic_cast<const Acts::ProtoVolumeMaterial*>(rtVolumes.at(volGid).get());
++  expect(rtVol != nullptr, "Roundtripped volume material is ProtoVolumeMaterial");
++  if (rtVol != nullptr) {
++    expect(rtVol->binUtility().transform().isApprox(volTrf, 1e-6),
++           "Roundtripped Volumes BinUtility transform matches Ry(+pi/2)");
++  }
++
++  // Verify unrotated Identity transforms remain unchanged under normalization.
++  const Acts::Transform3 idTrf(Acts::Translation3(0.0, 0.0, 9.36));
++  Acts::BinUtility idSurfBu(2, -100.0f, 100.0f, Acts::open, Acts::binX, idTrf);
++  idSurfBu += Acts::BinUtility(2, -100.0f, 100.0f, Acts::open, Acts::binY);
++  auto idSurfMat = std::make_shared<const Acts::BinnedSurfaceMaterial>(idSurfBu, slabs, 0.5);
++
++  Acts::BinUtility idVolBu(2, -150.0f, 150.0f, Acts::open, Acts::binX, idTrf);
++  idVolBu += Acts::BinUtility(2, -150.0f, 150.0f, Acts::open, Acts::binY);
++  idVolBu += Acts::BinUtility(2, -50.0f, 50.0f, Acts::open, Acts::binZ);
++  auto idVolMat = std::make_shared<const Acts::ProtoVolumeMaterial>(idVolBu);
++
++  nlohmann::json jId = converter.materialMapsToJson(
++      {{{surfGid, idSurfMat}}, {{volGid, idVolMat}}});
++  FaserActs::normalizeMaterialMapRotationsToRowMajor(jId);
++  const auto& idSurfTrf = getBinUtilityTransform(jId.at("Surfaces").at("entries").at(0));
++  if (idSurfTrf.contains("rotation") && !idSurfTrf.at("rotation").is_null()) {
++    expect(rotationArrayMatches(idSurfTrf.at("rotation"), kIdentity),
++           "Identity Surfaces explicit rotation array preserved");
++  } else if (idSurfTrf.contains("rotation")) {
++    expect(idSurfTrf.at("rotation").is_null(),
++           "Identity Surfaces null rotation preserved");
++  }
++  // Also verify explicit 9-element Identity array survives normalization unchanged.
++  nlohmann::json jExplicitId = nlohmann::json::parse(R"json({
++    "Surfaces": {
++      "entries": [
++        {
++          "value": {
++            "transform": {
++              "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++              "translation": [0.0, 0.0, 9.36]
++            },
++            "material": {
++              "binUtility": {
++                "transform": {
++                  "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++                  "translation": [0.0, 0.0, 9.36]
++                }
++              }
++            }
++          }
++        }
++      ]
++    },
++    "Volumes": {
++      "entries": [
++        {
++          "value": {
++            "transform": {
++              "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++              "translation": [0.0, 0.0, 1200.0]
++            },
++            "binUtility": {
++              "transform": {
++                "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++                "translation": [0.0, 0.0, 1200.0]
++              }
++            }
++          }
++        }
++      ]
++    }
++  })json");
++  FaserActs::normalizeMaterialMapRotationsToRowMajor(jExplicitId);
++  expect(rotationArrayMatches(
++             jExplicitId.at("Surfaces").at("entries").at(0).at("value").at("transform").at("rotation"),
++             kIdentity),
++         "Explicit Identity Surfaces value.transform preserved");
++  expect(rotationArrayMatches(
++             jExplicitId.at("Surfaces").at("entries").at(0).at("value").at("material").at("binUtility").at("transform").at("rotation"),
++             kIdentity),
++         "Explicit Identity Surfaces binUtility.transform preserved");
++  expect(rotationArrayMatches(
++             jExplicitId.at("Volumes").at("entries").at(0).at("value").at("transform").at("rotation"),
++             kIdentity),
++         "Explicit Identity Volumes value.transform preserved");
++  expect(rotationArrayMatches(
++             jExplicitId.at("Volumes").at("entries").at(0).at("value").at("binUtility").at("transform").at("rotation"),
++             kIdentity),
++         "Explicit Identity Volumes binUtility.transform preserved");
++
++  auto [rtIdSurfaces, rtIdVolumes] = converter.jsonToMaterialMaps(jId);
++  const auto* rtIdBsm =
++      dynamic_cast<const Acts::BinnedSurfaceMaterial*>(rtIdSurfaces.at(surfGid).get());
++  const auto* rtIdVol =
++      dynamic_cast<const Acts::ProtoVolumeMaterial*>(rtIdVolumes.at(volGid).get());
++  expect(rtIdBsm != nullptr && rtIdBsm->binUtility().transform().isApprox(idTrf, 1e-6),
++         "Identity Surfaces roundtrip preserved");
++  expect(rtIdVol != nullptr && rtIdVol->binUtility().transform().isApprox(idTrf, 1e-6),
++         "Identity Volumes roundtrip preserved");
++}
++
++}  // namespace
++
++int main() {
++  testSurfacesAndVolumesRowMajorRoundtrip();
++  if (g_failures > 0) {
++    std::cerr << "MaterialMapMapping_test FAILED with " << g_failures << " error(s).\n";
++    return 1;
++  }
++  std::cout << "MaterialMapMapping_test PASSED.\n";
++  return 0;
++}
+diff --git a/Tracking/Acts/FaserActsGeometry/test/test_material_mapping_configs.py b/Tracking/Acts/FaserActsGeometry/test/test_material_mapping_configs.py
+new file mode 100755
+index 00000000..964e5872
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/test/test_material_mapping_configs.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++"""Verify all material-mapping and tracking-geometry-dump Python configs instantiate cleanly."""
++
++from __future__ import annotations
++
++import unittest
++
++
++def _make_flags(rotate_acts: bool):
++    from AthenaCommon.Configurable import Configurable
++    from AthenaConfiguration.Enums import BeamType
++    from CalypsoConfiguration.AllConfigFlags import initConfigFlags
++
++    Configurable.configurableRun3Behavior = True
++    flags = initConfigFlags()
++    flags.Input.Files = []
++    flags.Input.isMC = True
++    flags.Beam.Type = BeamType.Collisions
++    flags.IOVDb.DatabaseInstance = "OFLP200"
++    flags.GeoModel.FaserVersion = "FASERNU-04"
++    flags.IOVDb.GlobalTag = "OFLCOND-FASER-06"
++    flags.Detector.GeometryFaserSCT = True
++    flags.TrackingGeometry.ActsGeometryRotation = rotate_acts
++    flags.lock()
++    return flags
++
++
++class TestMaterialMappingConfigs(unittest.TestCase):
++    def _assert_writer_tool_wired(self, writer_tool, expected_output_file: str) -> None:
++        self.assertEqual(writer_tool.OutputFile, expected_output_file)
++        self.assertFalse(writer_tool.processSensitives)
++        self.assertFalse(writer_tool.processNonMaterial)
++        tg_handle = writer_tool.TrackingGeometryTool
++        self.assertIsNotNone(tg_handle)
++        tg_name = getattr(tg_handle, "name", str(tg_handle))
++        self.assertIn("TrackingGeometryTool", tg_name)
++
++    def test_acts_material_json_writer_tool_cfg(self) -> None:
++        from FaserActsGeometry.ActsGeometryConfig import ActsMaterialJsonWriterToolCfg
++
++        for rotate in (False, True):
++            flags = _make_flags(rotate)
++            acc = ActsMaterialJsonWriterToolCfg(
++                flags,
++                OutputFile="test-material-maps.json",
++                processSensitives=False,
++                processNonMaterial=False,
++            )
++            writer = acc.getPrimary()
++            self._assert_writer_tool_wired(writer, "test-material-maps.json")
++            tg_svc = acc.getService("FaserActsTrackingGeometrySvc")
++            self.assertEqual(bool(tg_svc.GeometryRotation), rotate)
++            acc.wasMerged()
++
++    def test_material_mapping_job_options_cfg(self) -> None:
++        from FaserActsGeometry.FaserActsMaterialMapping_jobOptions import (
++            ActsMaterialMappingCfg,
++        )
++
++        for rotate in (False, True):
++            flags = _make_flags(rotate)
++            acc = ActsMaterialMappingCfg(flags, mapSurfaces=True, mapVolumes=True)
++            alg = acc.getEventAlgo("FaserActsMaterialMapping")
++            self.assertIsNotNone(alg)
++            self._assert_writer_tool_wired(alg.MaterialJsonWriterTool, "material-maps.json")
++            tg_svc = acc.getService("FaserActsTrackingGeometrySvc")
++            self.assertEqual(bool(tg_svc.GeometryRotation), rotate)
++            acc.wasMerged()
++
++    def test_write_tracking_geometry_cfg(self) -> None:
++        from FaserActsGeometry.FaserActsWriteTrackingGeometryConfig import (
++            FaserActsWriteTrackingGeometryCfg,
++        )
++
++        for rotate in (False, True):
++            flags = _make_flags(rotate)
++            acc = FaserActsWriteTrackingGeometryCfg(flags)
++            alg = acc.getEventAlgo("FaserActsWriteTrackingGeometry")
++            self.assertIsNotNone(alg)
++            self._assert_writer_tool_wired(alg.MaterialJsonWriterTool, "geometry-maps.json")
++            tg_svc = acc.getService("FaserActsTrackingGeometrySvc")
++            self.assertEqual(bool(tg_svc.GeometryRotation), rotate)
++            acc.wasMerged()
++
++    def test_write_tracking_geometry_new_cfg(self) -> None:
++        from FaserActsGeometry.FaserActsWriteTrackingGeometryConfigNew import (
++            FaserActsWriteTrackingGeometryCfg,
++        )
++
++        for rotate in (False, True):
++            flags = _make_flags(rotate)
++            acc = FaserActsWriteTrackingGeometryCfg(flags)
++            alg = acc.getEventAlgo("FaserActsWriteTrackingGeometry")
++            self.assertIsNotNone(alg)
++            self._assert_writer_tool_wired(alg.MaterialJsonWriterTool, "geometry-maps.json")
++            tg_svc = acc.getService("FaserActsTrackingGeometrySvc")
++            self.assertEqual(bool(tg_svc.GeometryRotation), rotate)
++            acc.wasMerged()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py b/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py
+new file mode 100755
+index 00000000..bfb32c3c
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/test/test_validate_material_map.py
+@@ -0,0 +1,300 @@
++#!/usr/bin/env python3
++# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++"""Unit tests for scripts/validate_or_rotate_material_map.py."""
++
++from __future__ import annotations
++
++import gzip
++import importlib.util
++import json
++from pathlib import Path
++import tempfile
++import unittest
++
++_SCRIPT_PATH = (
++    Path(__file__).resolve().parent.parent
++    / "scripts"
++    / "validate_or_rotate_material_map.py"
++)
++_SPEC = importlib.util.spec_from_file_location("validate_or_rotate_material_map", _SCRIPT_PATH)
++assert _SPEC is not None and _SPEC.loader is not None
++_MOD = importlib.util.module_from_spec(_SPEC)
++_SPEC.loader.exec_module(_MOD)
++
++_CVMFS_ALMA9_MAP = Path(
++    "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
++)
++
++
++def _make_surface_entry(
++    volume: int,
++    layer: int,
++    approach: int,
++    translation: list[float],
++    rotation: list[float] | None = None,
++    axes: tuple[str, str] = ("binX", "binY"),
++    bins: tuple[int, int] = (10, 10),
++    value_transform: dict | None = None,
++) -> dict:
++    trf = {"translation": translation}
++    if rotation is not None:
++        trf["rotation"] = rotation
++    n0, n1 = bins
++    val: dict = {
++        "material": {
++            "binUtility": {
++                "binningdata": [
++                    {"value": axes[0], "bins": n0, "min": -100.0, "max": 100.0},
++                    {"value": axes[1], "bins": n1, "min": -100.0, "max": 100.0},
++                ],
++                "transform": trf,
++            },
++            "data": [
++                [{"thickness": 0.1 * (r + c + 1)} for c in range(n0)]
++                for r in range(n1)
++            ],
++        }
++    }
++    if value_transform is not None:
++        val["transform"] = value_transform
++    return {
++        "volume": volume,
++        "layer": layer,
++        "approach": approach,
++        "value": val,
++    }
++
++
++def _make_payload(
++    silicon_trans: list[float] | None = None,
++    rotation: list[float] | None = None,
++    axes: tuple[str, str] = ("binX", "binY"),
++    volume_entries: list[dict] | None = None,
++    include_value_transform: bool = False,
++) -> dict:
++    if silicon_trans is None:
++        silicon_trans = [0.0, 0.0, 9.3575]
++    si_val_trf = None
++    trig_val_trf = None
++    if include_value_transform:
++        si_val_trf = {"translation": list(silicon_trans)}
++        trig_val_trf = {"translation": [0.0, 93.0, -41.65]}
++        if rotation is not None:
++            si_val_trf["rotation"] = list(rotation)
++            trig_val_trf["rotation"] = list(rotation)
++    entries = [
++        _make_surface_entry(
++            25, 2, 1, silicon_trans, rotation=rotation, axes=axes,
++            bins=(10, 10), value_transform=si_val_trf,
++        ),
++        # Off-axis passive scintillator surface (2x2 bins, y_F = +93 mm) is legitimate
++        # even if approach == 1 in a regenerated map or geometry dump (M-7).
++        _make_surface_entry(
++            9, 2, 1, [0.0, 93.0, -41.65], rotation=rotation,
++            bins=(2, 2), value_transform=trig_val_trf,
++        ),
++    ]
++    return {
++        "Surfaces": {"entries": entries},
++        "Volumes": {"entries": volume_entries if volume_entries is not None else []},
++    }
++
++
++class TestValidateOrRotateMaterialMap(unittest.TestCase):
++    def _write_json(self, tmpdir: Path, name: str, payload: dict) -> Path:
++        path = tmpdir / name
++        path.write_text(json.dumps(payload), encoding="utf-8")
++        return path
++
++    def test_valid_unrotated_and_rotate_roundtrip_including_value_transform(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            src = self._write_json(
++                tmp, "unrot.json", _make_payload(include_value_transform=True)
++            )
++            info = _MOD.inspect_material_map(src, expected_frame="unrotated")
++            self.assertEqual(info["frame"], "unrotated")
++            self.assertEqual(info["num_surfaces"], 2)
++            # Only the 10x10 silicon plane counts as silicon approach; 2x2 off-axis passive is allowed.
++            self.assertEqual(info["num_silicon_approach"], 1)
++
++            rot_json = tmp / "rot.json"
++            self.assertEqual(_MOD.main(["rotate", str(src), str(rot_json)]), 0)
++            rot_info = _MOD.inspect_material_map(rot_json, expected_frame="rotated")
++            self.assertEqual(rot_info["frame"], "rotated")
++            self.assertFalse(rot_info["is_gzip"])
++
++            # Verify exact Ry(+pi/2) transform on BOTH binUtility.transform AND value.transform (M-8).
++            rot_payload = json.loads(rot_json.read_text(encoding="utf-8"))
++            si_entry = rot_payload["Surfaces"]["entries"][0]
++            self.assertEqual(si_entry["value"]["transform"]["rotation"], list(_MOD._ROTATED_ROWMAJOR))
++            self.assertEqual(si_entry["value"]["transform"]["translation"], [9.3575, 0.0, 0.0])
++            si_trf = si_entry["value"]["material"]["binUtility"]["transform"]
++            self.assertEqual(si_trf["rotation"], list(_MOD._ROTATED_ROWMAJOR))
++            self.assertEqual(si_trf["translation"], [9.3575, 0.0, 0.0])
++
++            trig_entry = rot_payload["Surfaces"]["entries"][1]
++            self.assertEqual(trig_entry["value"]["transform"]["rotation"], list(_MOD._ROTATED_ROWMAJOR))
++            self.assertEqual(trig_entry["value"]["transform"]["translation"], [-41.65, 93.0, 0.0])
++            trig_trf = trig_entry["value"]["material"]["binUtility"]["transform"]
++            self.assertEqual(trig_trf["translation"], [-41.65, 93.0, 0.0])
++
++            # Deterministic gzip output also validates cleanly.
++            rot_gz = tmp / "rot.json.gz"
++            self.assertEqual(_MOD.main(["rotate", str(src), str(rot_gz), "--compress"]), 0)
++            gz_info = _MOD.inspect_material_map(rot_gz, expected_frame="rotated")
++            self.assertTrue(gz_info["is_gzip"])
++            with gzip.open(rot_gz, "rt", encoding="utf-8") as fin:
++                self.assertEqual(len(json.load(fin)["Surfaces"]["entries"]), 2)
++
++    def test_reject_transposed_or_mixed_value_transform(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            # Transposed R^T in value.transform must be rejected even if binUtility.transform is valid.
++            payload = _make_payload(include_value_transform=True)
++            payload["Surfaces"]["entries"][0]["value"]["transform"]["rotation"] = list(
++                _MOD._TRANSPOSED_ROWMAJOR
++            )
++            bad_val_trf = self._write_json(tmp, "bad_val_trf.json", payload)
++            with self.assertRaisesRegex(ValueError, "transposed/column-major"):
++                _MOD.inspect_material_map(bad_val_trf)
++            self.assertEqual(_MOD.main(["validate", str(bad_val_trf)]), 1)
++
++            # Frame mismatch between value.transform (rotated) and binUtility.transform (unrotated).
++            mixed = _make_payload(include_value_transform=True)
++            mixed["Surfaces"]["entries"][0]["value"]["transform"]["rotation"] = list(
++                _MOD._ROTATED_ROWMAJOR
++            )
++            bad_mixed = self._write_json(tmp, "mixed_val_trf.json", mixed)
++            with self.assertRaisesRegex(ValueError, "Mixed rotation frames"):
++                _MOD.inspect_material_map(bad_mixed)
++
++    def test_reject_transverse_y_shift_on_silicon_approach(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            bad_unrot = self._write_json(
++                tmp, "shifted_y.json", _make_payload(silicon_trans=[0.0, -30.0, 9.3575])
++            )
++            with self.assertRaisesRegex(ValueError, "transverse centering tolerance"):
++                _MOD.inspect_material_map(bad_unrot, expected_frame="unrotated")
++
++            bad_rot = self._write_json(
++                tmp,
++                "shifted_y_rot.json",
++                _make_payload(
++                    silicon_trans=[9.3575, -30.0, 0.0],
++                    rotation=list(_MOD._ROTATED_ROWMAJOR),
++                ),
++            )
++            with self.assertRaisesRegex(ValueError, "transverse centering tolerance"):
++                _MOD.inspect_material_map(bad_rot, expected_frame="rotated")
++
++    def test_reject_duplicate_binning_axes(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            bad = self._write_json(
++                tmp, "dup_axis.json", _make_payload(axes=("binX", "binX"))
++            )
++            with self.assertRaisesRegex(ValueError, "duplicate binning axis"):
++                _MOD.inspect_material_map(bad)
++
++    def test_reject_transposed_rotation_matrix(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            bad = self._write_json(
++                tmp,
++                "transposed.json",
++                _make_payload(
++                    silicon_trans=[9.3575, 0.0, 0.0],
++                    rotation=list(_MOD._TRANSPOSED_ROWMAJOR),
++                ),
++            )
++            with self.assertRaisesRegex(ValueError, "transposed/column-major"):
++                _MOD.inspect_material_map(bad)
++
++    def test_reject_non_empty_volumes(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            with_vols = self._write_json(
++                tmp, "with_vols.json", _make_payload(volume_entries=[{"volume": 1}])
++            )
++            with self.assertRaisesRegex(ValueError, "Volumes.entries"):
++                _MOD.inspect_material_map(with_vols)
++            self.assertEqual(
++                _MOD.main(["rotate", str(with_vols), str(tmp / "out.json")]), 1
++            )
++            info = _MOD.inspect_material_map(
++                with_vols, expected_frame="unrotated", allow_volumes=True
++            )
++            self.assertEqual(info["num_volumes"], 1)
++
++    def test_reject_malformed_schema_and_null_approach(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            tmp = Path(td)
++            missing_val = self._write_json(
++                tmp, "missing_val.json", {"Surfaces": {"entries": [{"volume": 25}]}}
++            )
++            with self.assertRaisesRegex(ValueError, "missing or non-object 'value'"):
++                _MOD.inspect_material_map(missing_val)
++
++            missing_mat = self._write_json(
++                tmp,
++                "missing_mat.json",
++                {"Surfaces": {"entries": [{"volume": 25, "value": {}}]}},
++            )
++            with self.assertRaisesRegex(ValueError, "missing or non-object 'value.material'"):
++                _MOD.inspect_material_map(missing_mat)
++            self.assertEqual(
++                _MOD.main(["rotate", str(missing_mat), str(tmp / "out.json")]), 1
++            )
++
++            bad_vols = self._write_json(
++                tmp, "bad_vols.json", {**_make_payload(), "Volumes": [1, 2]}
++            )
++            with self.assertRaisesRegex(ValueError, "Malformed 'Volumes'"):
++                _MOD.inspect_material_map(bad_vols)
++
++            null_app_payload = _make_payload()
++            null_app_payload["Surfaces"]["entries"][1]["approach"] = None
++            null_app = self._write_json(tmp, "null_app.json", null_app_payload)
++            info = _MOD.inspect_material_map(null_app, expected_frame="unrotated")
++            self.assertEqual(info["num_surfaces"], 2)
++
++            # ACTS v32.0.2 emits "rotation": null and "translation": null for Identity transforms.
++            null_trf_payload = _make_payload(include_value_transform=True)
++            null_trf_payload["Surfaces"]["entries"][0]["value"]["transform"] = {
++                "rotation": None,
++                "translation": None,
++            }
++            null_trf_payload["Surfaces"]["entries"][0]["value"]["material"]["binUtility"][
++                "transform"
++            ] = {"rotation": None, "translation": None}
++            null_trf = self._write_json(tmp, "null_trf.json", null_trf_payload)
++            null_trf_info = _MOD.inspect_material_map(null_trf, expected_frame="unrotated")
++            self.assertEqual(null_trf_info["frame"], "unrotated")
++            null_rot_out = tmp / "null_trf_rot.json"
++            self.assertEqual(_MOD.main(["rotate", str(null_trf), str(null_rot_out)]), 0)
++            self.assertEqual(
++                _MOD.inspect_material_map(null_rot_out, expected_frame="rotated")["frame"],
++                "rotated",
++            )
++
++            three_d_payload = _make_payload()
++            three_d_payload["Surfaces"]["entries"][0]["value"]["material"]["binUtility"][
++                "binningdata"
++            ].append({"value": "binZ", "bins": 2, "min": -10.0, "max": 10.0})
++            three_d = self._write_json(tmp, "three_d.json", three_d_payload)
++            with self.assertRaisesRegex(ValueError, "at most 2 dimensions"):
++                _MOD.inspect_material_map(three_d)
++
++    def test_cvmfs_production_material_map_if_available(self) -> None:
++        if not _CVMFS_ALMA9_MAP.is_file():
++            self.skipTest("CVMFS material-maps-alma9.json not mounted")
++        info = _MOD.inspect_material_map(_CVMFS_ALMA9_MAP, expected_frame="unrotated")
++        self.assertEqual(info["frame"], "unrotated")
++        self.assertEqual(info["num_silicon_approach"], 12)
++        self.assertEqual(info["num_volumes"], 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.52.1
+

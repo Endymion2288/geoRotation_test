@@ -1,189 +1,188 @@
-# MR !523 重构拆分与合入规划（MR Reorganization Plan）
+# MR !523 重构拆分与合入规划（`05_MR_REORGANIZATION_PLAN.md`）
 
-- **文档编号**：`05_MR_REORGANIZATION_PLAN.md`
-- **日期**：2026-12-29
-- **上游基线**：`official/master` `43dc6000bddc02c05a5526e468edddfbd5855d93`（含 `!530` 四站追踪、`!531` `tracking-features-mr`、`!532` 乳胶几何）
-- **上游共享分支**：Draft `!529`（已合入 `!533` 并线性 rebase 至 `43dc6000`）`da076044d19beab5d42c056c2e353efb0aeaf0a4`（6 commits，33 files，`+1,012 / -393`）
+- **日期**：2026-12-30（Remediation v2 最终冻结版；含 `MR B2` `B2-1` `<= 12` 嵌合鬼径迹修复 `6127061e` 与全栈同步）
+- **上游基线**：
+  - `official/master`：`43dc6000bddc02c05a5526e468edddfbd5855d93`（已合入 `!530` 四站追踪、`!531` `tracking-features-mr`、`!532` 乳胶几何）
+  - 上游共享 Draft `!529`（已合入 `!533` 并线性 rebase 至 `43dc6000`）：`da076044d19beab5d42c056c2e353efb0aeaf0a4`（6 commits，`33f, +1,012/-393`，0 bin）
 - **重构对照基线**：
-  - 远端已推送 `!523`：`841f0218..ebadaa49`（11 commits，55 files，`+4,416 / -1,633`，含 `1` 个 `2.27 MB` 二进制 `.json.gz`）
-  - 本地全量 `!523`（`backup/original-mr523`）：`dbe925de..92edaf0d`（26 commits，104 files，`+19,862 / -2,892`，含 `1` 个 `2.27 MB` 二进制 `.json.gz`）
-- **关联审计文档**：
-  - [02_COMPLETE_CHANGE_AUDIT.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/02_COMPLETE_CHANGE_AUDIT.md)（全部 104+7 文件的逐文件去向台账）
-  - [03_UPSTREAM_OVERLAP_ANALYSIS.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/03_UPSTREAM_OVERLAP_ANALYSIS.md)（与 `!529` / `!530` / `!531` / `!533` 的重叠分析）
-  - [04_TRACKING_BUG_CATALOGUE.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/04_TRACKING_BUG_CATALOGUE.md)（全部追踪缺陷与验证证据目录）
-  - [07_GEOMETRY_ROTATION_MR_DESCRIPTION.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/07_GEOMETRY_ROTATION_MR_DESCRIPTION.md)（MR A 英文 GitLab MR 文案）
-  - [08_INDEPENDENT_BUGFIX_MR_DESCRIPTIONS.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/08_INDEPENDENT_BUGFIX_MR_DESCRIPTIONS.md)（MR B1/B2/B3 及后续提案英文 GitLab MR 文案）
-  - [final_diffstat_comparison.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/baseline/final_diffstat_comparison.md)（逐分支精确 `git diff --numstat` 统计与补丁验证表）
-  - [phase_g_maintainer_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/phase_g_maintainer_review.md)（Phase G 上游维护者视角严格评审与提交前可选拆分清单）
+  - 远端已推送 `!523`：`841f0218..ebadaa491aa556e1f6a3575bc3165ccec02f46d1`（11 commits，`55f, +4,416/-1,633`，含 `1` 个 `2.27 MB` `.json.gz`）
+  - 本地全量 `!523`（`backup/original-mr523`）：`dbe925de..92edaf0df6653501af30bdbe9a5e997237254914`（26 commits，`104f, +19,862/-2,892`，含 `1` 个 `2.27 MB` `.json.gz`）
+- **关联文档与冻结实证**：
+  - [02_COMPLETE_CHANGE_AUDIT.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/02_COMPLETE_CHANGE_AUDIT.md)（104 原文件 + 30 新增文件全口径核销台账）
+  - [03_UPSTREAM_OVERLAP_ANALYSIS.md](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/03_UPSTREAM_OVERLAP_ANALYSIS.md)（与 `!529`/`!530`/`!531`/`!533`/`!534` 重叠及 Option II / 2B-Slim / 4C / B0 架构收敛分析）
+  - [final_diffstat_comparison.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/baseline/final_diffstat_comparison.md)（全部 8-MR 精确 `git diff --numstat` 与 14 项补丁校验）
+  - [merge_conflicts_v2.txt](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/baseline/merge_conflicts_v2.txt)（11/11 两两 + 1/1 全栈零冲突 `git merge-tree` 原始记录）
+  - [master_remediation_blueprint.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/master_remediation_blueprint.md)（Remediation v2 架构蓝图）
+  - [material_v2.csv](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/material_v2.csv)（`mra_v2` & `mrc2_geometry` 132 面次逐面查表核验）
 
 ---
 
-## 1. 重构背景与核心原则
+## 1. 重构背景与五项硬工程原则
 
-原本地 `!523`（`92edaf0d`）在单一 MR 中捆绑了 6 类性质迥异的改动（ACTS 坐标旋转、独立追踪/Fitter/Seeding/Writer 缺陷修复、材料图映射与多层几何修复、可选物理调优、研究诊断框架、以及 `2.27 MB` 二进制材料图），导致 diff 膨胀至 `104 files, +19,862 / -2,892`，且与上游已展开的 Draft `!529`（已合入 Pawan/Andrea 的 `!533`）存在大量命名与实现冲突（`--geometryRotation` vs `--rotateACTS`、默认 ON vs 默认 OFF、旋转 `Trk::Track` vs GeoModel 持久化契约）。
+原本地 `!523`（`92edaf0d`）在单一分支捆绑了 ACTS 坐标旋转、独立追踪/Fitter/Seeding/Writer 修复、材料映射/被动几何、可选物理调优、研究诊断框架与 `2.27 MB` 二进制材料图（`104f, +19,862/-2,892`）。Stage 19 独立审核（[independent_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/stage19_mr523_review/20261229_3f8abb3/independent_review.md)）进一步指出前期草案的 5 项核心缺陷：OFF 模式漂移、旧 xAOD 兼容性、`FASERNU-05`/`FASER-01` 材料缺口、接口 ABI 版本未升级，以及 `MR A` 与 `MR B` 并行合并的 10+1 文件冲突。
 
-本次重组遵循 5 项硬工程约束，面向 FASER Offline Software Team 人类审阅标准重构：
-1. **精确前缀叠层（Exact-Prefix Stacking）**：MR A 在 `official/master` (`43dc6000`) 上原样保留 `!529` 的 6 个线性提交（`4af9b1df..da076044`），完整保留 Saimeng / Pawan / Andrea 署名，仅追加 **4 个外科手术式提交（`C7..C10`）**，支持直接针对 `master` 或直接基于 `!529` 两种合入路径。
-2. **默认行为零漂移**：`--rotateACTS` / `TrackingGeometry.ActsGeometryRotation` 默认 `False`；关闭时 MR A 与 `master` (`43dc6000`) 保持物理零漂移；MR D 全部调优/诊断功能默认 `False`。
-3. **缺陷修复完全解耦**：与几何旋转无关的 Fitter/Outlier/IFT、Seeding/MT/CKF2、Writers/CLI 缺陷全部拆分为直接基于 `43dc6000` 的独立可合并 MR（`MR B1`、`MR B2`、`MR B3`），零依赖 MR A 或 `!529`，维护者可任意单独合入。
-4. **100% 消除二进制与过度抽象**：彻底移除 `2.27 MB` `.json.gz`（MR A 以 ~50 行 `TransformingJsonMaterialDecorator` 在内存实时旋转未旋转材料图），剥离 `TrackingPreset`、`LegacyRotatedTrackInput`、旋转坐标 Ntuple、`FASER_EFFECTIVE_CONFIG_JSON` 等研究/兼容层。
-5. **不越界混入既有上游独立问题**：审计新定位但原 `!523` 未改动的 `SegmentFitAlg` MT 静态成员与 `MergeTracksAlg` 四站缺陷不混入本批 MR，单独列为后续热修提案 `MR F1` / `MR F2`。
+Remediation v2 严格按以下 5 项约束重构为 **8-MR 零冲突 DAG**（全部提交均经本地构建、CTest 与 `git merge-tree` 核验）：
+1. **精确前缀叠层（Exact-Prefix Stacking）**：`MR A` 在 `official/master` (`43dc6000`) 上原样保留 Draft `!529` 的 6 个线性提交（`4af9b1df..da076044`），完整保留 Saimeng / Pawan / Andrea 原署名，仅追加 4 个聚焦提交（`C7..C10`）。
+2. **默认 OFF 逐位零漂移 + 100% 旧 xAOD 兼容**：`MR B0` 零重建物理漂移；`MR A` 采用 **Option II**（`localPreserving` 协方差 + `!isRotated` 精确旁路），保证 `MR A OFF == official/master (43dc6000)` 零漂移、100% 兼容既有官方 `master` xAOD 且 `OFF ↔ ON` 跨帧 POCA 闭环；`MR B1` 按 Phase F-v2 Part 1 单因素消融冻结默认策略（旋转门控 `FullMatrixSeedInflation` / `RefitTransportMode=2` / `covLoc0/1`），避免 OFF 模式 overlay/POCA 回归；`MR D` 全部特性默认 `False`。
+3. **材料覆盖显式闭环且 0 二进制**：彻底删除 `2.27 MB` `.json.gz`（全部 8 个分支与 14 项补丁均为 **0 二进制**）；`MR A` 采用 **Option 2B-Slim** 内存旋转 + `|z_map - z_srf| <= 5 mm` 校验 + 强制逐站 `approach==1` `ATH_MSG_FATAL` 审计（`FASERNU-04 12/12`、`FASERNU-05 12/12`、`FASER-01 9/9`）；`MR C2` 在消除被动层重叠同时精确保持 Station 0 `approach==1` 原位（`-1883.11/-1851.61/-1820.11 mm`）。
+4. **接口 ABI 零破坏**：`IFaserActsExtrapolationTool` 采用 **Option 4C**（v1.0 非虚 inline 外观，原 6 虚槽字节不变）；`IFaserActsTrackingGeometrySvc` 采用 **Option 4B**（尾槽 `[5]` 并升至 v1.1）。
+5. **100% 零冲突合入拓扑**：Layer 1 `MR B0` 与 `!529`/`MR A` 0 冲突合并为 `BASE_A` (`0f6000ac`)；Layer 2 上 `MR B3 → B2 → B1 → D` 线性堆叠，正交 `MR C1`、`MR C2` 分别基于 `BASE_A`，**11/11 两两合并 + 1/1 全栈合并全部 0 冲突**。
 
 ---
 
-## 2. 新 MR 拓扑与依赖 DAG
+## 2. 最终 8-MR 零冲突拓扑与依赖 DAG
 
 ```mermaid
 flowchart LR
     M["official/master (43dc6000)"]
+    B0["MR B0: review/prereq-cli-safety (5420395e)"]
     P529["Draft !529 verbatim prefix (4af9b1df..da076044)"]
-    MRA["MR A: review/geometry-rotation-core (C7..C10 -> 5c0ce397)"]
-    B1["MR B1: review/tracking-bugfix-fitter (c4526ccf)"]
-    B2["MR B2: review/tracking-bugfix-seeding (c18c6a53)"]
-    B3["MR B3: review/tracking-bugfix-writers (dd655795)"]
-    MRB["MR B stack: review/tracking-bugfixes (2835ca6f)"]
-    INT["Integration: validation/mra-plus-mrb (dd7f9ae8)"]
-    MRC["MR C: review/material-map (M1..M3 -> 95f491ab)"]
-    MRD["MR D: review/optional-features (D1..D2 -> c3582481)"]
-    F1["Follow-up MR F1: SegmentFitAlg MT statics"]
-    F2["Follow-up MR F2: MergeTracksAlg BUG-M2..M5"]
+    MRA["MR A: review/geometry-rotation-core (C7..C10 -> a44e6faa)"]
+    BASEA["BASE_A: integration/base-a (0f6000ac, 0 conflicts)"]
+    B3["MR B3: review/tracking-bugfix-writers (5e9777c8)"]
+    B2["MR B2: review/tracking-bugfix-seeding (6127061e)"]
+    B1["MR B1 / validation/mra-plus-mrb: review/tracking-bugfix-fitter (d7e13cca)"]
+    MRD["MR D: review/optional-features (D1 1f814219 -> D2 74a3e030)"]
+    C1["MR C1: review/material-map-mapping (cf4cf105)"]
+    C2["MR C2: review/material-map-geometry (f7b2d67e)"]
+    F1["Follow-up F1: SegmentFitAlg MT statics"]
+    F2["Follow-up F2: MergeTracksAlg BUG-M2..M5"]
 
-    M --> P529 --> MRA
-    M --> B1
-    M --> B2
-    M --> B3
-    M --> MRB
-    MRA --> INT
-    MRB --> INT
-    MRA --> MRC
-    INT --> MRD
+    M --> B0 --> BASEA
+    M --> P529 --> MRA --> BASEA
+    BASEA --> B3 --> B2 --> B1 --> MRD
+    BASEA --> C1
+    BASEA --> C2
     M -.-> F1
     M -.-> F2
 ```
 
 ---
 
-## 3. 各 MR 精确规范、Diffstat 与评审预算
+## 3. 各 MR 精确规范、Diffstat 与 CTest 验证总表
 
-> 所有提交 SHA、文件数与行号增量均经 `git rev-list` / `git diff --numstat` 直接核验，`0` 二进制文件。
+> 下表所有提交 SHA、文件数、增删行与二进制数均与 [final_diffstat_comparison.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/baseline/final_diffstat_comparison.md) 逐字一致，全部为 **0 二进制文件**。
 
-| MR | 分支名 | 基底 | 精确提交 SHA（按时间序） | 文件数 & Diffstat | 独立源码评审状态 | 预计人类审阅范围与时间 |
-| --- | --- | :-: | --- | :-: | :-: | --- |
-| **MR A** | `review/geometry-rotation-core` | `43dc6000` *(或 `da076044`)* | Prefix: `4af9b1df..da076044` (6 commits)<br>`C7`: `c8b7c770`<br>`C8`: `3f54154f`<br>`C9`: `c459a110`<br>`C10`: `5c0ce397` | vs `43dc6000`: **54 files**, `+2,518 / -666`<br>vs `!529`: **41 files**, `+1,920 / -687` *(生产 `C7..C9`: 34 files, `+1,217 / -684`)* | **PASS** (Phase G final, 0/0/0) | **30–45 min**（若基于 `!529` 仅审 4 commits：`AllConfigFlags` + 内存材料旋转 + `CurvilinearCovarianceTransforms.h` + 外推外观 + 精简测试） |
-| **MR B1** | `review/tracking-bugfix-fitter` | `43dc6000` | `c4526ccf` (1 commit) | **14 files**, `+1,534 / -309` *(测试占 433L)* | **PASS** (R2+hdr, 0/0/0；见 §8 可选拆 B1a/B1b) | **20–25 min**（`FaserActsOutlierFinder` IFT/创新 $\chi^2$、`KalmanFitterTool` 整矩阵缩放+6×6 输运+native `TrackProxy`、`Measurement.h`、`sigma_loc0/1` 交换修复） |
-| **MR B2** | `review/tracking-bugfix-seeding` | `43dc6000` | `c18c6a53` (1 commit) | **11 files**, `+1,076 / -374` *(测试占 265L)* | **PASS** (R2, 0/0/0；见 §8 `CKF2` 范围与拆分说明) | **15–20 min**（`CircleFit` 共线/2-pass、`CircleFitTrackSeedTool` 去静态 map/死循环/20 TeV 回退、`CKF2` 次优轨 `MinNumberMeasurements`/`NaN` 排序、`OverlayRDO` 判空） |
-| **MR B3** | `review/tracking-bugfix-writers` | `43dc6000` | `dd655795` (1 commit) | **16 files**, `+1,381 / -461` *(测试占 419L)* | **PASS** (R2, 0/0/0；见 §8 提交前清理项) | **20–25 min**（`TruthPDGHelpers`、States/Summary/Seed/Alignment writers 崩溃/单位/SPD 降权修复、`faser_ntuple_maker.py` 4-st merge CLI） |
-| **MR B (合并栈)** | `review/tracking-bugfixes` | `43dc6000` | `c4526ccf` (B1) → `1fadf5a8` (B2) → `2835ca6f` (B3) | **39 files**, `+3,991 / -1,144` | **PASS**（3 个子分支全过，仅 1 处 CMake 相邻行合并） | 可替代 B1+B2+B3 作为单栈合入（或逐个合入三个独立 MR） |
-| **Integration** | `validation/mra-plus-mrb` | `c4407a8c` + `2835ca6f` | `dd7f9ae8` (单次 2-parent merge) | vs `c4407a8c`: **38 files**, `+4,033 / -1,274`<br>vs `43dc6000`: **78 files**, `+6,528 / -1,716` | **PASS** (R2, 0/0/0) | Phase F `B6`/`B7` 集成验证分支 & MR D 基底（基于前一版 MR A `c4407a8c`，不直接作为上游 MR 提交） |
-| **MR C** | `review/material-map` | `5c0ce397` (MR A) | `M1`: `0bced929`<br>`M2`: `73cb4d91`<br>`M3`: `95f491ab` | **22 files**, `+2,291 / -280` *(M1: 10f `+369/-151`; M2: 4f `+179/-47`; M3: 8f `+1,743/-82`; 0 二进制)* | **PASS (0/0/0) & `12/12` CTest PASS** *(含 M1 row-major 修复与 M3 Eigen `Vector2(0.0, 0.0)` 修复；见 §8 拆分建议)* | **25–30 min**（材料映射/I/O 旋转与 ACTS v32 row-major 修复、被动重叠/Veto Y/IFT 包络修复、多纪元校验装饰器 + Python CLI + CVMFS 重建方案） |
-| **MR D** | `review/optional-features` | `dd7f9ae8` (MR A+B) | `D1`: `46293209`<br>`D2`: `c3582481` | **10 files**, `+570 / -9` *(测试占 270L)* | **PASS** (R2, 0/0/0；见 §8 延后策略) | **15 min**（全部默认 OFF 的 opt-in 功能：局部切线/等效偶极场/各向异性旋转 `covPhi`、多候选隔离 RTS smoothing；建议延后至 MR A+B 合入后评估） |
-
-**整体瘦身对比**：
-- 相对本地 `!523`（`+19,862` 行，104 文件，`2.27 MB` 二进制），核心 **MR A** 削减 **`-87.3%`** 插入行数（vs 远端已推送 `!523` `+4,416` 行削减 **`-43.0%`**；若基于 `!529` 仅 `+1,217 / -684` 生产代码，削减 **`-93.9%`**），且 **100% 消除二进制文件**。
-- 全部独立缺陷修复 **MR B1 / B2 / B3** 单体均在 `11–16` 文件、15–25 分钟审阅量级内（若按 §8 拆出 `B1a` 与 `OverlayRDO`/`faser_ntuple_maker.py`，核心热修可进一步缩至 ~150 行）。
-
----
-
-## 4. 推荐合入顺序与执行路径
-
-1. **阶段 1（可完全并行，零阻塞）**：
-   - **MR B1 (`c4526ccf`)、MR B2 (`c18c6a53`)、MR B3 (`dd655795`)** 均直接基于 `official/master` (`43dc6000`) 且互相正交（仅 B1/B2 在 `FaserActsKalmanFilter/CMakeLists.txt` 末尾各加一个 `atlas_add_test` 块）。**可立即单独推送并并行审阅/合入**，无需等待几何旋转 MR。
-   - **MR A (`5c0ce397`)** 同步推送：
-     - **推荐路径**：将 `C7..C10`（`MR_A_vs_MR529_da076044/`，4 个 patch）直接推送/叠加至共享 Draft `!529`（`da076044`），审阅者仅需审查 4 个聚焦提交；
-     - **备选路径**：若 `!529` 改为由本分支取代，直接以 `43dc6000..5c0ce397`（10 个 commits，保留 Saimeng/Pawan/Andrea 原提交历史）面向 `master` 开启 MR。
-2. **阶段 2（MR A 合入后）**：
-   - **MR C (`review/material-map`, `95f491ab`)** 建议按 §8 拆为 `M1`（材料映射/I/O 与 ACTS v32 row-major 修复）和 `M2`（`FaserActsLayerBuilder` / `CuboidVolumeBuilder` 几何修复）分别提交，并在 HTCondor 上为 `FASERNU-04` 与 `FASERNU-05` 生成 24-surface 干净材料图发布至 CVMFS DBRelease（不入 Git）；`M3` 运行时跨 epoch GID remapper 暂缓，视 Pawan 的 DBRelease 重建计划决定取舍。
-3. **阶段 3（MR A + MR B 均合入后）**：
-   - **MR D (`review/optional-features`, `c3582481`)** 延后至 MR A + MR B 均合入 `master` 后基于新 `master` 重新评估（见 §8），不基于临时合并分支 `dd7f9ae8` 直接提交。
-4. **阶段 4（独立后续热修，与 `!523` 解耦）**：
-   - **MR F1**（`SegmentFitAlg.{h,cxx}` 3 个可写 `static` 成员引发 AthenaMT 漂移）与 **MR F2**（`MergeTracksAlg.cxx` `BUG-M2..M5` 四站合并缺陷）各自直接基于 `master` 单独开小 MR。
+| 层级 / MR | 分支名 | 精确 Git 范围 | Commits | Files | Insertions (`+`) | Deletions (`-`) | Net | vs 本地 `!523` (`+19,862`) | vs 远端 `!523` (`+4,416`) | CTests & 核心内容 |
+| --- | --- | --- | :-: | :-: | --: | --: | --: | --: | --: | --- |
+| 原远端 `!523` | `feat/georotation-tracking-mr` | `841f0218..ebadaa49` | 11 | 55 | `+4,416` | `-1,633` | `+2,783` | `-77.8%` | `100.0%` | 含 `1` 二进制 (`2.27 MB`) |
+| 原本地 `!523` | `backup/original-mr523` | `dbe925de..92edaf0d` | 26 | 104 | `+19,862` | `-2,892` | `+16,970` | `100.0%` | `+349.8%` | 含 `1` 二进制 (`2.27 MB`) |
+| 上游 Draft `!529` | `geometryRotation-beforeXingMerge` | `43dc6000..da076044` | 6 | 33 | `+1,012` | `-393` | `+619` | `-94.9%` | `-77.1%` | 0 bin；`MR A` 原样前缀 `0001..0006` |
+| **L1: MR B0** | `review/prereq-cli-safety` | `43dc6000..5420395e` | 1 | 11 | `+348` | `-75` | `+273` | **`-98.2%`** | **`-92.1%`** | 零漂移前置：实数据 CLI `DoOverflowFilter`、4-st `merge`、`faser_reco.py` `{args.cond}`、`Measurement.h`、`OverlayRDO`/`SelectRDO`、`FASER-TB01` 守卫、`KalmanFitterTool` 判空、`CKF2` `iseed` + 互斥 refit 计数器（`+151L` 测试） |
+| **L1: MR A** | `review/geometry-rotation-core` | `43dc6000..a44e6faa` | 10 | 62 | `+3,870` | `-802` | `+3,068` | **`-80.5%`** | **`-12.4%`** | **12/12 CTests PASS**；`C7` `6cea44b9`、`C8` `96f0ec50`、`C9` `7fae79ff`、`C10` `a44e6faa`（Option II + Option 2B-Slim + Option 4C/4B ABI + 9 工具守卫 + 2×2 SPD POCA） |
+| ↳ MR A vs `!529` | — | `da076044..a44e6faa` | 4 | 51 | `+3,276` | `-827` | `+2,449` | **`-83.5%`** | **`-25.8%`** | 其中测试占 `+1,302L` |
+| ↳ MR A 仅生产 (`C7..C9`) | — | `da076044..7fae79ff` | 3 | 42 | `+1,797` | `-787` | `+1,010` | **`-91.0%`** | **`-59.3%`** | 审阅聚焦增量 |
+| **L1 Merge: BASE_A** | `integration/base-a` | `43dc6000..0f6000ac` | 12 | 67 | `+4,216` | `-876` | `+3,340` | **`-78.8%`** | **`-4.5%`** | **13/13 CTests PASS**；`5420395e + a44e6faa` 零冲突二父合并 |
+| **L2: MR B3** | `review/tracking-bugfix-writers` | `0f6000ac..5e9777c8` | 1 | 21 | `+3,441` | `-1,792` | `+1,649` | `-82.7%` | `-22.1%` | **17/17 CTests PASS**；4 个诊断 writers 崩溃/OOB/单位/旋转运动学修复、`TruthPDGHelpers`（`MC::charge3` + `Acts::findMass`）、180° 对齐导数修复（`+984L` 测试） |
+| **L2: MR B2** | `review/tracking-bugfix-seeding` | `5e9777c8..6127061e` | 1 | 10 | `+1,493` | `-445` | `+1,048` | `-92.5%` | `-66.2%` | **18/18 CTests PASS**；MT 去静态、`isValid` 后降站回退、$O(N^2)$ `Segment` 修复、`CircleFit`/`LinearFit` 20 TeV 回退、`CKF2` 接线 `MinNumberMeasurements`（默认 `12`）并保持 `<= 12` 以阻断三站 `6+6=12` 嵌合鬼径迹（`+591L` 测试） |
+| **L2: MR B1** | `review/tracking-bugfix-fitter` (`validation/mra-plus-mrb`) | `6127061e..d7e13cca` | 1 | 14 | `+1,893` | `-189` | `+1,704` | `-90.5%` | `-57.1%` | **19/19 CTests PASS**；弃 256L `FaserActsTrackTransport.h` 复用 `m_transportPropagator`；`UseStationIdForIFT=true` & `UsePreUpdateInnovationChi2=true` 常开，`FullMatrixSeedInflation=True`/`RefitTransportMode=2`/`covLoc0/1=(0.0361, 81.0)` 仅 `ActsGeometryRotation=True` 自动启用（`+692L` 测试） |
+| ↳ MR B 栈 (`B3→B2→B1`) | vs `BASE_A` | `0f6000ac..d7e13cca` | 3 | 39 | `+6,827` | `-2,426` | `+4,401` | **`-65.6%`** | `+54.6%` | 严格可加：`3,441+1,493+1,893=6,827`，`1,792+445+189=2,426` |
+| ↳ 累积 `BASE_A + MR B` | `validation/mra-plus-mrb` vs `master` | `43dc6000..d7e13cca` | 15 | 90 | `+10,735` | `-2,994` | `+7,741` | `-46.0%` | `+143.1%` | 完整 Phase F-v2 集成验证基线 |
+| **L2: MR C1** | `review/material-map-mapping` | `0f6000ac..cf4cf105` | 1 | 21 | `+1,796` | `-350` | `+1,446` | **`-91.0%`** | **`-59.3%`** | **16/16 CTests PASS**；映射配置修复、`MaterialMapJsonNormalization.h`（列主序 + `null` Identity 覆盖 `Surfaces`/`Volumes`）、线程安全 writer、`validate_or_rotate_material_map.py`（`+676L` 测试） |
+| **L2: MR C2** | `review/material-map-geometry` | `0f6000ac..f7b2d67e` | 1 | 8 | `+425` | `-78` | `+347` | **`-97.9%`** | **`-90.4%`** | **13/13 CTests PASS**；被动层 0 重叠、Veto Y、4-approach-surface 容纳 `±7 mm` 且 St0 `approach==1` 精确原位 `-1883.11/-1851.61/-1820.11 mm`、`shared_ptr` 防 double-free（`+167L` 测试） |
+| **L2: MR D** | `review/optional-features` | `d7e13cca..74a3e030` | 2 | 11 | `+771` | `-10` | `+761` | **`-96.1%`** | **`-82.5%`** | **20/20 CTests PASS**；全默认 OFF：`D1` (`1f814219`, `6f, +213/-10`) + `D2` (`74a3e030`, `7f, +558/-0`，`Eigen::LDLT` SPD 回滚；`+530L` 测试） |
+| ↳ 累积 `BASE_A + MR B + MR D` | vs `master` | `43dc6000..74a3e030` | 17 | 92 | `+11,495` | `-2,993` | `+8,502` | `-42.1%` | `+160.3%` | 含全套可选特性 |
 
 ---
 
-## 5. 包含项 vs 明确剔除项清单
+## 4. 零冲突合并矩阵（`git merge-tree --write-tree` 实测）
 
-| 类别 | 决策 | 具体内容与工程理由 |
-| --- | :-: | --- |
-| **保留 — 核心旋转（MR A）** | **纳入** | `!529` 几何核心 + `AllConfigFlags` 注册 + `FASERMagneticFieldWrapper` `.linear()` 矢量旋转与梯度修复 + `TransformingJsonMaterialDecorator` 内存材料旋转 + `CurvilinearCovarianceTransforms.h` 通用 $SO(3)$ 精确雅可比 + Option A GeoModel `Trk::Track` + `IFaserActsExtrapolationTool::propagateToGeoModelPlane/Z`（净删 `NtupleDumperAlg` 400+ 行旋转分支）+ 旋转赤道 `sigma_phi = sigma_theta` + POCA 线程安全与 OOB 修复 + 精简 CTest/文档 |
-| **保留 — 独立 Bugfix（MR B1/B2/B3）** | **纳入** | B1: `Measurement.h` 值持有、Fitter 单次整矩阵 `cov *= scale` + 6×6 输运 + native `TrackProxy`、4-st IFT `station==0` + 预更新创新 $\chi^2$、`sigma_loc0/1` 对调修复；B2: `CircleFit` 共线/2-pass、去 `static` map、无条件 `pop_front` 防死循环、`CKF2` 次优轨 `MinNumberMeasurements` 剪枝（保留 `allTracks.front()` 无条件）/`NaN` 排序、`OverlayRDO` 判空；B3: `TruthPDGHelpers`、4 个诊断 Writer 的 OOB/泄漏/单位/SPD 降权/实数据防崩溃/对齐导数守卫、`faser_ntuple_maker.py` 4-st merge CLI |
-| **保留 — 材料与几何加固（MR C）** | **纳入** | 旋转帧 `FaserActsMaterialMapping`（修 `z_ini` 反向步）与 Writer 加固（含 ACTS `v32.0.2` `Surfaces`/`Volumes` row-major 规范化）、被动闪烁体重叠拆分 / Veto Y / Run-15000 IFT 包络、多纪元校验装饰器（含 `ProtoSurfaceMaterial` 与横向 Y 校验）与 Python 校验 CLI（提交前建议按 §8 拆分 `M1`/`M2` 并暂缓 `M3`） |
-| **保留 — 可选特性（MR D）** | **纳入** | 默认 OFF 的 `UseLocalTangent`、`SeedBFieldTesla`、成对保护的 `anisotropicRotatedCovPhi`、`IsolateCandidateSmoothing`（含前置组件校验与原子回滚） |
-| **剔除 — 二进制材料图** | **删除** | `Tracking/Acts/FaserActsGeometry/data/material-maps-alma9-rotated-rowmajor.json.gz`（`2.27 MB`）：违反 Git 仓库规范，由 MR A 内存旋转 + MR C CVMFS 重建替代 |
-| **剔除 — 过渡/研究层** | **归档至私有研究分支** | `LegacyRotatedTrackInput`、旋转坐标 Ntuple 输出分支、`TrackingPreset` 配置抽象、`FASER_EFFECTIVE_CONFIG_JSON`、`ExternalInterfaceConsumer_test.cxx`、以及 `92edaf0d` 中超过 1,300 行的冗余单测膨胀代码 |
-| **剔除 — 上游死 Diff** | **还原** | `!529` 遗留的 `TruthBasedInitialParameterTool.{h,cxx}` 6 行无效 `#include`/空行（MR A 相对 `43dc6000` 为 0 diff） |
-| **单列 — 既有上游独立缺陷** | **移交 MR F1 / F2** | `SegmentFitAlg.{h,cxx}` 3 个可写 `static` 成员（MR F1）；`MergeTracksAlg.cxx` `BUG-M2..M5`（MR F2）。原 `!523` 未触及这些文件，不扩大本轮审阅面 |
+直接核验自 `/eos/home-x/xcheng/FASER/geoRotation_calypso_latest`，与 [merge_conflicts_v2.txt](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/baseline/merge_conflicts_v2.txt) 逐项一致：**11/11 两两合并 + 1/1 全栈 3-way 合并全部返回 `rc=0, conflicts=0`**。
+
+| 合并组合 | Commit A | Commit B | Merge Base | Exit Code | Conflicts | Merged Tree SHA |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: |
+| `B0 x !529` | `5420395e` | `da076044` | `43dc6000` | `0` | **0** | `79e831fce3be` |
+| `B0 x A` | `5420395e` | `a44e6faa` | `43dc6000` | `0` | **0** | `dd277dd6e8f9` |
+| `C1 x C2` | `cf4cf105` | `f7b2d67e` | `0f6000ac` | `0` | **0** | `e55fe6a82130` |
+| `B3 x C1` | `5e9777c8` | `cf4cf105` | `0f6000ac` | `0` | **0** | `a55b85486351` |
+| `B3 x C2` | `5e9777c8` | `f7b2d67e` | `0f6000ac` | `0` | **0** | `beabb929209c` |
+| `B2 x C1` | `6127061e` | `cf4cf105` | `0f6000ac` | `0` | **0** | `4f0be56639f0` |
+| `B2 x C2` | `6127061e` | `f7b2d67e` | `0f6000ac` | `0` | **0** | `68583f7183c2` |
+| `B1 x C1` | `d7e13cca` | `cf4cf105` | `0f6000ac` | `0` | **0** | `f17f0dce995e` |
+| `B1 x C2` | `d7e13cca` | `f7b2d67e` | `0f6000ac` | `0` | **0** | `ffb5cbe898af` |
+| `D x C1` | `74a3e030` | `cf4cf105` | `0f6000ac` | `0` | **0** | `2cd0f498e622` |
+| `D x C2` | `74a3e030` | `f7b2d67e` | `0f6000ac` | `0` | **0** | `0e3a548af2ec` |
+| `FULL_STACK: (B0+A+B3+B2+B1+D) x (C1+C2)` | `74a3e030` | `e55fe6a82130` | `0f6000ac` | `0` | **0** | `b97ed863f6a5` |
 
 ---
 
-## 6. 原 `!523` 全部 26 个历史提交到新 MR 的完整映射
+## 5. 推荐合入顺序与执行路径
+
+1. **阶段 1（Layer 1，完全并行，0 冲突）**：
+   - **MR B0** (`review/prereq-cli-safety`, `5420395e`) 直接面向 `official/master` (`43dc6000`) 审阅并合入（`11f, +348/-75`，0 物理漂移，立即修复 3/3 实数据原生 CLI、4-st `merge` CLI、`FASER-TB01` `SIGSEGV`、`Measurement.h` UB 与 `CKF2` `UINT_MAX` 计数）。
+   - **MR A** (`review/geometry-rotation-core`, `a44e6faa`) 同步推送：
+     - **推荐路径**：将 `C7..C10`（`MR_A_vs_MR529_da076044/`，4 个 commit，`42f, +1,797/-787` 生产代码）直接叠加至共享 Draft `!529`（`da076044`）；
+     - **备选路径**：以 `43dc6000..a44e6faa`（10 个 commits，保留 Saimeng/Pawan/Andrea 原提交历史）直接面向 `master` 开启 MR。
+   - 两者合入主干后即构成无冲突基准 **`BASE_A`**（`0f6000ac`，13/13 CTests PASS）。
+2. **阶段 2（Layer 2 — `BASE_A` 合入后两条完全正交轨道并行推进）**：
+   - **追踪缺陷修复线（线性零冲突栈）**：依次合入 **`MR B3`** (`5e9777c8`) → **`MR B2`** (`6127061e`) → **`MR B1`** (`d7e13cca`) →（可选）**`MR D`** (`74a3e030`)。
+   - **材料与被动几何线（两项彼此正交，与 `B3..D` 全零冲突）**：并行合入 **`MR C1`** (`cf4cf105`，材料映射/导出管线与行主序规范化) 与 **`MR C2`** (`f7b2d67e`，被动层 0 重叠 + St0 原位保真 + `shared_ptr`)；随后通过 `MR C1 + C2` 在 HTCondor 上为 `FASERNU-04`/`05` 重建原生 24-surface 材料图并发布至 CVMFS DBRelease（不入 Git）。
+3. **阶段 3（独立后续热修，不混入本批 8-MR）**：
+   - **MR F1**（`SegmentFitAlg.{h,cxx}` 3 个可写 `static` 成员 AthenaMT 数据竞争）与 **MR F2**（`MergeTracksAlg.cxx` `BUG-M2..M5` 四站合轨缺陷）直接基于主干各自单开小型热修 MR。
+4. **GitLab 推送前必做项**：
+   - 对新增本地提交（保留 `!529` 前缀 `4af9b1df..da076044` 原 Saimeng / Pawan / Andrea 署名不动）统一用官方 CERN 实名与 `@cern.ch` 邮箱重写 Git Author 后再推送至 CERN GitLab。
+
+---
+
+## 6. 原 `!523` 全部 26 个历史提交到最终 8-MR 的完整映射
 
 ### 6.1 远端已推送 `!523`（`841f0218..ebadaa49`，11 commits）
 
-| 原 Commit | 原摘要 | 新去向（MR & Commit） | 说明 |
+| 原 Commit | 原摘要 | 最终去向（MR & Commit SHA） | 说明 |
 | :-: | --- | --- | --- |
 | `5d881eb6` | Implement ACTS geometry rotation from z to x | **MR A** `4af9b1df` *(verbatim `!529` C1)* | 原样保留 Saimeng 署名 |
-| `2ded6fa8` | frame transform helpers, alignment store flag, rotated B-field | **MR A** `af75819f` (`!529` C2) + `c8b7c770` (C7) + `3f54154f` (C8) | 用 `!529` `FaserActsGeometryContext::transformation()` + `CurvilinearCovarianceTransforms.h` 取代 `FaserActsFrameTransforms.h` |
-| `6319bbd9` | wire runtime `GeometryRotation` through TrackingGeometrySvc/builders | **MR A** `39b9a80e..f4fb53f4` (`!529` C3–C4) + `c8b7c770` (C7) | 采用 `!533` 清理后的几何构建器，废弃默认 `True`；`C7` 改用 `decoratedSurfaceCount()` 校验材料挂载 |
-| `63897010` | `GeometryRotation` flag, bundled `.json.gz`, frame validator & tests | **MR A** `c8b7c770` (C7) + `5c0ce397` (C10)；**剔除 `.json.gz`** | 改用 `TrackingGeometry.ActsGeometryRotation`（默认 `False`）与内存材料旋转 |
-| `97b3f452` | seeding MT/NaN fixes + `UseLocalTangent` & `B_eff=0.473662` | **MR B2** `c18c6a53` *(Bugfix)* + **MR D** `46293209` *(D1 调优)* | 彻底解耦正确性修复与物理调优 |
-| `8cfca247` | `IsolateCandidateSmoothing`, rotated `getUnbiasedResidual`, seed cov defaults | **MR A** `c459a110` (C9) + **MR B1** `c4526ccf` + **MR D** `c3582481` (D2) | `sigma_phi=sigma_theta` 与 `CircleFit` `m_initialSurface`/Writers 旋转对齐归 MR A，`covLoc0/1` 归 B1，隔离 smoothing 归 D2 |
-| `5a5fff70` | POCA thread-safety/OOB + `FASERNU-05` PixelPreshower in NtupleDumper | **MR A** `3f54154f` (C8) | 通过 `IFaserActsExtrapolationTool::propagateToGeoModelPlane/Z` 彻底消除 `NtupleDumperAlg` 旋转分支 |
-| `0fe31d5e` | writers real-data crashes, leaks, stack OOB, clears, rotated truth | **MR A** `c459a110` (C9 OOB 热修 + Summary/Alignment 旋转面) + **MR B3** `dd655795` | 完整拆分为独立可审的 Writer 修复 MR |
-| `17d5d485` | `--geometryRotation` CLI, typos, 4-station merge wiring | **MR A** `760078ef` (`!529` C5) + `c8b7c770` (C7) + **MR B3** `dd655795` | 统一采用 `--rotateACTS`；4-st merge & `--overflowFilt` 归 B3 |
-| `d6d93630` | inflate full seed covariance in `KalmanFitterTool` & drop duplicate `*10` | **MR B1** `c4526ccf` | 单次整矩阵 `cov *= scale` 独立于旋转 |
-| `ebadaa49` | Merge `calypso:master` into branch | *(rebase 消除)* | 所有新分支直接基于最新 `43dc6000` |
+| `2ded6fa8` | frame transform helpers, alignment store flag, rotated B-field | **MR A** `af75819f` (`!529` C2) + `6cea44b9` (C7) + `96f0ec50` (C8) | 采纳 `!529` `transformation()`；删 `FaserActsFrameTransforms.h` 与 `AlignmentStore` 改动；引入 Option II `CurvilinearCovarianceTransforms.h` |
+| `6319bbd9` | wire runtime `GeometryRotation` through TrackingGeometrySvc/builders | **MR A** `39b9a80e..f4fb53f4` (`!529` C3–C4) + `6cea44b9` (C7) + **MR B0** `5420395e` | 沿用 `!533` 清理构建器；C7 接入 Option 2B-Slim 强制逐站审计；B0 加 `TB01` 守卫 |
+| `63897010` | `GeometryRotation` flag, bundled `.json.gz`, frame validator & tests | **MR A** `6cea44b9` (C7) + `a44e6faa` (C10)；**剔除 `.json.gz` 与 `RotatedMaterialMap.py`** | 正式注册 `TrackingGeometry.ActsGeometryRotation=False` + 内存实时旋转 |
+| `97b3f452` | seeding MT/NaN fixes + `UseLocalTangent` & `B_eff=0.473662` | **MR B2** `6127061e` *(bugfix)* + **MR D** `1f814219` *(D1 调优)* | 正确性修复与可选调优彻底解耦 |
+| `8cfca247` | `IsolateCandidateSmoothing`, rotated `getUnbiasedResidual`, seed cov defaults | **MR A** `96f0ec50`/`7fae79ff` (C8/C9) + **MR B1** `d7e13cca` + **MR D** `74a3e030` (D2) | 赤道 `covPhi=8.41e-6` 与旋转无偏残差归 A；旋转门控 `covLoc0/1` 归 B1；`LDLT` SPD 隔离平滑归 D2 |
+| `5a5fff70` | POCA thread-safety/OOB + `FASERNU-05` PixelPreshower in NtupleDumper | **MR A** `96f0ec50` (C8) | 借 Option 4C 非虚 inline `propagateToGeoModelPlane/Z` 彻底清除 `NtupleDumperAlg` 旋转分支并加 2×2 SPD 校验 |
+| `0fe31d5e` | writers real-data crashes, leaks, stack OOB, clears, rotated truth | **MR B3** `5e9777c8` | 全套 4 个诊断 writers 安全/单位/帧修复独立归 B3 |
+| `17d5d485` | `--geometryRotation` CLI, typos, 4-station merge wiring | **MR B0** `5420395e` + **MR A** `760078ef` (`!529` C5) + `6cea44b9`/`96f0ec50` (C7/C8) | 统一 `--rotateACTS`；`{args.cond}`、`DoOverflowFilter`、4-st `merge` 前置进 B0 |
+| `d6d93630` | inflate full seed covariance in `KalmanFitterTool` & drop duplicate `*10` | **MR B1** `d7e13cca` | 经 Phase F-v2 Part 1 消融冻结为旋转门控默认策略 |
+| `ebadaa49` | Merge `calypso:master` into branch | *(rebase 消除)* | Layer 1 直接基于 `43dc6000` |
 
 ### 6.2 推送后本地演进提交（`35a75b11..92edaf0d`，15 commits）
 
-| 原 Commit | 原摘要 | 新去向（MR & Commit） | 说明 |
+| 原 Commit | 原摘要 | 最终去向（MR & Commit SHA） | 说明 |
 | :-: | --- | --- | --- |
 | `35a75b11` | merge official master `dbe925de` | *(rebase 消除)* | 直接以 `43dc6000` 为基底 |
-| `942af8f7` | Option A boundary Jacobians, track transport, interface v2.0 | **MR A** `3f54154f` (C8) + **MR B1** `c4526ccf` *(精简 `FaserActsTrackTransport.h`)* | 剔除 `ExternalInterfaceConsumer_test` 与 `bool rotated` 参数 |
-| `cef0395e` | `TruthPDGHelpers` exact K/tau masses & checked pulls | **MR B3** `dd655795` | 精简 25 个冗余中性 `case`（200L；提交前可进一步委托给 `TruthUtils/AtlasPID.h` + `Acts/Definitions/ParticleData.hpp`，见 §8） |
-| `37d7ab70` | passive layer overlaps, service/extrap hardening, JSON validator | **MR A** `c8b7c770`/`3f54154f` + **MR C** `M2` (`73cb4d91`) & `M3` (`95f491ab`) | 按旋转核心 vs 材料/被动几何拆分 |
-| `544296f2` | seed selection termination, dense indexing, 20 TeV collinear fallback | **MR B2** `c18c6a53` | 补齐 `used_clusters` 同步与 `initialize()` 正定校验 |
-| `4a54b25c` | physical FASER `Trk::Track`, native refit, 4-st outlier, MT CKF2 | **MR A** `3f54154f` (C8) + **MR B1** `c4526ccf` + **MR B2** `c18c6a53` | 补齐 `CKF2::m_minNumberMeasurements` 次优轨剪枝与 `NaN` 排序 |
-| `80626c61` | states writer `q/p` units, periodic summary `dphi`, shared truth extrap | **MR B3** `dd655795` | 补齐 `LDLT` SPD `eUnbiased` 与共享 `TrajectoryStateHelpers.h` |
-| `f272a2d1` | physical `Trk::Track`, POCA cov transport, signed-distance extrap | **MR A** `3f54154f` (C8) + **MR B2** `c18c6a53` (`OverlayRDO`) | 经 GeoModel 外推外观统一收敛 |
-| `9502897b` | decouple flag/presets, centralize priors, `AllConfigFlags` | **MR A** `c8b7c770` (C7 `AllConfigFlags`)；**剔除 `TrackingPreset`** | 去除研究期 preset 抽象层 |
-| `3db5c791` | exact $SO(2)$ near-pole Jacobian & value-owned `MeasurementCalibrator` | **MR A** `3f54154f` (C8) + **MR B1** `c4526ccf` (`Measurement.h`) | 升级为任意 $SO(3)$ 通用视差雅可比与精确斜射线逆投影 |
-| `67805687` | layout-safe `FaserJsonMaterialDecorator`, post-build audit, IFT envelope | **MR C** `M2` (`73cb4d91`) & `M3` (`95f491ab`) | 补齐横向 Y 容差、混合帧拒绝、`ProtoSurfaceMaterial`、`findVolume` 核验 |
-| `cd6909a7` | material regen, mapping context/frame fixes, writer backpressure | **MR C** `M1` (`0bced929`) | 补齐 `z_ini` 反向步、ROOT I/O 返回值校验及 ACTS v32 `Surfaces`/`Volumes` row-major 规范化 |
-| `f52ba75f` | alignment derivatives, pre-update innovation outlier $\chi^2$, legacy guards | **MR A** `c459a110` (C9 `FaserActsKalmanFilterAlg` + `RootAlignmentDerivativesWriterTool`) + **MR B1** `c4526ccf` + **MR B3** `dd655795` | 补齐 `RootAlignmentDerivativesWriterTool` Round 3 守卫与旋转适配 |
-| `49c755d0` | truth hit time `ns` to ACTS `c*t [mm]` in states writer | **MR B3** `dd655795` | 保留 `t_eT` 旧单位分支兼容，修正残差/pull |
-| `92edaf0d` | COOL default, selected track indexing, layout/unit docs | **MR A** `5c0ce397` (C10 `geometry_rotation.md`)；**剔除研究文档/COOL 残留** | 精简为 ~50 行开发者说明；并移除与 `FaserActsFrameTransforms_test` 重叠的 `PointOfClosestApproachTransport_test.cxx` |
+| `942af8f7` | Option A boundary Jacobians, track transport, interface v2.0 | **MR A** `6cea44b9`/`96f0ec50` (C7/C8) + **MR B1** `d7e13cca` | 升级为 Option II + Option 4C/4B ABI；删 `FaserActsTrackTransport.h` 与 `ExternalInterfaceConsumer_test` |
+| `cef0395e` | `TruthPDGHelpers` exact K/tau masses & checked pulls | **MR B3** `5e9777c8` | 重写为委托 `TruthUtils/AtlasPID.h` `MC::charge3` + `Acts::findMass`（修 `PDG=32` 与核碎片） |
+| `37d7ab70` | passive layer overlaps, service/extrap hardening, JSON validator | **MR A** `6cea44b9`/`96f0ec50` + **MR C1** `cf4cf105` + **MR C2** `f7b2d67e` | 按核心旋转 vs 材料映射工具链 vs 被动几何三向解耦 |
+| `544296f2` | seed selection termination, dense indexing, 20 TeV collinear fallback | **MR B2** `6127061e` | 补齐 `B2-C2` 有效后回退、`B2-2` $O(N^2)$ 修复、`B2-3` 与 MT 并发测试 |
+| `4a54b25c` | physical FASER `Trk::Track`, native refit, 4-st outlier, MT CKF2 | **MR B0** `5420395e` + **MR A** `96f0ec50` + **MR B2** `6127061e` + **MR B1** `d7e13cca` | B0 承载 `iseed` 与互斥计数器；A 承载 Option II；B2 承载 `MinNumberMeasurements` `<= 12` 嵌合鬼径迹剪枝；B1 承载旋转门控 native refit 与 IFT `station==0` |
+| `80626c61` | states writer `q/p` units, periodic summary `dphi`, shared truth extrap | **MR B3** `5e9777c8` | 补齐 `Eigen::LDLT` SPD `eUnbiased`、空 `cluster`/projector 与旋转 `pT/eta` 修复 |
+| `f272a2d1` | physical `Trk::Track`, POCA cov transport, signed-distance extrap | **MR B0** `5420395e` (`OverlayRDO`) + **MR A** `96f0ec50` (C8) | 统一收敛至 Option II 与非虚 inline 外推外观 |
+| `9502897b` | decouple flag/presets, centralize priors, `AllConfigFlags` | **MR A** `6cea44b9` (C7)；**剔除 `TrackingPreset`** | 彻底移除 `FaserActsConfigFlags.py` 抽象层 |
+| `3db5c791` | exact $SO(2)$ near-pole Jacobian & value-owned `MeasurementCalibrator` | **MR B0** `5420395e` (`Measurement.h`) + **MR A** `96f0ec50` (C8) | 升级为任意 $SO(3)$ 视差雅可比与 Option II `R=I` 旁路 |
+| `67805687` | layout-safe `FaserJsonMaterialDecorator`, post-build audit, IFT envelope | **MR A** `6cea44b9` (Option 2B-Slim) + **MR C2** `f7b2d67e`（保 St0 原位）；**剔除 `FaserJsonMaterialDecorator`** | 208 行零硬编码 GID 表替代 560 行旧装饰器；C2 解决 `M-5` `+5 mm` 偏移 |
+| `cd6909a7` | material regen, mapping context/frame fixes, writer backpressure | **MR C1** `cf4cf105` | 补齐 `M-4` 配置装配、`MaterialMapJsonNormalization.h`、`M-9` 线程安全、`M-11` 内界投影 |
+| `f52ba75f` | alignment derivatives, pre-update innovation outlier $\chi^2$, legacy guards | **MR A** `96f0ec50`/`7fae79ff` + **MR B3** `5e9777c8` + **MR B1** `d7e13cca` | 补齐 `B3-7` 180° 模块翻转与 `B1-6`/`B1-7` 隔离与投影行守卫 |
+| `49c755d0` | truth hit time `ns` to ACTS `c*t [mm]` in states writer | **MR B3** `5e9777c8` | 保留 `t_eT` 分支兼容，修正残差/pull |
+| `92edaf0d` | COOL default, selected track indexing, layout/unit docs | **MR A** `a44e6faa` (C10 `geometry_rotation.md` 74L)；**归档 `NtupleTrackIndexing`** | 精简文档并明确标示对齐导数不支持旋转模式 |
 
 ---
 
-## 7. 已导出并经 `git apply --check` 验证的补丁包清单
+## 7. 已导出并经干净 `/tmp` Archive `git apply` 核验的 14 项补丁清单
 
-路径：`/eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/patches/`（全部 8 组补丁与当前最终分支 tip 100% 同步，`0` 二进制文件，均已在干净 `/tmp` 基底快照上通过 `git apply --check`）：
+路径：`/eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit/patches/`（旧草案补丁已全部清空，仅保留下列 14 项最终产物：`10` 个 `.patch` 文件 + `4` 个 `git format-patch` 目录，**0 二进制文件**，全部在对应精确基底的干净 `/tmp` `git archive` 上通过 `git apply --check --whitespace=error`）：
 
-- `MR_A_vs_master_43dc6000/`（10 patches `0001`–`0010`, `335 KB`）+ `MR_A_vs_master_43dc6000.patch`（`238 KB`）— **SYNCED & PASS** (`43dc6000` → `5c0ce397`)
-- `MR_A_vs_MR529_da076044/`（4 patches `0001`–`0004`, `176 KB`）+ `MR_A_vs_MR529_da076044.patch`（`167 KB`）— **SYNCED & PASS** (`da076044` → `5c0ce397`, 0 whitespace warnings)
-- `MR_B1_fitter.patch`（`108 KB`）— **SYNCED & PASS** (`43dc6000` → `c4526ccf`, 0 whitespace warnings)
-- `MR_B2_seeding.patch`（`75 KB`）— **SYNCED & PASS** (`43dc6000` → `c18c6a53`, 0 whitespace warnings)
-- `MR_B3_writers.patch`（`114 KB`）— **SYNCED & PASS** (`43dc6000` → `dd655795`, 0 whitespace warnings)
-- `MR_B_combined/`（3 patches `0001`–`0003`, `300 KB`）+ `MR_B_combined.patch`（`290 KB`）— **SYNCED & PASS** (`43dc6000` → `2835ca6f`, 0 whitespace warnings)
-- `MR_C_material_map/`（3 patches `0001`–`0003`, `147 KB`）+ `MR_C_material_map.patch`（`139 KB`）— **SYNCED & PASS** (`5c0ce397` → `95f491ab`, 0 whitespace warnings)
-- `MR_D_optional_features/`（2 patches `0001`–`0002`, `42 KB`）+ `MR_D_optional_features.patch`（`36 KB`）— **SYNCED & PASS** (`dd7f9ae8` → `c3582481`, 0 whitespace warnings)
+| # | 补丁产物（`mr523_audit/patches/`） | Base -> Tip | 格式 | 大小 | 干净 `/tmp` 核验结果 |
+| -: | --- | :-: | --- | --: | :-: |
+| 1 | `MR_B0_prereq_cli_safety.patch` | `43dc6000` -> `5420395e` | `git format-patch` (1 commit) | `36,881 B` (`37 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 2 | `MR_A_vs_MR529_da076044/` (`0001`–`0004`) | `da076044` -> `a44e6faa` | `git format-patch` series (4 commits) | `259 KB` | **PASS** (4/4, 0 ws warn, 0 bin) |
+| 3 | `MR_A_vs_MR529_da076044.patch` | `da076044` -> `a44e6faa` | Combined unified diff | `254,482 B` (`249 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 4 | `MR_A_vs_master_43dc6000/` (`0001`–`0010`) | `43dc6000` -> `a44e6faa` | `git format-patch` series (10 commits) | `417 KB` | **PASS** (10/10, 0 new ws warn\*, 0 bin) |
+| 5 | `MR_A_vs_master_43dc6000.patch` | `43dc6000` -> `a44e6faa` | Combined unified diff | `324,933 B` (`318 KB`) | **PASS** (0 new ws warn\*, 0 bin) |
+| 6 | `MR_B3_writers.patch` | `0f6000ac` -> `5e9777c8` | `git format-patch` (1 commit) | `277,724 B` (`272 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 7 | `MR_B2_seeding.patch` | `5e9777c8` -> `6127061e` | `git format-patch` (1 commit) | `97,178 B` (`95 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 8 | `MR_B1_fitter.patch` | `6127061e` -> `d7e13cca` | `git format-patch` (1 commit) | `133,079 B` (`130 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 9 | `MR_B_stack_on_BASE_A/` (`0001`–`0003`) | `0f6000ac` -> `d7e13cca` | `git format-patch` series (`B3->B2->B1`) | `501 KB` | **PASS** (3/3, 0 ws warn, 0 bin) |
+| 10 | `MR_B_stack_on_BASE_A.patch` | `0f6000ac` -> `d7e13cca` | Combined unified diff | `496,498 B` (`485 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 11 | `MR_C1_material_mapping.patch` | `0f6000ac` -> `cf4cf105` | `git format-patch` (1 commit) | `117,441 B` (`115 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 12 | `MR_C2_material_geometry.patch` | `0f6000ac` -> `f7b2d67e` | `git format-patch` (1 commit) | `41,796 B` (`41 KB`) | **PASS** (0 ws warn, 0 bin) |
+| 13 | `MR_D_optional_features/` (`0001`–`0002`) | `d7e13cca` -> `74a3e030` | `git format-patch` series (`1f814219`, `74a3e030`) | `56 KB` | **PASS** (2/2, 0 ws warn, 0 bin) |
+| 14 | `MR_D_optional_features.patch` | `d7e13cca` -> `74a3e030` | Combined unified diff | `48,393 B` (`48 KB`) | **PASS** (0 ws warn, 0 bin) |
 
----
-
-## 8. Phase G Maintainer 评审反馈与提交前可选拆分/清理清单
-
-结合 Phase G 上游维护者视角评审（[phase_g_maintainer_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/phase_g_maintainer_review.md)），以下汇总面向人类审阅者的进一步瘦身选项、边界纠偏与推送前必做项（不改变已验证 MR A `5c0ce397` 的核心方案）：
-
-1. **可选的审阅友好型进一步拆分**：
-   - **MR B1 → `B1a` + `B1b`**：优先合入 **`B1a`**（约 ~150 行核心缺陷修复：双倍对角膨胀修复、`covLoc0/1` 对调修复、`FaserActsOutlierFinder` 4-station IFT `station==0` 与预更新创新 $\chi^2$、`Measurement.h` 值持有消除悬挂引用）；将 refit 输运与 native `TrackProxy` 单独作为 **`B1b`**，并删除 `FaserActsTrackTransport.h` 中 ~160 行手写直行 6×6 Jacobian，直接复用 `KalmanFitterTool` 已有成员 `m_transportPropagator`。
-   - **MR B2 瘦身与拆分**：可将 `TrackerRecAlgs/OverlayRDO`（`OverlayRDOAlg.cxx`、`SelectRDOAlg.cxx` 判空修复，仅 4 行）拆成独立极小 MR；同时在 `CircleFitTrackSeedTool` 中移除 `FixGetYNaN` 属性开关（无条件修 NaN）并精简 `DenseIndexOutcome` / `registerDenseMeasurementIndex` 包装模板。
-   - **MR C 拆分与 `M3` 延后**：将 **`M1`**（`0bced929`，材料映射/I/O 旋转与 ACTS `v32.0.2` `Transform3JsonConverter` `Surfaces` & `Volumes` row-major 规范化修复）与 **`M2`**（`73cb4d91`，`FaserActsLayerBuilder` / `CuboidVolumeBuilder` 被动重叠、Veto Y、IFT 包络修复）拆为两个独立 MR 分别送审；暂缓 **`M3`**（`95f491ab`，运行时跨 epoch GID remapper 与 Python 校验器），先与 Pawan 确认是否直接通过 `M1 + M2` 重新生成原生 `FASERNU-04` / `FASERNU-05` DBRelease 材料图。
-   - **MR D 延后**：暂缓提交 `review/optional-features`（`c3582481`），待 MR A 与 MR B 合入 `master` 后基于新 `master` 重新评估（删除生产头文件未引用的 `kEffectiveSeedBFieldTesla`，避免在主干长期保留默认 OFF 的无 CLI 死开关）。
-2. **MR B3（`dd655795`）提交前清理要点**：
-   - 将跨包且与 diagnostic writers 无关的 `PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py`（25 行，4-station merge CLI 与 `--overflowFilt` 修复）拆出为独立小 MR；
-   - `TrackingTruthUtils/TruthPDGHelpers.h`（及对应 146 行单测）存在与 Athena `TruthUtils/AtlasPID.h`（`MC::charge(pdgId)`）及 ACTS `Acts/Definitions/ParticleData.hpp`（`Acts::findParticleData` / `findCharge` / `findMass`）的功能重叠，提交前建议委托给上述标准工具以大幅删减手写 PDG `switch` 表；
-   - 在 `RootTrajectoryStatesWriterTool.cxx:479` 读取 `cluster = sl.hit()` 后补齐 `if (cluster == nullptr) continue;` 空指针保护（与 `RootAlignmentDerivativesWriterTool` 保持一致）。
-3. **MR B2（`c18c6a53`）`CKF2::MinNumberMeasurements` 准确范围说明**：
-   - `CKF2.cxx` 中 `m_minNumberMeasurements` 仅用于替换**次优径迹剪枝条件**（`p.nMeasurements <= minMeasurements`）中的硬编码 `12`，主径迹 `allTracks.front()` 仍按上游原策略无条件保留（避免影响 2-station / pilot tracks）；而 `< 5`-hit 径迹的底层下溢保护位于 `CreateTrkTrackTool` 中，MR 描述与提交说明须与此实现严格一致。
-4. **GitLab 推送前必做：重写 Git Author 身份**：
-   - 当前本地重构提交的 author 记录为 `Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>`；在向 CERN GitLab 推送任何新分支前，须对新增提交（保留 `!529` 前缀 `4af9b1df..da076044` 原 Saimeng / Pawan / Andrea 署名不动）统一用官方 CERN 实名与 `@cern.ch` 邮箱执行 `git rebase` / `git filter-repo` 署名规范化。
+*\*注：`MR_A_vs_master_43dc6000` 中的尾部空白告警（串行 4 处、合并 2 处）全部源于原样保留的上游 Draft `!529` 提交 `0001`–`0006`（`43dc6000..da076044`）；所有新增提交（`B0`、`C7..C10`、`B3`、`B2`、`B1`、`C1`、`C2`、`D1`、`D2`）均以 `0` 空白告警与 `0` 二进制通过校验。*

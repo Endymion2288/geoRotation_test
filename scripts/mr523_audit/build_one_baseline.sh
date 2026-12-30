@@ -13,6 +13,12 @@ BUILD_LOG="${OUT_DIR}/build.log"
 CTEST_LOG="${OUT_DIR}/ctest.log"
 VERIFY_LOG="${OUT_DIR}/verify_install.log"
 SUMMARY_JSON="${OUT_DIR}/summary.json"
+MANIFEST_JSON="${EOS_INSTALL}/build_manifest.json"
+rm -f "${CTEST_LOG}" "${OUT_DIR}/LastTest.log" "${VERIFY_LOG}" "${SUMMARY_JSON}"
+
+GIT_SHA="$(git -C "${SRC}" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_BRANCH="$(git -C "${SRC}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+SUBMOD_SHA="$(git -C "${SRC}/faser-common" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 BLD="/tmp/xcheng_mr523_build/${NAME}"
 LOCAL_STAGE="/tmp/xcheng_mr523_build/${NAME}_stage"
@@ -158,8 +164,9 @@ env -i \
         fi
         for _lib in libFaserActsGeometryLib.so libFaserActsGeometry.so libFaserActsKalmanFilter.so libNtupleDumper.so; do
             [[ -f "${_pfx}/lib/${_lib}" ]] || { echo "ERROR: missing ${_lib}" >&2; exit 38; }
-            if ldd "${_pfx}/lib/${_lib}" | grep -q "/tmp/xcheng_mr523_build"; then
-                echo "ERROR: ldd of ${_lib} references /tmp" >&2
+            if ldd "${_pfx}/lib/${_lib}" | grep -q -E "/tmp/xcheng_mr523_build|not found"; then
+                echo "ERROR: ldd issue on ${_lib}:" >&2
+                ldd "${_pfx}/lib/${_lib}" | grep -E "/tmp/xcheng_mr523_build|not found" >&2
                 exit 39
             fi
             echo "LDD OK: ${_lib}"
@@ -170,16 +177,21 @@ env -i \
 VERIFY_RC=$?
 rm -rf "${_VDIR}"
 
-# Run full CTest (-j4)
+# Run full CTest (-j4) against the INSTALLED EOS prefix (catching missing install() rules!)
 T_CT_START=$(date +%s)
 (
     set +eu
     set --
     source "${ATLAS_LOCAL_ROOT_BASE}/user/atlasLocalSetup.sh" --quiet </dev/null >/dev/null || exit 41
     cd "${AS_WORK}" || exit 41
-    source "${AtlasSetup}/scripts/asetup.sh" --input="${SRC}/asetup.faser" Athena,24.0.41 </dev/null >/dev/null || exit 42
-    _bld_setup="$(find "${BLD}" -maxdepth 2 -name setup.sh -print -quit)"
-    source "${_bld_setup}" </dev/null >/dev/null || exit 43
+    source "${AtlasSetup}/scripts/asetup.sh" --input="${EOS_INSTALL}/asetup.faser" Athena,24.0.41 </dev/null >/dev/null || exit 42
+    source "${EOS_INSTALL}/setup.sh" </dev/null >/dev/null || exit 43
+    # Append build-tree bin ONLY at tail so non-installed C++ *_test.exe binaries are found
+    # while all installed .so, python/, and scripts resolve strictly from EOS_INSTALL.
+    _bld_bin="$(find "${BLD}" -maxdepth 2 -type d -name bin -print -quit)"
+    if [[ -n "${_bld_bin}" ]]; then
+        export PATH="${PATH}:${_bld_bin}"
+    fi
     set -u
     cd "${BLD}" || exit 44
     ctest -j4 --output-on-failure
@@ -192,8 +204,35 @@ if [[ -f "${BLD}/Testing/Temporary/LastTest.log" ]]; then
     cp -f "${BLD}/Testing/Temporary/LastTest.log" "${OUT_DIR}/LastTest.log"
 fi
 
+python3 - "${MANIFEST_JSON}" "${SUMMARY_JSON}" "${NAME}" "${SRC}" "${GIT_SHA}" "${GIT_BRANCH}" "${SUBMOD_SHA}" "${EOS_INSTALL}" "${VERIFY_RC}" "${CTEST_RC}" "${CTEST_S}" <<'PYEOF'
+import datetime, json, pathlib, socket, sys
+manifest_p, summary_p, name, src, sha, br, sub_sha, install_dir, vrc, crc, cs = sys.argv[1:]
+payload = {
+    "build_type": "full_baseline",
+    "build_name": name,
+    "source_dir": src,
+    "git_sha": sha,
+    "branch": br,
+    "submodule_sha": sub_sha,
+    "install_dir": install_dir,
+    "verify_rc": int(vrc),
+    "ctest_rc": int(crc),
+    "ctest_s": int(cs),
+    "status": "ok" if int(vrc) == 0 and int(crc) == 0 else "failed",
+    "host": socket.getfqdn(),
+    "utc_timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+for out_p in (manifest_p, summary_p):
+    p = pathlib.Path(out_p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2) + "\n")
+PYEOF
+
 echo "=== DONE ${NAME}: verify_rc=${VERIFY_RC} ctest_rc=${CTEST_RC} ctest_s=${CTEST_S} ==="
 tail -n 15 "${BUILD_LOG}"
 cat "${VERIFY_LOG}"
 tail -n 20 "${CTEST_LOG}"
-exit 0
+if [[ "${VERIFY_RC}" -ne 0 ]]; then
+    exit "${VERIFY_RC}"
+fi
+exit "${CTEST_RC}"

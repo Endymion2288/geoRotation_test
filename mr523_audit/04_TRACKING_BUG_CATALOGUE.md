@@ -1,831 +1,600 @@
-# Calypso ACTS Geometry Rotation（MR !523 / Draft !529 / Master `43dc6000`）全链追踪缺陷台账（04_TRACKING_BUG_CATALOGUE）
+# Calypso ACTS Geometry Rotation 全链追踪缺陷台账（04_TRACKING_BUG_CATALOGUE）
 
-- **交付日期**：2026-12-29
-- **覆盖范围**：全链 5 大技术域（§6.1 坐标变换与磁场、§6.2 径迹参数化与协方差、§6.3 寻迹/拟合/种子/平滑/诊断写出/合轨/多线程、§6.4 外推/`CreateTrkTrackTool`/POCA/`NtupleDumper`/CLI、§6.5 材料图/几何构建/对准），完整汇总 Areas 1–3 与 Phase D 跨模块审视发现的全部条目。
-- **对照 Git 基线**：
-  - `official/master`：`43dc6000`（含 `!530` 四站追踪、`!531` `tracking-features-mr`、`!532`）
-  - Draft `!529`（已合入 `!533` 并 rebase 至 `43dc6000`）：`da076044`
-  - MR `!523` 本地完整候选（`backup/original-mr523`）：`92edaf0d`（及远端推送版 `ebadaa49`）
-- **分类统计总览**：
-  - **Confirmed Bugs / Convention Defects（已确证缺陷）**：**35 项**（`BUG-01`–`BUG-35`，含 1 项已确证接口命名/数学约定缺陷 `BUG-19`）
-    - 其中仍在 `92edaf0d` 残留的未关闭缺陷：**8 项**（`BUG-05, BUG-09, BUG-15, BUG-18, BUG-19, BUG-25, BUG-31, BUG-32/33/34` 局部残留）
-    - 其中属于未触及上游包的独立高危缺陷：**2 项**（`BUG-21` `MergeTracksAlg`、`BUG-22` `SegmentFitAlg` MT 静态竞争）
-  - **Suspected / Latent Issues（潜在/条件隐患）**：**4 项**（`LAT-01`–`LAT-04`；另注明 1 项已证伪疑点 `!533` `FaserActsLayerBuilder.cxx:84`）
-  - **Numerical Limitations（坐标系/算法固有数值限制）**：**3 项**（`NUM-01`–`NUM-03`）
-  - **Reconstruction Tuning Choices（重建调优与工程选择，非程序缺陷）**：**5 项**（`TUNE-01`–`TUNE-05`）
+- **交付日期**：2026-12-30（Remediation v2 最终核验版；含 `MR B2` `B2-1` `<= 12` 嵌合鬼径迹修复 `6127061e` 与全栈同步）
+- **覆盖范围**：完整覆盖 `official/master` (`43dc6000`)、Draft `!529` (`da076044`)、历史 `!523` (`ebadaa49` / `92edaf0d`)，以及经 `independent_review.md` 与四轮深度自审（`forensics_b4_off_drift.md`、`selfaudit_mra_mrc.md`、`selfaudit_mrb_mrd.md`、`selfaudit_val_docs.md`）后定稿的 **8 个零冲突重构 MR 分支** 与验证套件缺陷。
+- **核心分类铁律**：每条记录严格区分 **Confirmed Bug（已确证缺陷）**、**Convention/Doc Defect（命名/约定缺陷）**、**Latent Issue（潜在隐患）**、**Numerical Limitation（固有数值限制）** 与 **Tuning / Architectural Choice（调优/架构选择）**，给出最终修复分支精确源码位置（文件/符号/行号）、数学/物理机制、影响坐标系（`OFF` / `ON` / `Both`）、实测证据、最小修复、已验证 CTest 名称及目标 MR。
 
 ---
 
-## 0. 全量总览索引表（Master Summary Table）
+## 0. 最终重构分支基线与全量索引表
 
-### 0.1 已确证缺陷总表（`BUG-01`–`BUG-35`）
+### 0.1 最终零冲突 MR 拓扑与 CTest 验收总览
 
-| ID | 域 | 严重度 | 简述（核心文件） | `master` (`43dc6000`) | `!529` (`da076044`) | `92edaf0d` | 影响帧 | 目标 MR |
-| :-: | :-: | :-: | --- | :-: | :-: | :-: | :-: | :-: |
-| `BUG-01` | §6.1 | **Critical** | `ActsGeometryConfig.py:19–23` 缺 flag 抛 `RuntimeError` + `AllConfigFlags.py` `six`/`_moduleExists` 缺陷 | 部分 | **YES** | FIXED | Both | **MR A** |
-| `BUG-02` | §6.1 | **Med-High** | `FASERMagneticFieldWrapper.h:69,96,98` 对矢量 `B` 误用仿射 `*`、赋值笔误、无 null/`allFinite` 防护 | 部分 | **YES** | FIXED | Both / Rot | **MR A** |
-| `BUG-03` | §6.1 | **Medium** | `FaserActsTrackingGeometryTool.cxx:49–53` 无效 `ReadCondHandle` 继续解引用 UB | **YES** | **YES** | FIXED | Both | **MR A** |
-| `BUG-04` | §6.1 | **High** | `FaserActsExtrapolationTool.cxx` `loopProtection` 帧依赖 + `Constant` 场缺 `* 1_T`（差 3,336×）/未旋转/强制条件库 | **YES** | **YES** | FIXED | Both | **MR A** |
-| `BUG-05` | §6.1 | **Medium** | `FaserActsExtrapolationAlg.cxx:101–134` 旋转系仍沿活动 `+z`（物理 `-x_F`）侧向发射粒子 | **YES** | **YES** | **OPEN** | Rot | **MR A** |
-| `BUG-06` | §6.2 | **Critical** | `!529` `CKF2Config.py` 旋转系保留极区 `covPhi=0.1089`（`-20.9/-27.2 pp` 16mm 深坑）并硬编码 `writeMeasurements=True` | N/A | **YES** | FIXED | Rot | **MR A** |
-| `BUG-07` | §6.2 | **High** | `CKF2Config.py:55–56` / `TI12CKF2Config.py:51–52` `covLoc0`/`covLoc1` 对调写反（`23.52%` vs `6.30%` 串扰） | **YES** | **YES** | 可选修 | Both | **MR B1** |
-| `BUG-08` | §6.2 | **Critical** | `KalmanFitterTool.cxx` 双重 `10×` 仅对角膨胀（`4ST>3ST` 倒挂 + `7.64×` TeV mis-ID）+ 未输运 `-10 mm` 平面/无 IFT 钳位 | **YES** | **YES** | FIXED | Both | **MR B1** |
-| `BUG-09` | §6.2 | **Medium** | `CKF2Config.py:66–108` & `CircleFitTrackSeedTool.cxx:40–53` 未拒绝负协方差覆写与非正 `std_cluster` | **YES** | **YES** | **OPEN** | Both | **MR B2** |
-| `BUG-10` | §6.3 | **Critical** | `!530` `TrackFitterFunction.cxx:11` `removeIFTClusters` 判 `z < -2000` 对真实 IFT（`-1860.15 mm`）**100% 失效** | **YES** | **YES** | FIXED | Both | **MR B1** |
-| `BUG-11` | §6.3 | **High** | `TrackFitterFunction.cxx:25` `FaserActsOutlierFinder` 读取预更新恒为 `0` 的 `state.chi2()`，离群点剔除完全死代码 | **YES** | **YES** | FIXED | Both | **MR B1** |
-| `BUG-12` | §6.3 | **Critical** | `!529` `KalmanFitterTool.cxx` `fit()` 读 `position().x()-10` 违背物理 `Trk::Track` 契约 + `getUnbiasedResidualImpl` 完全未旋转 | N/A | **YES** | FIXED | Rot | **MR A** |
-| `BUG-13` | §6.3 | **High** | `ActsInterop/Measurement.h:92` `MeasurementCalibratorAdapter` 绑定临时对象致悬垂引用 UB | **YES** | **YES** | FIXED | Both | **MR A / B1** |
-| `BUG-14` | §6.3 | **High** | `CircleFitTrackSeedTool.{h,cxx}` & `CircleFit.cxx` 静态 map 致 MT `SIGSEGV` + 去重死循环 + 750 条共线 `NaN` 排序 UB + 稀疏索引 | **YES** | **YES** | FIXED | Both | **MR B2** |
-| `BUG-15` | §6.3 | **High** | `CKF2.h:71` & `CKF2.cxx:84–86,243,304–308` 忽略 `MinNumberMeasurements` 放行 3/4-hit 短径迹 + `NaN chi2` 排序未守卫 + 死 `m_fitter` | **YES** | **YES** | **OPEN** | Both | **MR B2** |
-| `BUG-16` | §6.3 | **High** | `RootTrajectoryStatesWriterTool.cxx:51,57,378,640` `rMax_fit[3]` 栈溢出 + 双重 `new TTree` 泄漏 + `q/p` & `t` 单位错配 | **YES** | **YES** | FIXED | Both | **MR A(OOB) + B3** |
-| `BUG-17` | §6.3 | **Medium** | `RootTrajectorySummaryWriterTool` & `RootSeedWriteTool` 实数据空 `simData` 崩溃、漏 `.clear()`、`continue` 错行、`counts>1` 抛异常、强子 PDG 错 | **YES** | **YES** | FIXED | Both | **MR B3** |
-| `BUG-18` | §6.3 | **Medium** | `RootAlignmentDerivativesWriterTool.cxx:148,230,294–315` 每 state 重置 `save=true` 覆盖越界态 + `NaN` 穿透 + 12 导数未检 `-99999.` 哨兵 | **YES** | **YES** | **OPEN** | Both | **MR B3** |
-| `BUG-19` | §6.3 | **Medium** | *(Convention Defect)* `RootAlignmentDerivativesWriterTool.cxx:573–586,616` `par_qop` 实算 $\partial x/\partial(p/q)$ 而非 $\partial x/\partial(q/p)$ | **YES** | **YES** | **OPEN** | Both | **MR B3 / Doc** |
-| `BUG-20` | §6.3 | **Medium** | `OverlayRDOAlg.cxx:148` & `SelectRDOAlg.cxx:183` 未判空 `dynamic_cast` 解引用 SIGSEGV | **YES** | **YES** | FIXED | Both | **MR B2** |
-| `BUG-21` | §6.3 | **High** | *(未触及上游)* `MergeTracksAlg.cxx` `BUG-M2..M5`（漏模块 ID、4-st 短径迹错杀 3-st 长径迹、`SeenByBoth` 控制流、`ndof<=0`） | **YES** | **YES** | 未改 | Both | **Follow-up B5** |
-| `BUG-22` | §6.3 | **Critical** | *(未触及上游)* `SegmentFitAlg.h:187,188,286` 3 个可写 `static` 成员致 4 线程 AthenaMT `46/200` 事件漂移（`max 8,412 mm`） | **YES** | **YES** | 未改 | Both | **Follow-up B4** |
-| `BUG-23` | §6.3 | **Low-Med** | `!529` `TruthBasedInitialParameterTool` 6 行死 include 且旋转未适配；`!531` `AlignmentTrackFinderAlg.cxx:105,163` 非原子 MT 计数 | 部分 | **YES** | 清理前者 | Rot / MT | **MR A(清) / Follow-up** |
-| `BUG-24` | §6.4 | **Critical** | `!529` `CreateTrkTrackTool.cxx:123–130` 持久化旋转系 `Trk::Track`，静默破坏 11+ 下游消费者 | N/A | **YES** | FIXED | Rot | **MR A** |
-| `BUG-25` | §6.4 | **High** | `CreateTrkTrackTool.cxx:140` (`master:99`) `<5` hit 径迹 `nMeasurements()-5` 无符号下溢 → `numberDoF=-2147483648` 并绕过 `chi2/ndof<25` | **YES** | **YES** | **OPEN** | Both | **MR A** |
-| `BUG-26` | §6.4 | **Medium** | `CreateTrkTrackTool.cxx:66,113–128` 每态 `new FitQualityOnSurface` 永久堆泄漏 + 缺 stereo 2×2 curvilinear 投影（`~18 µm`） | **YES** | **YES** | FIXED | Both | **MR A** |
-| `BUG-27` | §6.4 | **Critical** | `PointOfClosestApproachSearchTool` `!529` 旋转下完全损坏 + `master` 4 `mutable` MT 竞争、`i<nSteps-1` 堆越界、`cov(i,4)` 错缩时间行 | 部分 | **YES** | FIXED | Both / Rot | **MR A** |
-| `BUG-28` | §6.4 | **Critical** | `!529` `NtupleDumperAlg.cxx:2091–2156` `FASERNU-05` PixelPreshower 留 `// TODO` + `VetoNu`/Preshower/Calo 硬编码方向 | 部分 | **YES** | FIXED | Rot / Both | **MR A** |
-| `BUG-29` | §6.4 | **High** | `faser_ntuple_maker.py:369–382` 4-st merge 接线错静默读 3-st、`--overflowFilt` 崩溃、`faser_reco.py:211` `{args.config}` 崩溃 + `Track_hitSet` 索引错位 | **YES** | **YES** | FIXED | Both | **MR A(1行) + MR B3** |
-| `BUG-30` | §6.5 | **Critical** | `!529` `FaserActsTrackingGeometrySvc.cxx:88–96` 旋转系直接加载未旋转 CVMFS 材料图（`110051` 左尾 `10.543% → 34.151%`） | N/A | **YES** | FIXED | Rot | **MR A** |
-| `BUG-31` | §6.5 | **High** | `92edaf0d` `RotatedMaterialMap.py:237` & `FaserJsonMaterialDecorator.cxx:244` 漏检横向 Y 偏移（`-30 mm` 致 `-44.2%/+54.4%` $X/X_0$ 误差）与重复 `binX` + `validate_or_rotate` 漏 `Volumes` | N/A | N/A | **OPEN** | Both | **Drop(MR A) / MR C** |
-| `BUG-32` | §6.5 | **High** | `FaserActsMaterialMapping.cxx:39–40,100–145` `!529` 未旋转化/空 context；`92edaf0d` L136 仍硬编码 `z_ini=-4000` 反向步长错 | **YES** | **YES** | 部分 **OPEN** | Rot / Both | **MR C** |
-| `BUG-33` | §6.5 | **Medium** | `FaserActsMaterialJsonWriterTool.cxx:54` 空 `m_cfg.context`（`processSensitives=true` 崩）+ `MaterialTrackWriterSvc` `!529` 缺旋转 context & 全版本忽略 ROOT 写盘失败 | **YES** | **YES** | 部分 **OPEN** | Both | **MR C** |
-| `BUG-34` | §6.5 | **Med-High** | `FaserActsLayerBuilder.cxx:108–134,111,225` 重合被动闪烁体（200 告警）、Veto `getXHalfLength` 复制给 Y、Run 15000 IFT `2.43 mm` 超出 `±2 mm` 包络 | **YES** | **YES** | L111 **OPEN** | Both | **MR C** |
-| `BUG-35` | §6.5 | **High** | `material-maps-alma9.json` 在 `FASERNU-05`/`FASER-01` 上 GID 漂移静默丢失 St1–3 硅材料 + 2024 图 10 个被动面全 0 厚度 & `NdFeB` chimera | **YES** | **YES** | 局部重映射 | Both | **MR A(告警) + MR C** |
+所有 8 个分支在 `/eos/home-x/xcheng/FASER/geoRotation_calypso_latest` 经 `git merge-tree --write-tree` 验证 **11/11 两两合并 + 1/1 全栈三方合并均为 `0` 冲突**，`0` 二进制文件（已彻底移除 `2.27 MB` `.json.gz`），详见 `baseline/final_diffstat_comparison.md` 与 `baseline/merge_conflicts_v2.txt`：
 
-### 0.2 潜在隐患、数值限制与调优选择索引
+| 目标 MR | 分支名 | 最终 SHA | 基线范围 | 改动规模（文件 / `+` / `-`） | 实测 CTest |
+| :-: | --- | :-: | :-: | --- | :-: |
+| **MR B0** | `review/prereq-cli-safety` | `5420395e` | `43dc6000..5420395e` | `11` / `+348` / `-75` | **7/7 PASS** |
+| **MR A** | `review/geometry-rotation-core` | `a44e6faa` | `da076044..a44e6faa`（vs `!529`）<br>`43dc6000..a44e6faa`（vs `master`） | `51` / `+3,276` / `-827`（生产代码 `42` / `+1,797` / `-787`）<br>`62` / `+3,870` / `-802` | **12/12 PASS** |
+| **BASE_A** | `integration/base-a` (`B0 + A`) | `0f6000ac` | `43dc6000..0f6000ac` | `67` / `+4,216` / `-876` | **13/13 PASS** |
+| **MR B3** | `review/tracking-bugfix-writers` | `5e9777c8` | `0f6000ac..5e9777c8` | `21` / `+3,441` / `-1,792` | **17/17 PASS** |
+| **MR B2** | `review/tracking-bugfix-seeding` | `6127061e` | `5e9777c8..6127061e` | `10` / `+1,493` / `-445` | **18/18 PASS** |
+| **MR B1** | `review/tracking-bugfix-fitter` | `d7e13cca` | `6127061e..d7e13cca` | `14` / `+1,893` / `-189` | **19/19 PASS** |
+| **MR C1** | `review/material-map-mapping` | `cf4cf105` | `0f6000ac..cf4cf105` | `21` / `+1,796` / `-350` | **16/16 PASS** |
+| **MR C2** | `review/material-map-geometry` | `f7b2d67e` | `0f6000ac..f7b2d67e` | `8` / `+425` / `-78` | **13/13 PASS** |
+| **MR D** | `review/optional-features` (`1f814219`, `74a3e030`) | `74a3e030` | `d7e13cca..74a3e030` | `11` / `+771` / `-10` | **20/20 PASS** |
 
-| ID | 类别 | 域 | 简述 | 目标归属 |
-| :-: | :---: | :-: | --- | :-: |
-| `LAT-01` | Suspected / Latent | §6.1 | `!529` `FaserActsDetectorElement::getDefaultTransformMutexed` 单缓存不检验 `geomodelToActs` 变化 | MR A 留意 |
-| `LAT-02` | Suspected / Latent | §6.1 | `!529` `vec[beamAxis]` 隐式依赖 `Acts::BinningValue` 枚举值（非轴对齐旋转时失效） | 文档化 |
-| `LAT-03` | Suspected / Latent | §6.2 | MR A 剥离 `FaserActsTrackTransport.h` 时，`KalmanFitterTool::getParametersFromTrack` 须补 4 行 $J_{\text{loc}}^T$ 逆投影以保未旋转 0 漂移 | **MR A 必查** |
-| `LAT-04` | Suspected / Latent | §6.5 | `92edaf0d` `test_rotated_material_map.py` 触发 8 条未 merge `ComponentAccumulator` `ERROR`（附：`!533` `LayerBuilder:84` 已证伪无错） | MR C 清理 |
-| `NUM-01` | Numerical Limitation | §6.2 | 未旋转球坐标极点奇异性 $\theta_F \to 0$（$1/\sin\theta_F$ 放大与强 $\phi$–$\theta$ 相关；$SO(2)$ 视差正则化 `1e-12 rad`） | MR A 核心动机 |
-| `NUM-02` | Numerical Limitation | §6.2 | 弦角偏置与紧 `covPhi` 物理耦合定律（$\Delta\phi_{\text{chord}} = 85.6\text{ MeV}/p$ 在 20–30 GeV 达 `2.85–4.28 mrad`，无 `UseLocalTangent` 时不可缩至 `1.0 mrad`） | 指导 MR A 选 `2.9e-4` |
-| `NUM-03` | Numerical Limitation | §6.2 | 单一固定对角 seed prior 跨全动量/2-st/重尾（Student-$t$ $\nu=1.03\text{--}2.27$）的固有边界 | 未来自适应研究 |
-| `TUNE-01` | Tuning Choice | §6.2 | 零调优各向同性 `sigma_phi = sigma_theta = 2.9e-4` (`covPhi=8.41e-6`) vs 调优各向异性 `1.0e-4` (`1.0e-6`, 边际 `+0.02–0.18 pp`) | MR A (`2.9e-4`) vs MR D (`1.0e-4`) |
-| `TUNE-02` | Tuning Choice | §6.3 | `UseLocalTangent = True` + `SeedBFieldTesla = 0.473662 T`（`B_eff` 消 seed `+16.1%` 偏置，post-CKF 仅 `-0.0335%`） | MR D |
-| `TUNE-03` | Tuning Choice | §6.3 | `IsolateCandidateSmoothing = True`（修复诊断 `states` 共享 slot RTS 覆写；最终 refit 径迹 0 变化） | MR D / B3 |
-| `TUNE-04` | Tuning Choice | §6.2 | `initialVarianceInflation[4] = 1000`（保持 `master`/`!529`；历史 `100,000` 致 S1L2/S2L0 `36%` 左尾发散） | MR A 保持不变 |
-| `TUNE-05` | Tuning / Arch Choice | §6.1–6.5 | 默认 `--rotateACTS` OFF、剔除 `TrackingPreset`/`LegacyRotatedTrackInput`/`.json.gz`、及消融叙事解耦规范 | MR A 架构铁律 |
+### 0.2 全量缺陷与非缺陷分类总索引
 
----
+| 类别 | ID 范围 | 数量 | 状态 |
+| --- | --- | :-: | --- |
+| **Confirmed Bug（已确证程序/数学缺陷）** | `BUG-01`–`BUG-27` | **27 项**（含 `BUG-19b` 约定缺陷） | **27/27 已在 `MR B0 / A / B3 / B2 / B1 / C1 / C2 / D` 闭环** |
+| **Untouched Upstream Bug（未触及上游独立缺陷）** | `BUG-UP1`–`BUG-UP3` | **3 项** | 明确隔离，归入 Follow-up `MR B4 / B5` |
+| **Latent Issue（潜在/边界隐患）** | `LAT-01`–`LAT-03` | **3 项** | 已加静态断言/文档记录或闭环 |
+| **Numerical Limitation（固有数值限制，非 Bug）** | `NUM-01`–`NUM-03` | **3 项** | 理论/物理边界，指导 `MR A` 与 `MR D` 架构拆分 |
+| **Tuning / Architectural Choice（调优/架构选择，非 Bug）** | `TUNE-01`–`TUNE-05` | **5 项** | 默认 OFF 或与基础缺陷严格解耦 |
+| **Validation-Suite & Test Bugs（附录 A）** | `VAL-01`–`VAL-08` | **8 项** | **8/8 已修复**，`tests/test_mr523_audit_validation.py` **16/16 PASS** |
 
-## §6.1 坐标变换、配置标志与磁场（Coordinate Transforms, Flags & B-Field）
+### 0.3 已确证缺陷速查表（按域与目标 MR 排列）
 
-### `BUG-01` `[Confirmed Bug | Critical]`：`!529` `ActsGeometryConfig.py` 缺 Flag 强制抛 `RuntimeError` + `AllConfigFlags.py` 缺陷
-
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py:19–23`；`master` (`43dc6000`) & `!529` `Control/CalypsoConfiguration/python/AllConfigFlags.py:8–21`。
-2. **Underlying issue**：`!529` 仅在 `faser_reco.py:220` 临时 `addFlag("TrackingGeometry.ActsGeometryRotation", ...)`，却在 `ActsGeometryConfig.py:22` 对缺失该 flag 强制 `raise RuntimeError(...)`；同时 `master` `AllConfigFlags.py` 使用已弃用 `six` 且 `_moduleExists("a.b")` 在父包缺失时抛 `ModuleNotFoundError`。
-3. **Mathematical / physical explanation**：软件配置基础设施缺陷，导致所有绕过 `faser_reco.py` 的作业无法实例化 `ActsTrackingGeometrySvc`。
-4. **Trigger conditions**：在 `!529` 下运行 `faser_ntuple_maker.py`、`!531` `FaserActsWriteTrackingGeometryConfigNew.py`、`FaserActsMaterialMapping_jobOptions.py` 或任何直接调用 `ActsTrackingGeometrySvcCfg(initConfigFlags())` 的作业。
-5. **Exists in `master` / `!529`?**：`RuntimeError` 仅在 **`!529`**；`_moduleExists` 在 **`master` 与 `!529`**；`92edaf0d` 已修复。
-6. **Affects rotated / unrotated / both?**：**Both**（未旋转默认作业同样 100% 崩溃）。
-7. **Expected physics consequences**：完全阻塞下游 ntuple 制作与几何/材料导出。
-8. **Existing numerical evidence**：源码直读确证；Andrea 在 `!533` Thread #7 因同一报错被迫修补边界测试才通过 CI。
-9. **Reproducible test**：`python3 -c 'from AthenaConfiguration.AllConfigFlags import initConfigFlags; from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometrySvcCfg; ActsTrackingGeometrySvcCfg(initConfigFlags())'`。
-10. **Minimal proposed fix**：在 `FaserActsGeometryConfigFlags.py`（~12 行）正式注册 `TrackingGeometry.ActsGeometryRotation = False` 并经修复后的 `AllConfigFlags.py` 自动挂载，删除 `ActsGeometryConfig.py:22` 的 `RuntimeError`。
-11. **Recommended MR classification**：**MR A**。
+| ID | 域 | 类别 / 严重度 | 简述 | 影响帧 | 目标 MR | 最终 SHA | 验证 CTest |
+| :-: | :-: | :-: | --- | :-: | :-: | :-: | --- |
+| `BUG-01` | §1 | Confirmed / Critical | `!529` `ActsGeometryConfig.py` 缺 flag 抛 `RuntimeError` + `AllConfigFlags.py` `six`/`_moduleExists` | Both | **MR A** | `a44e6faa` | `FaserActsGeometryBoundary_test` / `ProdRecoPilotTracksRotated` |
+| `BUG-02` | §1 | Confirmed / Med-High | `!529` `FASERMagneticFieldWrapper` 自由矢量 `B` 误用仿射 `*`、双赋值笔误、缺 null/`allFinite` | Both | **MR A** | `a44e6faa` | `FaserActsFrameTransforms_test` |
+| `BUG-03` | §1 | Confirmed / Medium | `FaserActsTrackingGeometryTool::getGeometryContext` 无效 `ReadCondHandle` 继续解引用 UB | Both | **MR A** | `a44e6faa` | `FaserActsGeometryBoundary_test` |
+| `BUG-04` | §1 | Confirmed / High | `FaserActsExtrapolationTool` `loopProtection` 帧依赖 + `Constant` 场缺 `* 1_T`（差 `3,336×`）与旋转 | Both | **MR A** | `a44e6faa` | `FaserActsFrameTransforms_test` / `NtupleFrameRoundtrip_test` |
+| `BUG-05` | §1 | Confirmed / Medium | `FaserActsExtrapolationAlg` 旋转系沿 `+z_A`（物理 `-x_F`）侧向发射 + 退化 `PerigeeSurface` + 硬编码原点 | ON / Both | **MR A** | `a44e6faa` | `FaserActsGeometryBoundaryRotated_test` |
+| `BUG-06` | §1 | Confirmed / Critical | `!529` `CKF2Config.py` 旋转系保留极区 `covPhi=0.1089`（`-20.9/-27.2 pp` 16mm 深坑；另继承 `!529` 惰性 `writeMeasurements=True`） | ON | **MR A** | `a44e6faa` | `ProdRecoPilotTracksRotated` |
+| `BUG-07` | §1 | Confirmed / **Blocker** | **Option II 根因与修复**：`master`/旧 MR A OFF 后向/P3/POCA 漂移 & `10,000×` 跨版本 xAOD POCA 崩塌 + `!529` 旋转持久化 + `<5` hit `ndof` 下溢 + 堆泄漏 | Both | **MR A** | `a44e6faa` | `FaserActsFrameTransforms_test` / `NtupleFrameRoundtripPOCA_test` |
+| `BUG-08` | §1 | Confirmed / Critical | `PointOfClosestApproachSearchTool` 旋转损坏 + MT 竞态 + `i<nSteps-1` 越界 + `cov(i,4)` 错缩 + `[[1,2],[2,1]]` SPD 缺陷（明确对角加权约定） | Both | **MR A** | `a44e6faa` | `FaserActsFrameTransforms_test` / `NtupleFrameRoundtripPOCA_test` |
+| `BUG-09` | §1 | Confirmed / Critical | `!529` `NtupleDumperAlg` `FASERNU-05` PixelPreshower `// TODO` + 硬编码外推方向 | Both | **MR A** | `a44e6faa` | `NtupleFrameRoundtrip_test` / `NtupleFrameRoundtripPOCA_test` |
+| `BUG-10` | §1 | Confirmed / Blocker | `IFaserActsExtrapolationTool` vtable ABI 破坏（改非虚 inline 保持 `v1.0`）+ `IFaserActsTrackingGeometrySvc` 升 `v1.1` + 未适配编译包 `FATAL` 护栏 + 死文件/文档一致性 | Both | **MR A** | `a44e6faa` | `FaserActsFrameTransforms_test` / 全部 12/12 CTest |
+| `BUG-11` | §2 | Confirmed / **Blocker** | `!529` 未旋转材料图（左尾 `34.15%`）+ **`FASERNU-05` 9/12 缺硅材料** + **`FASER-01` `-1200 mm` 错站碰撞** + **`FASER-TB01` SIGSEGV**（Option 2B-Slim 修复） | Both | **MR A + B0** | `a44e6faa` / `5420395e` | `FaserActsGeometryMultiEpochMaterial_test` |
+| `BUG-12` | §2 | Confirmed / **Blocker** | `MR C1` ACTS `v32.0.2` `toJson` 列主序与 `"rotation":null` 缺陷 + `MaterialJsonWriterTool` 未接线/`processnonmaterial`/不存在的 `ActsMaterialStepConverterToolCfg` + `MaterialTrackWriterSvc` 离线程 `TTree::Fill` UB + `z_ini=-4000` | Both | **MR C1** | `cf4cf105` | `MaterialMapMapping_test` / `MaterialMappingConfigs_test` / `MaterialMapValidator_test` |
+| `BUG-13` | §2 | Confirmed / **Blocker** | `MR C2` 被动闪烁体重叠（`200→0`）+ Veto `getXHalfLength` 笔误 + Run 15000 IFT `2.43 mm` 越界 + **St0 `+5 mm` 材料面偏移**（4-approach 面修复）+ `CuboidVolumeBuilder` 裸指针 double-free | Both | **MR C2** | `f7b2d67e` | `FaserActsFrameTransforms_test` / `FaserActsGeometryBoundary_test` / `MultiEpochMaterial_test` |
+| `BUG-14` | §3 | Confirmed / **Blocker** | `faser_reco.py` `args.config` 崩 + `faser_ntuple_maker.py:408` `DoOverflowFilter` 实数据 3/3 崩 + L372–383 4-st `merge` 双重失效 + CKF2 互斥 refit 闭合计数 + `Overlay/SelectRDOAlg` 空指针 | Both | **MR B0** | `5420395e` | `FaserNtupleMakerCLI_test` |
+| `BUG-15` | §3 | Confirmed / High | `MeasurementCalibratorAdapter` 悬垂引用 UB + `KalmanFitterTool` `H-1` 判空前解引用与 `sourceLink` use-after-move | Both | **MR B0** | `5420395e` | `ProdRecoPilotTracks` / `KalmanFitterCovarianceInflation_test` |
+| `BUG-16` | §3 | Confirmed / **Blocker** | `RootSeedWriteTool` 实数据空 `simData` 崩、无效 `SiHit`、`clusters[i]` 越界、漏清 `m_t_p/pT`、`production_vertex()` 空指针、旋转系 `pT/eta`、`NaNint==0` | Both | **MR B3** | `5e9777c8` | `RootSummaryAndSeedWriter_test` |
+| `BUG-17` | §3 | Confirmed / **Blocker** | `RootTrajectorySummaryWriterTool` 外推失败 `continue` 错行、`--noIFT` 4-st MC `identifierMap->at()` 抛异常、空 `cluster`、`m_t_charge` `NaN→int` UB、未护卫 `effectiveProjector/Calibrated` | Both | **MR B3** | `5e9777c8` | `RootSummaryAndSeedWriter_test` |
+| `BUG-18` | §3 | Confirmed / **Blocker** | `RootTrajectoryStatesWriterTool` `rMax_fit[3]` 栈溢出、双重 `new TTree` 泄漏、`q/p` (`1000×`) & `t` (`299.79×`) 单位错、`siHitMap.count()`、空 `cluster`、旋转 `m_eta` | Both | **MR B3** | `5e9777c8` | `RootTrajectoryStatesWriter_test` |
+| `BUG-19` | §3 | Confirmed / Major + Conv | `RootAlignmentDerivativesWriterTool` 每 state 重置 `save=true`、`NaN` 与 `-99999.` 穿透、非对称 `|deri_x_x-1|<=2` 丢弃 180° 翻转模块；`BUG-19b` `par_qop` 实算 $\partial/\partial(p/q)$ | Both | **MR B3** | `5e9777c8` | `RootAlignmentDerivatives_test` |
+| `BUG-20` | §3 | Confirmed / Major | `TruthPDGHelpers.h` CVMFS ACTS `v32.0.2` `findParticleData` 恒空 + 暗光子 `PDG=32` 错映带电 `muon()` + 核碎片/重子 `q=0` | Both | **MR B3** | `5e9777c8` | `TruthPDGHelpers_test` |
+| `BUG-21` | §4 | Confirmed / **Blocker** | `CKF2` `unsigned nSeed` 恒 `0` 致 `trackGroup=UINT_MAX`（`B0` 修）+ 忽略 `MinNumberMeasurements` 配置（须保持 `<= 12` 以阻断三站 `6+6=12` 嵌合鬼径迹）+ `NaN chi2` 排序未守卫 + 死 `m_fitter` | Both | **MR B0 + B2** | `5420395e` / `6127061e` | `CircleFitTrackSeedFixes_test` |
+| `BUG-22` | §4 | Confirmed / Critical | `CircleFitTrackSeedTool` / `CircleFit` 静态 map 致 MT `SIGSEGV` + 去重死循环 + 750 条共线 `NaN` 排序 UB + `Segment` $O(N^2)$ 嵌套循环 + `isValid` 前过早降站 + 负 `cov`/非正 `std_cluster` | Both | **MR B2** | `6127061e` | `CircleFitTrackSeedFixes_test` |
+| `BUG-23` | §5 | Confirmed / Critical | `KalmanFitterTool` 双重 `10×` 仅对角膨胀 + 未输运 `-10 mm` 参考面 + `B1-1` `CurvilinearUVT` `loc0` 反转 + `B1-2` 钳位 `origin` 未移 `inputVector`（按旋转门控，含 Phase F-v2 Part 1 归因） | Both（ON 默认开） | **MR B1** | `d7e13cca` | `KalmanFitterCovarianceInflation_test` |
+| `BUG-24` | §5 | Confirmed / High | `CKF2Config.py` / `TI12CKF2Config.py` `covLoc0/1` 旋转门控修正（`9.0/0.19 mm` vs `0.19/9.0 mm`；ON 默认修、OFF 保留基线）；`CKF2Alignment.py` 与旧未旋转专用 `FaserActsKalmanFilterConfig.py` 仅加注释保留 `master` OFF-mode `covLoc0/1` | Both（ON 默认修） | **MR B1** | `d7e13cca` | `KalmanFitterCovarianceInflation_test` |
+| `BUG-25` | §5 | Confirmed / Critical | `!530` `TrackFitterFunction.h` `removeIFTClusters` `z<-2000` 100% 失效 + 预更新 `state.chi2()==0` 死代码 + `B1-6` `getUnbiasedResidualImpl` 离群点污染 | Both | **MR B1** | `d7e13cca` | `KalmanFitterCovarianceInflation_test` |
+| `BUG-26` | §6 | Confirmed / Major *(Opt)* | `CandidateSmoothingHelpers.h` RTS 重平滑回滚缺 SPD 正定性检验（`Eigen::LDLT` 修复；功能本身属可选诊断调优，默认 OFF） | Both | **MR D** | `74a3e030` | `CandidateIsolatedSmoothing_test` |
+| `BUG-27` | §6 | Confirmed / Minor *(Opt)* | `CircleFitTrackSeedHelpers.h` `circleLocalTangentAtZ` 极端转折斜率误杀有效 seed + `anisotropicRotatedCovPhi=True` OFF 静默忽略 | ON / Both | **MR D** | `1f814219` | `CircleFitTrackSeedFixes_test` |
 
 ---
 
-### `BUG-02` `[Confirmed Bug | Med-High]`：`!529` `FASERMagneticFieldWrapper` 对自由矢量 `B` 误用仿射变换及空/非有限防护缺失
+## §1 坐标变换、参考面、持久化与接口契约缺陷（`MR A` `a44e6faa`）
 
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h:69, 96, 98`；`master` (`43dc6000`) 同文件（缺 null/`allFinite()` 防护）；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) L69, L96 写作 `m_geomodelToActsTransform * geomodelBFieldVector`（对矢量施加含平移的仿射变换而非 `.linear()`）；(b) L98 存在笔误 `actsBField = actsBField *= m_bFieldUnit;`；(c) `Cache` 构造与 `getField`/`getFieldGradient` 未检查 `m_faserField == nullptr` 或 `position.allFinite()` / `bfield.allFinite()`。
-3. **Mathematical / physical explanation**：磁场 $\mathbf{B}$ 是自由矢量，在刚体变换 $T = (R, \tau)$ 下按 $\mathbf{B}_A = R\mathbf{B}_F = T.\mathrm{linear}()\,\mathbf{B}_F$ 变换（而非 $R\mathbf{B}_F + \tau$）；紧邻 L97 的梯度张量 $G_A = R G_F R^\top$ 已正确使用 `.linear()`。
-4. **Trigger conditions**：一旦 `transformation()` 加入任意平移（如未来对齐原点或交叉角平移）即立即错算全场磁场；空条件对象或 `NaN` 查询位置触发崩溃/静默污染。
-5. **Exists in `master` / `!529`?**：`!529` 存在 (a)(b)(c)；`master` 存在 (c)；`92edaf0d` 已全部修复。
-6. **Affects rotated / unrotated / both?**：(a) 影响带平移旋转；(c) 影响 **Both**。
-7. **Expected physics consequences**：当前纯旋转（$\tau = 0$）下数值差为 `0`；引入任意平移即灾难性破坏曲率与动量重建。
-8. **Existing numerical evidence**：源码代数核查；`92edaf0d` `FaserActsFrameTransforms_test` 实测覆盖 `NaN`/null 保护。
-9. **Reproducible test**：向 `FASERMagneticFieldWrapper` 传入带非零平移的 `Transform3` 或 `NaN` 坐标断言精确返回 $R\mathbf{B}_F$ 或拒绝非有限输入。
-10. **Minimal proposed fix**：L69/L96 改为 `m_geomodelToActsTransform.linear() * geomodelBFieldVector`，删除 L98 重复赋值，增加 null 与 `allFinite()` 防护。
-11. **Recommended MR classification**：**MR A**。
+### `BUG-01` `[Confirmed Bug | Critical]`：`!529` `ActsGeometryConfig.py` 缺 Flag 抛 `RuntimeError` + `AllConfigFlags.py` 缺陷
+
+- **源码定位**：基线 `!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py:19–23`、`master` (`43dc6000`) `Control/CalypsoConfiguration/python/AllConfigFlags.py:8–21`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py`、`ActsGeometryConfig.py`、`Control/CalypsoConfiguration/python/AllConfigFlags.py`。
+- **数学/物理与程序机制**：`!529` 仅在 `faser_reco.py` 临时 `addFlag("TrackingGeometry.ActsGeometryRotation", ...)`，却在 `ActsGeometryConfig.py:22` 对缺失该 flag 强制 `raise RuntimeError`；同时 `master` `AllConfigFlags.py` 使用已弃用 `six` 且 `_moduleExists("a.b")` 在父包缺失时抛 `ModuleNotFoundError`。导致所有绕过 `faser_reco.py` 的作业（`faser_ntuple_maker.py`、材料映射、几何导出）全部无法实例化 `ActsTrackingGeometrySvc`。
+- **影响坐标系**：**Both**（未旋转默认作业同样 100% 崩溃）。
+- **实证证据**：源码直读与 Phase F `B1` (`!529`) 实测 `faser_ntuple_maker.py` 100% 触发 `RuntimeError`；上游 `!533` Thread #7 曾因此中断 CI。
+- **最小修复**：在 `FaserActsGeometryConfigFlags.py` 正式注册 `TrackingGeometry.ActsGeometryRotation = False`，修复 `AllConfigFlags.py` 自动挂载并删除 `ActsGeometryConfig.py` 的 `RuntimeError`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsGeometryBoundary_test_ctest`、`Reconstruction_ProdRecoPilotTracksRotated_ctest`、`NtupleDumper_NtupleFrameRoundtrip_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-03` `[Confirmed Bug | Medium]`：`FaserActsTrackingGeometryTool::getGeometryContext` 对无效 `ReadCondHandle` 继续解引用
+### `BUG-02` `[Confirmed Bug | Med-High]`：`!529` `FASERMagneticFieldWrapper` 对自由矢量 `B` 误用仿射 `*` 及空/非有限防护缺失
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx:49–53`；`92edaf0d` 已修复。
-2. **Underlying issue**：`if (!rch.isValid()) { ATH_MSG_ERROR(...); } return **rch;` 在报错后未返回/抛异常，直接解引用无效条件句柄。
-3. **Mathematical / physical explanation**：C++ 空指针解引用未定义行为（UB / SIGSEGV）。
-4. **Trigger conditions**：条件库 IOV 缺失或 `AlignmentCondAlg` 未挂载时调用 `getGeometryContext(ctx)`。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：配置/条件异常时发生难以排查的段错误而非清晰报错。
-8. **Existing numerical evidence**：源码逐行核实（未测量生产频率）。
-9. **Reproducible test**：在不配置 `AlignmentCondAlg` 的单测中调用 `getGeometryContext(ctx)`，断言抛出 `std::runtime_error`。
-10. **Minimal proposed fix**：在 `if (!rch.isValid())` 内补 `throw std::runtime_error(...)`。
-11. **Recommended MR classification**：**MR A**。
+- **源码定位**：基线 `!529` (`da076044`) `FASERMagneticFieldWrapper.h:69,96,98`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h`。
+- **数学/物理机制**：磁场 $\mathbf{B}$ 是自由矢量，在刚体变换 $T = (R, \tau)$ 下按 $\mathbf{B}_A = R\mathbf{B}_F = T.\mathrm{linear}()\,\mathbf{B}_F$ 变换（而非仿射 $R\mathbf{B}_F + \tau$）；原代码对 `B` 误用 `m_geomodelToActsTransform * geomodelBFieldVector`、存在双赋值笔误 `actsBField = actsBField *= m_bFieldUnit`，且 `getField`/`getFieldGradient` 未校验 `m_faserField == nullptr` 与 `position.allFinite()` / `bfield.allFinite()`。
+- **影响坐标系**：**Both**（空指针/`NaN` 影响双帧；仿射平移影响带平移的旋转）。
+- **实证证据**：源码代数核查；**MR A** (`a44e6faa`) `FaserActsFrameTransforms_test.cxx:144–198` 使用合成**各向异性线性 `FaserFieldMap`**（三轴不等 $(B_x, B_y, B_z)$ 与非对称非零 $3\times 3$ 梯度张量 $G_F$）实测闭合 $R\mathbf{B}_F$、$R G_F R^\top$ 及 `NaN` 拒绝。
+- **最小修复**：改用 `.linear() * geomodelBFieldVector`，删除重复赋值，补齐 null 与 `allFinite()` 校验。
+- **验证 CTest**：`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`（PASS）。
+- **目标 MR**：**MR A** (`a44e6faa`)。
+
+---
+
+### `BUG-03` `[Confirmed Bug | Medium]`：`FaserActsTrackingGeometryTool::getGeometryContext` 无效 `ReadCondHandle` 继续解引用 UB
+
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `FaserActsTrackingGeometryTool.cxx:49–53`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx`。
+- **数学/物理与程序机制**：`if (!rch.isValid()) { ATH_MSG_ERROR(...); } return **rch;` 在报错后未返回/抛异常，直接解引用无效条件句柄导致 `SIGSEGV`。
+- **影响坐标系**：**Both**。
+- **实证证据**：源码逐行核实。
+- **最小修复**：在 `if (!rch.isValid())` 分支抛出 `std::runtime_error`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsGeometryBoundary_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
 ### `BUG-04` `[Confirmed Bug | High]`：`FaserActsExtrapolationTool` `loopProtection` 帧依赖 + `Constant` 磁场缺 `* 1_T` 单位与旋转
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx:99–108, 143, 215, 265, 333`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) `loopProtection = (Acts::VectorHelpers::perp(p) < m_ptLoopers * 1_MeV)` 在未旋转系判 $\sqrt{p_{x,F}^2 + p_{y,F}^2}$，在旋转系判 $\sqrt{p_{z,F}^2 + p_{y,F}^2} \approx p_{\text{total}}$；(b) `FieldMode == "Constant"` 未乘 `Acts::UnitConstants::T`（把 `0.55 T` 放大 `3,336×` 成 `1,834 T`）、未旋转常量场向量、且无条件初始化 `m_fieldCondObjInputKey`。
-3. **Mathematical / physical explanation**：粒子回旋半径 $R = p_{\perp B}/(|q|B)$ 由垂直于局部磁场的动量 $p_{\perp B} = \|\mathbf{p} \times \hat{\mathbf{b}}\|$ 决定；ACTS 内部磁场单位为 $\text{GeV}/(e\cdot\text{mm})$，$1\text{ T} = 2.99792458\times 10^{-4}$ 内部单位。
-4. **Trigger conditions**：(a) 所有前后帧外推对比（前向高能径迹在未旋转系几乎恒触发 `loopProtection=true`，旋转系恒 `false`）；(b) 所有 `FieldMode="Constant"` 作业。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**（破坏旋转/未旋转外推等价性，且 `Constant` 场在两帧单位均错）。
-7. **Expected physics consequences**：低动量外推步长上限与中断条件在两坐标系不对称；常量场测试完全错误。
-8. **Existing numerical evidence**：`92edaf0d` `FaserActsServices_test.py::test_constant_field_without_conditions_both_frames` 实测闭合。
-9. **Reproducible test**：常量场 `{0.55, 0, 0}` T 下分别在 rotated/unrotated 外推 `10 GeV` 径迹，验证弯曲位移相等且符合解析公式。
-10. **Minimal proposed fix**：改用帧不变 `momActive.cross(bHatActive).norm()` 计算 `shouldEnableLoopProtection`；常量场乘 `Acts::UnitConstants::T` 并左乘 `gctx.transformation().linear()`，按 `!m_useConstantField` 条件初始化 `m_fieldCondObjInputKey`。
-11. **Recommended MR classification**：**MR A**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `FaserActsExtrapolationTool.cxx:99–108,143,215,265,333`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationTool.cxx:131,192,236,294,313`（`shouldEnableLoopProtection`）。
+- **数学/物理机制**：(a) `master` 用 `Acts::VectorHelpers::perp(p) < m_ptLoopers * 1_MeV` 判回旋保护，未旋转系判 $\sqrt{p_{x,F}^2 + p_{y,F}^2}$（前向高能径迹常触发），旋转系判 $\sqrt{p_{z,F}^2 + p_{y,F}^2} \approx p_{\text{total}}$（永不触发），而物理回旋半径 $R = p_{\perp B}/(|q|B)$ 取决于垂直于局部磁场的动量 $\|\mathbf{p} \times \hat{\mathbf{b}}\|$；(b) `FieldMode == "Constant"` 漏乘 `Acts::UnitConstants::T`（`0.55 T` 被放大 `3,336×` 成 `1,834 T`）、未左乘旋转矩阵且无条件初始化条件库 handle。
+- **影响坐标系**：**Both**（破坏旋转/未旋转对称性，且 `Constant` 场双帧全错）。
+- **实证证据**：`forensics_b4_off_drift.md` 证实对 `p >= 10 GeV` 径迹回旋路径 $2\pi p/B \ge 360\text{ m} \gg 2.5\text{ m}$，对 P1/P2/P3 主物理无影响，同时 OFF 模式下须保持与 `master` 一致（`!isRotated` 保真或显式记录）。
+- **最小修复**：`shouldEnableLoopProtection` 采用帧不变 `momActive.cross(bHatActive).norm()`（并在 `!isRotated` 时对齐 `master`）；常量场乘 `Acts::UnitConstants::T` 并左乘 `gctx.transformation().linear()`，按 `!m_useConstantField` 条件初始化 `m_fieldCondObjInputKey`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`、`NtupleDumper_NtupleFrameRoundtrip_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-05` `[Confirmed Bug | Medium]`：`FaserActsExtrapolationAlg` 在旋转系仍沿活动 `+z` 侧向发射粒子 *(92edaf0d 仍残留！)*
+### `BUG-05` `[Confirmed Bug | Medium]`：`FaserActsExtrapolationAlg` 旋转系侧向发射、退化 `PerigeeSurface` 与硬编码原点
 
-1. **Exact source-code location**：`Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx:101–134`（`master 43dc6000`、`!529 da076044`、**`92edaf0d` 均未改**）。
-2. **Underlying issue**：随机测试粒子与材料径迹生成算法构造 `momentum(pt*cos(phi), pt*sin(phi), pt*sinh(eta))` 与 z 轴 `PerigeeSurface(0,0,0)`，未依据 `gctx.transformation()` 变换至旋转束流轴 $+x_A$。
-3. **Mathematical / physical explanation**：旋转系中 $+z_A = -x_F$ 垂直于束流方向，粒子直接侧向穿出探测器磁铁壁而非沿束流穿过 Station 1–3。
-4. **Trigger conditions**：开启 `--rotateACTS` 运行 `FaserActsExtrapolationAlg`（外推测试或 `m_writeMaterialTracks` 扫描）。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（Round 3 Medium #7）。
-6. **Affects rotated / unrotated / both?**：Rotated only。
-7. **Expected physics consequences**：不影响常规 `faser_reco`，但完全破坏旋转系下的步长/材料径迹诊断工具。
-8. **Existing numerical evidence**：源码 L101–134 直接实证（未测量材料径迹差值，因粒子直接偏离接受度）。
-9. **Reproducible test**：开启 `--rotateACTS` 运行 `FaserActsExtrapolationAlg.py`，校验粒子穿过 3 站硅层且步长范围与未旋转系一致。
-10. **Minimal proposed fix**：用 `const auto trafo = gctx.transformation();` 旋转初动量、起始面及 `RecordedMaterialTrack` 方向（~12 行）。
-11. **Recommended MR classification**：**MR A**。
+- **源码定位**：基线 `master` (`43dc6000`) / `!529` / `92edaf0d` `FaserActsExtrapolationAlg.cxx:101–138`（在旧版 `!523` 仍残留，自审 `E-4` 进一步发现退化 `PerigeeSurface` 与原点丢失）；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/src/FaserActsExtrapolationAlg.cxx`。
+- **数学/物理机制**：(a) 原代码在旋转系仍沿活动 $+z_A$（物理 $-x_F$）构造测试粒子，直接侧向穿出磁铁壁；(b) 将横向 `(x0, y0)` 传入束流轴 `PerigeeSurface`，在 $\theta_F \to 0$ 处奇异退化；(c) 输出 `RecordedMaterialTrack` 硬编码原点 `(0,0,0)` 丢弃 `(x0, y0)`。
+- **影响坐标系**：**ON**（侧向发射）/ **Both**（退化 `PerigeeSurface` 与原点丢弃）。
+- **实证证据**：`selfaudit_mra_mrc.md` `E-4` 源码直读确证。
+- **最小修复**：使用 `gctx.transformation()` 变换初动量与真实起始点，并以平面起始面替代退化 `PerigeeSurface`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsGeometryBoundaryRotated_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-## §6.2 径迹参数化与协方差（Track Parameterization & Covariance）
+### `BUG-06` `[Confirmed Bug | Critical]`：`!529` `CKF2Config.py` 旋转系保留极区 `covPhi = 0.1089`（16 mm 双径迹深坑）
 
-### §6.2.0 种子与协方差改动的五类严格分类总表（Taxonomy）
-
-分类定义：**(a)** 真正数学修正 | **(b)** 必要坐标系转换 | **(c)** 数值稳定性改进 | **(d)** 重建调优选择 | **(e)** 特定分析优化。
-
-| 项 | 改动内容 | 分类 | 旋转系移除后果 | 未旋转系移除/误用后果 | 目标 MR |
-| --- | --- | :---: | --- | --- | :-: |
-| 旋转 `covPhi = covTheta` (`8.41e-6`, $\sigma_\phi=2.9\text{e-}4$) | 消除未旋转 $1/\sin\theta_F \approx 114$ 极点放大 | **(b)** 纯坐标去奇异（0 调参） | 触发 `-21.9/-27.2 pp` 16mm 深坑（`BUG-06`） | 极区误用将致追踪塌陷（仅旋转系启用） | **MR A** |
-| 进一步收紧 `sigma_phi = 1.0e-4` (`1.0e-6`) | 匹配硅条 `2.9×` 弯曲面各向异性 | **(d)** 重建调优选择 | 损失仅 `0.02–0.18 pp`；**无 `UseLocalTangent` 时反伤低动量（`NUM-02`）** | 不可用于未旋转 | **MR D**（与切线角成对） |
-| `FixSeedLocCovariance` (`(0.0361, 81.0) mm²`) | 修正 `covLoc0/covLoc1` 写反 | **(a)** 真正数学修正 | 串扰 `6.30% → 23.52%`，overlay 跌 `-3.1~-4.4 pp` | 同属写反笔误（`BUG-07`） | **MR B1** |
-| `KalmanFitterTool` 单次整矩阵 `cov *= 10` + 6×6 输运 | 消除双重仅对角 `10×` 膨胀与移面未输运 | **(a) + (c)** | 温和协方差畸变与 refit fallback | `10–40 GeV` `4ST>3ST` 倒挂、`≥1 TeV` mis-ID 增 `7.64×`（`BUG-08`） | **MR B1** |
-| Option A `CurvilinearCovarianceTransforms`（含 $J_{\text{loc}}^T$） | 物理 `Trk::Track` $\leftrightarrow$ 活动 ACTS 5×5 协方差 | **(b) + (a)** | 破坏 11+ 下游消费者与 refit 参考面（`BUG-12, 24`） | 未旋转退化为精确 $I_5$（0 漂移，`LAT-03`） | **MR A** |
-| `SeedBFieldTesla = 0.473662 T` & `UseLocalTangent` | Halbach 有效场 + 解析圆切线角 | **(a)/(d)** 算法调优 | 低动量 charge-ID 降 `1.01–2.08%`（仅紧 `covPhi=1e-6` 下显著）；`B_eff` 对最终动量仅 `-0.0335%` | 同左（`covPhi=0.1089` 下影响微弱） | **MR D** |
-| `initialVarianceInflation[4] = 1000` | 保持 `master` 默认（拒历史 `100,000`） | **(c) + (d)** | 改 `100,000` 会致 S1L2/S2L0 `36%` 左尾发散 | 已是 `1000` | **MR A**（0 diff） |
+- **源码定位**：基线 `!529` (`da076044`) `CKF2Config.py:48,57`、`TI12CKF2Config.py:44,53`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsKalmanFilter/python/{CKF2Config.py, TI12CKF2Config.py}`（`CKF2Alignment.py` 同步添加 `if flags.TrackingGeometry.ActsGeometryRotation: raise ValueError(...)` 拦截）。
+- **数学/物理机制**：未旋转系 $\theta_F \sim 8.8\text{ mrad}$ 时 $\delta\phi_F = \delta\alpha_\perp / \sin\theta_F$ 放大约 `114×`，因此需 `sigma_phi = 3.3e-2 rad`（膨胀 `100×` 后 `covPhi = 0.1089 rad²`, $\sigma_{\phi,\text{eff}} = 330\text{ mrad}$）。旋转至赤道（$\theta_A \approx \pi/2, \sin\theta_A \approx 1$）后该放大因子消失，保留 `0.1089 rad²` 使弯曲面角先验比实测 `IQR68 = 29.2 µrad` 宽 **`1,132×`**（方差放大 $1.28\times 10^6$ 倍），外推到 St.1 Plane 0 时竖直搜索窗张开至 `±13–16 mm`，Kalman 增益将 `16 mm` 邻近径迹 hit 踢偏 $|\Delta\phi| \ge \pi/2$ 导致径迹翻折中止。注：`!529` 在 `CKF2Config.py` 设定的 `writeMeasurements = True` 仍被继承，但在默认 `noDiagnostics = True` 下为惰性，对标准重建零运行时影响。
+- **影响坐标系**：**ON**（`covPhi = 0.1089` 仅影响旋转模式）。
+- **实证证据**：Stage 08/09（6.35M overlay）证实 `!529` 在 $|\Delta Y_0| \approx 15.25/15.75\text{ mm}$ 制造 **`-20.86 ± 0.30 pp` (Data) / `-27.22 ± 0.33 pp` (MC)** 深坑；改为零调优各向同性 `sigma_phi = sigma_theta = 2.9e-4`（膨胀 `100×` 后 `covPhi = 8.41e-6 rad²`）即消除 99% 深坑（`69.652% → 94.304%`, `+24.65 pp`）。
+- **最小修复**：1 行无魔法常数：`sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2`（同步 `CKF2Config.py` 与 `TI12CKF2Config.py`），并在 `CKF2Alignment.py` 加 `ValueError` 旋转拦截。
+- **验证 CTest**：`Reconstruction_ProdRecoPilotTracksRotated_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-06` `[Confirmed Bug | Critical]`：`!529` `CKF2Config.py` 在旋转系保留极区 `covPhi = 0.1089` 并硬编码 `writeMeasurements = True`
+### `BUG-07` `[Confirmed Bug | Blocker]`：OFF 模式后向/P3/POCA 漂移与 `10,000×` 跨版本 xAOD POCA 崩塌（Option II 根因与修复）+ `!529` 旋转持久化 / `ndof` 下溢 / 堆泄漏
 
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py:48, 57, 87` 与 `TI12CKF2Config.py:44, 53`。
-2. **Underlying issue**：开启 `--rotateACTS` 后仍保留未旋转极区 `sigma_phi = 3.3e-2 rad`（`covPhi = 0.1089 rad²`, $\sigma_{\phi,\text{eff}} = 330\text{ mrad}$），并意外硬编码 `trajectory_summary_writer_tool.writeMeasurements = True`。
-3. **Mathematical / physical explanation**：未旋转系 $\theta_F \sim 8.8\text{ mrad}$ 时 $\delta\phi_F = \delta\alpha_\perp / \sin\theta_F$ 放大约 $114\times$；旋转到赤道（$\theta_A \approx \pi/2, \sin\theta_A \approx 1$）后该放大因子消失。保留 `0.1089` 使弯曲面角先验比实测 `IQR68 = 29.2 μrad` 宽 **`1,132×`**（方差放大 $1.28\times 10^6$ 倍）。外推 $L \approx 10\text{ mm}$ 到 St.1 Plane 0 时竖直搜索窗张开至 $\pm 13\text{--}16\text{ mm}$，且 Kalman 增益 $K_\phi \approx 0.10\text{ rad/mm}$ 把相距 `16 mm` 邻近径迹的 hit 踢偏 $|\Delta\phi| \ge \pi/2$ 导致径迹反向翻折中止（`lt=2 → lt=0`）。
-4. **Trigger conditions**：在 `!529` 下启用 `--rotateACTS` 进行重建（双径迹与高多重度事件灾难性触发）。
-5. **Exists in `master` / `!529`?**：`master` N/A（未旋转）；**`!529` YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：`covPhi = 0.1089` 影响 **Rotated**；`writeMeasurements = True` 影响 **Both**。
-7. **Expected physics consequences**：近距双径迹效率塌陷超 20 pp，`ckf_lost` 与 `lt0` 激增 40–100 倍。
-8. **Existing numerical evidence**：Stage 08/09（6.35M overlay）：`covPhi = 0.1089` 在 $|\Delta Y_0| \approx 15.25/15.75\text{ mm}$ 制造 **`-20.86 ± 0.30 pp` (Data) / `-27.22 ± 0.33 pp` (MC)** 深坑；改零调优各向同性 `covPhi = 8.41e-6`（`pt5_sym29`, 470k 对角配对）立刻消除 99% 深坑（`69.652% → 94.304%`, `+24.65 pp`，且全域胜 `Baseline-Jul8`）；进一步收紧至 `1.0e-6`（`pt3_aniso10`, 6.34M 全量）达 `94.462%`（25/25 格全胜 `Jul8`）。
-9. **Reproducible test**：Stage 08/09 4 分片对角 overlay（`PosBin0_NegBin0` 等，`~60k` 事例）+ `test_config_flags_and_priors.py`。
-10. **Minimal proposed fix**：MR A 仅 1 行无魔法常数：`sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2`（同步改 `TI12CKF2Config.py`），并删除 `!529` `writeMeasurements = True` 硬编码。
-11. **Recommended MR classification**：**MR A（必选）**。
-
----
-
-### `BUG-07` `[Confirmed Bug | High]`：`CKF2Config.py` / `TI12CKF2Config.py` 将 `covLoc0` 与 `covLoc1` 对应标准差写反
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `CKF2Config.py:55–56` 与 `TI12CKF2Config.py:51–52`；`92edaf0d` 通过 `FixSeedLocCovariance`（`tuned` 默认 `True`，`legacy` 默认 `False`）可选修复。
-2. **Underlying issue**：代码将 `sigma_loc1 = 0.9 mm`（粗糙轴）赋给 `covLoc0`（得 `81.0 mm²`），将 `sigma_loc0 = 0.019 mm`（精细轴）赋给 `covLoc1`（得 `0.0361 mm²`）。
-3. **Mathematical / physical explanation**：`makeTargetPlaneSurface` 在**未旋转与旋转两坐标系**中均定义目标平面 $\hat{u}_0 = +\hat{y}_F$（精细 19 µm 弯曲轴）、$\hat{u}_1 = +\hat{x}_F$（粗糙 0.9 mm 立体角轴）。写反导致弯曲精细轴给了 9 mm 搜索窗，而粗糙轴被压死到 0.19 mm。
-4. **Trigger conditions**：所有 `CKF2Cfg` / `TI12CKF2Cfg` 重建（两坐标系均受影响）。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` `tuned` 修复、`legacy` 保留兼容。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：显著抬高双径迹种子交叉串扰，在大 $|x|$ 与小 $|\Delta Y_0|$ 处拉低效率。
-8. **Existing numerical evidence**：Stage 04-latest `110051` 实测修复后优质 seed 跨径迹串扰从 **`23.52%` 降至 `6.30%`**；Stage 08 Tier-2（908,731 事件）证实保留颠倒 `covLoc0/1` 的 `7fd40df8` 全域效率落后 `Baseline-Jul8` **`-3.13 pp` (Data) / `-4.39 pp` (MC)**（`small_dY0` 跌 `-6.68 / -8.70 pp`）。
-9. **Reproducible test**：检查 `CircleFitTrackSeedTool` 目标面 `loc0` 单位矢量为 `(0, 1, 0)`（`+y_F`）且 `covLoc0 < covLoc1`。
-10. **Minimal proposed fix**：2 行更正 `covLoc0 = inflation[0] * sigma_loc0**2`、`covLoc1 = inflation[1] * sigma_loc1**2`（在 `CKF2Config.py` 与 `TI12CKF2Config.py`）。
-11. **Recommended MR classification**：**MR B1**（保持 MR A 未旋转 0 漂移；Phase F 以 `B3` vs `B5` 独立量化）。
+- **源码定位**：
+  - 基线缺陷：`master` (`43dc6000`) & `!529` (`da076044`) `CreateTrkTrackTool.cxx:66,99,113–130`、`KalmanFitterTool.cxx:213–243,419–474`、`PointOfClosestApproachSearchTool.cxx:183–209`；整改前初版 MR A 无条件在 `R = I` 执行 `actsBoundToGeoModelCurvilinearCovariance` / `geoModelCurvilinearToActsBoundCovariance`。
+  - 最终修复：**MR A** (`a44e6faa`) `Tracking/Acts/ActsInterop/ActsInterop/CurvilinearCovarianceTransforms.h:95–210`（`localPreservingActsToGeoModelCovariance`、`localPreservingGeoModelToActsCovariance` 及 `R == I` 精确恒等短路）、`Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx:111,128–198`、`Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx:515`。
+- **精确数学/物理根因（`forensics_b4_off_drift.md` 实证闭环）**：
+  1. **为何 `!529` 破坏下游**：`!529` 直接把旋转系 $(z_F, y_F, -x_F)$ 持久化入 `Trk::Track`，破坏 11+ 下游消费者（`NeutrinoSearchAlg` 等），且 `KalmanFitterTool::fit` 读 `position().x() - 10` 并在 `getUnbiasedResidualImpl` 漏旋转。
+  2. **为何旧 MR A 在 OFF 模式 (`R = I`) 引发三类漂移及 `10,000×` 跨版本 xAOD POCA 崩塌**：
+     - **核心几何不变性**：在 ACTS 几何旋转下，任意传感器/目标平面满足 $T_S^{\text{active}} = R \cdot T_S^{\text{GeoModel}}$，因此表面局域坐标 $(\text{loc}_0, \text{loc}_1)$ 本身在 `OFF` 与 `ON` 间**严格旋转不变**，只有球坐标角 $(\phi, \theta)$ 需要 $2\times 2$ 视差旋转 $J_{\text{ang}}$。
+     - 旧 MR A 在 `R = I` 时仍无条件经由 Athena `CurvilinearUVT`（`u_F = -y_F, v_F = +x_F`）旋转左上 $2\times 2$ 局域块并重新计算 `phi/theta`，同时触发三类灾难性漂移：
+       - **(a) 后向径迹（`4,562/4,590` 3-st、`3,205/3,214` 4-st、`5 lost / 4 gained`、`19 + 5` 电荷翻转）**：`CreateTrkTrackTool` 将后向 `fittedParams` 放在 `back()`，`front()` 是带 $\alpha = \pm 20\text{ mrad}$ 立体角、各向异性达 `600×`（$\sigma_0 \approx 0.015\text{ mm}$ vs $\sigma_1 \approx 0.39\text{ mm}$）的硅晶圆态。旧 MR A 施加 $R(\pm 20\text{ mrad})$ 使 Hit 1 `err_LOC0_prt` 立即跳变 `-10.1%`（`100047` e39: `0.186876 → 0.167957 mm`，最终 `q=-1, p0=85.432 GeV → q=+1, p0=98.399 GeV`）。
+       - **(b) P3 暗光子前向离群（`29/11,941` 径迹，最大 `|dp/p|=11.919%`, `|dx|=0.407 mm`, `|dy|=0.136 mm`）**：现场回放证明 `110051_f02` e573 与 `110051_f01` e56 均有 `hasFittedParams == True`（证伪了缺 `fittedParams` 的旧猜测）；但 `CurvilinearCovarianceTransforms` 在 `R=I` 仍执行两次 $5\times 5$ 乘法与 `eTheta.dot(ePhi)/sinTheta`（在 $\theta = 5.14\times 10^{-5}\text{ rad}$ 产生 $J_{\text{ang}}(0,1) = 5.79\times 10^{-13}$），在未旋转极点奇异性（`err_PHI_prt = 56,262 rad`, $\kappa(C) > 10^{17}$）下把 $10^{-15}$ 舍入扰动放大 $10^{12}\text{–}10^{14}$ 倍，触发第 3 次 RTS smoother 非正定回退（`p0: 94.162 → 82.939 GeV`）。
+       - **(c) POCA 全量漂移（`5,676/5,676 = 100%` 共同顶点，`645` 个 `z` 跳 `25–850 mm`，`41 lost / 19 gained`）与 `10,000×` 历史 `master` xAOD 跨读崩塌**：`master` xAOD 存原始晶圆协方差（`loc0 ≈ +y_F`），旧 MR A 改存 Athena `CurvilinearUVT`（`loc0 ≈ -y_F`），翻转 `loc0` 符号。2×2 实测（`110038_f00` e1，径迹相同至 $10^{-12}$）：`B0→B0` 得 `z=-75 mm, chi2=55.866`，`旧MRA→旧MRA` 得 `z=-25 mm, chi2=41.919`，而**跨版本 `B0→旧MRA` 得 `z=+200 mm, chi2=0.005564`、`旧MRA→B0` 得 `z=+200 mm, chi2=0.004121`（`10,000×` $\chi^2$ 崩塌！）**。
+  3. **附带安全/内存缺陷（同文件一并闭环）**：`CreateTrkTrackTool.cxx:111` 原 `track.nMeasurements() - 5` 在 `<5` hit 径迹发生无符号下溢（`numberDoF = -2147483648` 绕过 `chi2/ndof < 25`）；L66 每态 `new Trk::FitQualityOnSurface` 永久堆泄漏。
+- **影响坐标系**：**Both**（OFF 零漂移 + ON 精确旋转等价 + 新旧 xAOD 100% 互通）。
+- **最小修复（Option II）**：
+  1. 在 `CurvilinearCovarianceTransforms.h` 引入 `localPreservingActsToGeoModelCovariance` / `localPreservingGeoModelToActsCovariance`：保持表面局域 $2\times 2$ 块恒等（利用 $T_S^{\text{active}} = R \cdot T_S^{\text{GeoModel}}$ 严格不变性），仅对 $(\phi,\theta)$ 施加精确 $2\times 2$ 视差旋转 $J_{\text{ang}}$（并在 `R.isApprox(I)` 时直接返回精确 $I_2$）。
+  2. 在 `CreateTrkTrackTool.cxx:128–138` 与 `KalmanFitterTool.cxx` 对 `!isRotated` 执行精确零舍入直通（bit-exact passthrough），既保证 OFF 模式相对 `master` **0.0 逐位一致**，又保证历史 `master` xAOD 与旋转版 xAOD 跨帧读回 **100% 兼容**。
+  3. `CreateTrkTrackTool.cxx:111` 改为 `std::max(0, static_cast<int>(track.nMeasurements()) - 5)`，并将 `FitQualityOnSurface` 改为栈对象。
+- **验证 CTest**：`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`（`localPreserving` `R=I` 逐位精确 + SPD + 极点往返）、`NtupleDumper_NtupleFrameRoundtripPOCA_test_ctest`、`NtupleDumper_NtupleFrameRoundtrip_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-08` `[Confirmed Bug | Critical]`：`KalmanFitterTool` 双重 `10×` 仅对角协方差膨胀 + 未输运 `-10 mm` 参考面与缺 IFT 边界钳位
+### `BUG-08` `[Confirmed Bug | Critical]`：`PointOfClosestApproachSearchTool` 旋转损坏、MT 竞态、堆越界与 SPD 检验缺陷
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx`（`getParametersFromTrack` 与 `fit()`）；`92edaf0d` 修复于 `KalmanFitterTool.cxx` & `FaserActsTrackTransport.h`。
-2. **Underlying issue**：(a) `getParametersFromTrack` 仅将协方差对角元乘 `SeedCovarianceScale=10`，随后 `fit()` 再将整矩阵乘 `10`（净结果：对角 `100×`、非对角 `10×`）；(b) `fit()` 将参考面沿束流偏移 `-10 mm` 却未将参数与协方差输运至新平面，且对 4-station IFT（$z_F \approx -1860\text{ mm}$）无受限几何边界钳位。
-3. **Mathematical / physical explanation**：仅乘对角元将非对角相关系数压缩 $10\times$（$\rho'_{ij} = \rho_{ij}/10$），彻底撕裂未旋转极区强相关的 $(\phi_F, \theta_F)$ 误差椭圆主轴；移面不输运违背 $C' = J C J^\top$ 线性误差传播，且 IFT `-10 mm` 可能越出 `Station_0` 体积包络触发 refit 失败回退。
-4. **Trigger conditions**：所有走 `Trk::Track` 入口的 `KalmanFitterTool::fit()`（未旋转 4-station 与高/低动量极端区间最剧烈）。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**（未旋转极区强相关处灾难性放大）。
-7. **Expected physics consequences**：未旋转 `4ST` 动量分辨率反常劣于 `3ST`；高动量 TeV 电荷误判率暴增近 8 倍；IFT refit fallback。
-8. **Existing numerical evidence**：Stage 16 实证修复为单次整矩阵 `cov *= 10` 后：(i) `10–40 GeV` 未旋转 `4ST/3ST` 分辨率比由反转 **`1.094–1.235` 恢复至 `0.801–0.944`**；(ii) `mc24_muon` `s16_unrot_3st ≥ 1 TeV` 电荷误判率骤降 **`7.64×`**（`8.029% → 1.050%`）；(iii) `[50,100) GeV` `unrot_4st` 误判由 **`28/16,665` 降至 `0/17,805`**；(iv) 叠加 6×6 输运 + native `TrackProxy` `fit()` 后 V1 实现 **`0 / 37,469`** refit fallbacks。
-9. **Reproducible test**：`KalmanFitterCovarianceInflation_test`（`testWholeMatrixInflationAndLegacyCollapseContrast` 与 `testShiftedAndTiltedSurfaceTransportAndSingleC9Inflation`）。
-10. **Minimal proposed fix**：移除 `getParametersFromTrack` 的仅对角缩放，仅在 `fit()` 做单次整矩阵 `cov *= scale`；引入 `FaserActsTrackTransport.h` 6×6 混合输运 + 几何钳位 + `CKF2` native `TrackProxy` `fit()` 重载。
-11. **Recommended MR classification**：**MR B1**（高优独立修复）。
-
----
-
-### `BUG-09` `[Confirmed Bug | Medium]`：Python 与 C++ 未拦截负值 Seed 协方差覆写及非正 `std_cluster` *(92edaf0d 仍残留！)*
-
-1. **Exact source-code location**：`92edaf0d` `Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py:66–108`、`src/CircleFitTrackSeedTool.cxx:40–53`（`master` & `!529` 同样无校验）。
-2. **Underlying issue**：旋转模式下传入 `covPhi = -1`，或任意模式传入负 `covLoc0/1/Theta/QOverP/Time`、负 `initialVarianceInflation`、或 `std_cluster <= 0` 时，Python 配置与 C++ `initialize()` 均静默接受。
-3. **Mathematical / physical explanation**：协方差对角方差非正破坏正定性，使创新协方差 $S = V + H P H^\top$ 奇异或负定，导致 Kalman 增益发散或产生 `NaN`。
-4. **Trigger conditions**：用户或测试脚本配置非法负/零协方差或膨胀因子。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（仅检查未旋转 `covPhi < 1e-3`）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：静默生成损坏物理结果或 `NaN` 拟合态。
-8. **Existing numerical evidence**：源码直读确证（生产正常配置未触发）。
-9. **Reproducible test**：在 `test_config_flags_and_priors.py` 传入 `covPhi=-1`、`covLoc0=-1`、`std_cluster=0` 断言抛 `ValueError`；C++ 单测断言 `initialize()` 返回 `FAILURE`。
-10. **Minimal proposed fix**：在 `CircleFitTrackSeedTool::initialize()` 对全部 6 个 `m_cov*` 与 `m_std_cluster` 校验 `std::isfinite(v) && v > 0.0`（否则返回 `StatusCode::FAILURE`）。
-11. **Recommended MR classification**：**MR B2**（可同步加进 MR A 的最小校验）。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `PointOfClosestApproachSearchTool.cxx:33–48,99–113,184–207`；最终修复在 **MR A** (`a44e6faa`) `Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx:163,309`、`.h:38` 及 `ActsInterop/CurvilinearCovarianceTransforms.h`（`FaserActs::isPositiveDefinite2x2`）。
+- **数学/物理机制**：
+  1. `!529` 未适配旋转系目标面与方向，开启 `--rotateACTS` 后双径迹顶点完全损坏。
+  2. `master` 存在 4 个 `mutable` 成员引发 AthenaMT 竞态；L48 循环 `i < nSteps - 1` 在外推失败时发生**堆越界读**；L198–203 `cov(i,4) /= 1_MeV` 错缩第 5 维时间行/列；`int z` 截断步长。
+  3. **SPD 检验漏洞（`independent_review.md` §2.3 & `selfaudit_mra_mrc.md` `E-3`）**：旧版 MR A 仅检查 `covXX > 0 && covYY > 0`，漏检非正定矩阵 `[[1, 2], [2, 1]]`（特征值 `-1, +3`）；同时 `WeightedPoint` 历史 POCA 公式本身仅保留对角权重 `diag(1/covXX, 1/covYY)`，忽略非对角相关项 `covXY`。
+- **影响坐标系**：**Both**（旋转损坏影响 `ON`；MT/OOB/SPD 影响 `Both`）。
+- **实证证据**：`FaserActsFrameTransforms_test.cxx:371–375` 验证 `isPositiveDefinite2x2` 接受 `[[1,0.5],[0.5,1]]`、拒绝 `[[1,2],[2,1]]`、`[[1,1],[1,1]]`、负对角及 `NaN`；`NtupleFrameRoundtripPOCA_test` 在真实 2-track 事例上验证 OFF/ON 有效 POCA 顶点坐标、$\chi^2$ 与双径迹顶点动量闭合。
+- **最小修复**：改用局部变量消除 `mutable` 竞态；循环边界改为 `i + 1 < allVertexCandidates.size()`；统一走 `propagateToGeoModelZ` 与 Option II 局域协方差约定；引入 `FaserActs::isPositiveDefinite2x2(covXX, covYY, covXY)`（检查有限、`covXX > 0`、`covYY > 0`、`covXX*covYY - covXY^2 > 0`）；并在头文件 `.h:38` 与 MR 描述中**诚实声明**历史 POCA 拟合公式沿用对角加权近似（不宣称使用全 $2\times 2$ 相关权重）。
+- **验证 CTest**：`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`、`NtupleDumper_NtupleFrameRoundtripPOCA_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-## §6.3 寻迹、拟合、种子、平滑、诊断写出、合轨与多线程（Finding, Fitting, Seeding, Writers, Merging & MT）
+### `BUG-09` `[Confirmed Bug | Critical]`：`!529` `NtupleDumperAlg` `FASERNU-05` PixelPreshower `// TODO` 与硬编码导航方向
 
-### `BUG-10` `[Confirmed Bug | Critical]`：`!530` `TrackFitterFunction` `removeIFTClusters` 使用 `z < -2000` 导致 100% 漏排真实 IFT
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.cxx:11`；`92edaf0d` 修复于 `TrackFitterFunction.h:99–105`。
-2. **Underlying issue**：`!530` 将 `if (removeIFTClusters)` 判定从 `cluster->globalPosition().z() < -100` 改为 `cluster->globalPosition().z() < -2000`。
-3. **Mathematical / physical explanation**：`FASERNU-04` 真实 IFT 3 层硅传感器位于 $z_F \in [-1915, -1805]\text{ mm}$（中心 `-1860.15 mm`），严格满足 $z_F > -2000\text{ mm}$。故 `z < -2000` 对 **100% 真实 IFT clusters 恒为 `false`**。
-4. **Trigger conditions**：4-station 模式下调用 `KalmanFitterTool::getUnbiasedResidual(..., removeIFTClusters=true)` 或任意启用 `removeIFTClusters=true` 的拟合。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：4-station 无偏残差与对齐研究中无法排除 IFT 测量，完全破坏 IFT 无偏残差评估。
-8. **Existing numerical evidence**：`FASERNU-04` 几何实测 IFT $z_F = -1860.15\text{ mm}$；`KalmanFitterCovarianceInflation_test.cxx:839` 实测旧逻辑 0% 剔除、新逻辑 100% 剔除。
-9. **Reproducible test**：`KalmanFitterCovarianceInflation_test::testFourStationOutlierFinder()`。
-10. **Minimal proposed fix**：使用 `idHelper->station(cluster->identify()) == 0`（无 `idHelper` 时回退 `z < -100.0`）。
-11. **Recommended MR classification**：**MR B1**（最高优先级独立热修，针对刚合入的 `!530`）。
+- **源码定位**：基线 `!529` (`da076044`) `NtupleDumperAlg.cxx:2091–2156`；最终修复在 **MR A** (`a44e6faa`) `PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx`。
+- **数学/物理机制**：`!529` 将 2025/2026 `FASERNU-05` 的 `m_usePixelPreshower` 留作 `// TODO`，直接把 GeoModel 平面送入旋转外推器（差 $90^\circ$）；同时 `master`/`!529` 对 `VetoNu`、Preshower、`PixelLayer`、Calo 硬编码 `Backward`/`Forward`，违背符号不变量 $\operatorname{sgn}[((\mathbf{r}_p - \mathbf{r}_0)\cdot \mathbf{n})(\mathbf{p}\cdot \mathbf{n})]$，导致 4-station IFT 起点跨越目标面时外推失败。
+- **影响坐标系**：**Both**（PixelPS 影响 `ON`；硬编码方向影响 `Both`）。
+- **实证证据**：Stage 12 Run `020012`（10,836 匹配径迹）12 个 Pixel/Preshower 分支跨帧中位差 `|ΔY| = 1.39–5.00 µm`；4-st 外推成功率 `0% → 99.9986%`；`NtupleFrameRoundtrip_test` 与 `NtupleFrameRoundtripPOCA_test` 带真实材料图双向闭合。
+- **最小修复**：将全部 10 处平面外推与 2 处顶点动量外推替换为 `m_extrapolationTool->propagateToGeoModelPlane/Z(...)`（零旋转分支）。
+- **验证 CTest**：`NtupleDumper_NtupleFrameRoundtrip_test_ctest`、`NtupleDumper_NtupleFrameRoundtripPOCA_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-11` `[Confirmed Bug | High]`：`FaserActsOutlierFinder` 读取预更新恒为 `0` 的 `state.chi2()`，离群点剔除完全失效
+### `BUG-10` `[Confirmed Bug | Blocker]`：接口 vtable ABI 破坏、未适配编译包无旋转护栏与辅助卫生缺陷
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.cxx:25`；`92edaf0d` 修复于 `TrackFitterFunction.h:118–174`。
-2. **Underlying issue**：`return bool(state.chi2() > StateChiSquaredPerNumberDoFCut * state.calibratedSize());` 读取尚未被写入的 `state.chi2()`。
-3. **Mathematical / physical explanation**：在 ACTS v32.0.2 中，`OutlierFinder` 在 `GainMatrixUpdater` **之前**执行，`state.chi2()` 此时恒为 `0.0`。合法的预更新离群点检验量是创新马氏距离平方 $\chi^2_{\text{innov}} = r^\top (V + H P_{\text{pred}} H^\top)^{-1} r$（对 `eBoundPhi` 需做周期差 `radian_sym`）。
-4. **Trigger conditions**：所有经 `KalmanFitterTool` / `FaserActsKalmanFilterAlg` 拟合且含大偏差噪点/串扰 hit 的径迹。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：极端离群 hit（如 δ 电子或错误关联 cluster）永不被拒，拉偏拟合动量与 $\chi^2$。
-8. **Existing numerical evidence**：`KalmanFitterCovarianceInflation_test.cxx:1110` 在真实 ACTS `KalmanFitter` 注入 120σ 离群点：`master` 全部接受并破坏拟合，`92edaf0d` 正确剔除恢复无偏参数。
-9. **Reproducible test**：`KalmanFitterCovarianceInflation_test::testRealFitterRejects100SigmaOutlier()`。
-10. **Minimal proposed fix**：在 `FaserActsOutlierFinder::operator()` 内经 `Acts::visit_measurement` 计算 $r^\top (V + H P H^\top)^{-1} r$（含 `radian_sym` 与 `LDLT` 奇异性检查）。
-11. **Recommended MR classification**：**MR B1**。
-
----
-
-### `BUG-12` `[Confirmed Bug | Critical]`：`!529` `KalmanFitterTool` 坐标系契约矛盾（`position().x()-10`）与 `getUnbiasedResidualImpl` 漏旋转
-
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx`（`fit()` 与 `getUnbiasedResidualImpl()`）；`92edaf0d` 已修复。
-2. **Underlying issue**：`!529` 的 `fit()` 在 `geometryRotation==true` 时读 `inputTrack->trackParameters()->front()->position().x() - 10`（隐含假设 `Trk::Track` 在 ACTS 旋转系），与 Option A（物理 GeoModel `Trk::Track`）正面冲突；同时 `getUnbiasedResidualImpl()` 完全未旋转，仍构造法向 `{0,0,-1}` 的未旋转平面并在 `TSOS4Residual` 写未旋转坐标。
-3. **Mathematical / physical explanation**：当 `Trk::Track` 在物理 GeoModel 系时，`position().x()` 是横向坐标（$\pm 100\text{ mm}$）而非束流 $z_F$；在旋转几何中用法向 `{0,0,-1}` 构造参考面则与传感器平行于束流轴垂直错位 $90^\circ$。
-4. **Trigger conditions**：在 `!529` 下启用 `--rotateACTS` 运行 `KalmanFitterTool::fit()` 或 `getUnbiasedResidual()`。
-5. **Exists in `master` / `!529`?**：`master` N/A；**`!529` YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：Rotated only。
-7. **Expected physics consequences**：旋转模式下 refit 起始面错置与无偏残差完全错误。
-8. **Existing numerical evidence**：`KalmanFitterCovarianceInflation_test.cxx:392`（Option A 极点往返闭合）与 V1 `0 / 37,469` refit fallbacks。
-9. **Reproducible test**：Option A 极点往返单测 + 旋转模式下调用 `getUnbiasedResidual` 比对未旋转残差分布。
-10. **Minimal proposed fix**：统一贯彻 Option A：`fit()` 读物理 `frontPosFaser.z() - 10` 并经 `geoModelCurvilinearToActsBoundCovariance`（含 $J_{\text{loc}}^T$ 逆投影，见 `LAT-03`）与 `PlaneSurface(gctx, *unrotPlane, fgctx.transformation())` 无分支构造旋转面；`getUnbiasedResidualImpl` 同步采用相同无分支变换并逆转输出。
-11. **Recommended MR classification**：**MR A（必选）**。
+- **源码定位**：整改前初版 MR A `IFaserActsExtrapolationTool.h:50,82–109`、`IFaserActsTrackingGeometrySvc.h:25,47–50`、`FaserActsPatternRecognition/src/*.cxx`、`TrackFinders/src/*.cxx`、`CKF2Alignment.py:44`、`FaserActsAlignmentCondAlg.cxx:132`；最终修复在 **MR A** (`a44e6faa`)：
+  - `Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsExtrapolationTool.h:55,96,208`
+  - `Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h:25,50`
+  - `Tracking/Acts/FaserActsPatternRecognition/src/{Acts,Cluster,My,ThreeStation}TrackSeedTool.cxx`、`MultiTrackFinderTool.cxx`
+  - `Tracking/Acts/TrackFinders/src/{SegmentFitCluster,SegmentFit,TruthSeeded,Truth}TrackFinderTool.cxx`、`TruthBasedInitialParameterTool.{h,cxx}`
+  - `Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx`、`FaserActsKalmanFilter/python/CKF2Alignment.py`、`FaserActsGeometry/doc/geometry_rotation.md`
+- **程序/ABI 机制**：
+  1. 旧 MR A 在 `IFaserActsExtrapolationTool` 既有虚表槽 `[4]` 之前插入纯虚 `propagateToGeoModelPlane` 却保持 `DeclareInterfaceID(..., 1, 0)`，静默移位 `trackingGeometryTool()` 与 `getMagneticFieldContext()` 的虚表槽；`IFaserActsTrackingGeometrySvc` 新增纯虚 `geometryRotation()` 也未升版本号。
+  2. `package_filters.txt` 编译的 `FaserActsPatternRecognition` 与 `TrackFinders` 工具全部硬编码未旋转 `PlaneSurface({0,0,1})` / `PerigeeSurface`，缺乏 `geometryRotation` 守卫，开启 `--rotateACTS` 会静默产出错误径迹。
+  3. `CKF2Alignment.py` 与 `geometry_rotation.md` 声称支持旋转对齐，而 `RootAlignmentDerivativesWriterTool` 在旋转模式返回 `FATAL`；`FaserActsAlignmentCondAlg` `wch.record(std::move(gctx))` 混用 `gctx.release()` 在失败时泄漏；`!529` 在 `TruthBasedInitialParameterTool` 残留 6 行死 include。
+- **影响坐标系**：**Both**（ABI 兼容与泄漏影响 `Both`；未适配工具护栏影响 `ON`）。
+- **实证证据**：`independent_review.md` §3.2、`selfaudit_mra_mrc.md` `A-1`/`A-2`/`E-5`/`H-3` 完整调用方盘点确证。
+- **最小修复**：
+  1. `IFaserActsExtrapolationTool::propagateToGeoModelPlane` 与 `propagateToGeoModelZ` 改为**非虚 `inline` 门面方法**（仅调用公有虚函数 `trackingGeometryTool()` 与 `propagate(...)`），`DeclareInterfaceID(IFaserActsExtrapolationTool, 1, 0)` **零 vtable 变更、100% 二进制兼容**。
+  2. `IFaserActsTrackingGeometrySvc` 升级 `DeclareInterfaceID(IFaserActsTrackingGeometrySvc, 1, 1)`，在末尾槽追加带默认实现 `virtual bool geometryRotation() const { return false; }`。
+  3. 为 9 个未适配的已编译追踪工具补充 `initialize()` `ATH_MSG_FATAL` 旋转守卫；同步更新 `geometry_rotation.md` 与 `CKF2Alignment.py`；清理 `TruthBasedInitialParameterTool` 死 diff 及 `FaserActsAlignmentCondAlg` 智能指针所有权。
+- **验证 CTest**：`mra_v2` 全套 **12/12 CTest PASS**。
+- **目标 MR**：**MR A** (`a44e6faa`)。
 
 ---
 
-### `BUG-13` `[Confirmed Bug | High]`：`ActsInterop/Measurement.h` `MeasurementCalibratorAdapter` 悬垂引用 UB
+## §2 材料图与被动几何缺陷（`MR A` `a44e6faa`、`MR C1` `cf4cf105`、`MR C2` `f7b2d67e`）
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/ActsInterop/ActsInterop/Measurement.h:92`；调用点 `CKF2.cxx`、`KalmanFitterTool.cxx`、`FaserActsKalmanFilterAlg.cxx`。
-2. **Underlying issue**：`MeasurementCalibratorAdapter` 以 `const MeasurementCalibrator& m_calibrator;` 保存引用，3 处调用方均传入临时对象 `MeasurementCalibrator()`，临时对象在分号处析构导致整个 CKF/KF 循环持有悬垂引用。
-3. **Mathematical / physical explanation**：标准 C++ 对象生命周期 UB（use-after-scope）。
-4. **Trigger conditions**：所有调用 `CKF2`、`KalmanFitterTool` 或 `FaserActsKalmanFilterAlg` 的运行（ASan `-fsanitize-address-use-after-scope` 下 100% 立即报错）。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：高优化级别栈槽复用下可引发非确定性崩溃或标定损坏。
-8. **Existing numerical evidence**：Round 2 ASan/UBSan + `-fsanitize-address-use-after-scope` 实测验证；`KalmanFitterCovarianceInflation_test.cxx:1302`。
-9. **Reproducible test**：ASan 下运行 `KalmanFitterCovarianceInflation_test::testMeasurementCalibratorMultiSeedLifetime()`。
-10. **Minimal proposed fix**：1 行改为按值持有 `MeasurementCalibrator m_calibrator;`。
-11. **Recommended MR classification**：**MR A**（1 行安全修复，确保 MR A 独立通过 ASan）与 **MR B1** 同步。
+### `BUG-11` `[Confirmed Bug | Blocker]`：`!529` 旋转加载未旋转材料图 + `FASERNU-05` 9/12 缺材料 + `FASER-01` `-1200 mm` 错站碰撞 + `FASER-TB01` SIGSEGV
 
----
-
-### `BUG-14` `[Confirmed Bug | High]`：`CircleFitTrackSeedTool` MT 静态 Map `SIGSEGV` + 去重死循环 + `CircleFit` 共线 `NaN` 排序 UB + 稀疏索引错位
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.{h,cxx}`（`s_indexMap`, `s_spacePointMap`, `run`, `Seed::getY`）、`CircleFit.cxx`、`LinearFit.h`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) `static` 全局 map 在多线程并发写入时发生堆破坏/`SIGSEGV`；(b) 种子去重在 `size >= 10` 且覆盖位数 `<= 6` 时若未无条件 `pop_front()` 可陷入死循环；(c) 近直线高动量三点致单遍 Taubin `CircleFit` 产生 `NaN` 圆心/半径/`chi2`，以及 `getY()` 负根号 `NaN` 破坏 `std::list::sort` 严格弱序；(d) 屏蔽 cluster 引发稀疏索引错位。
-3. **Mathematical / physical explanation**：多线程竞态为确定性 UB；Taubin 圆拟合对 $R \to \infty$ 共线点存在 $0/0$ 奇异抵消；`NaN < x` 恒假违反排序严格弱序公理。
-4. **Trigger conditions**：(a) 任意多线程 AthenaMT 运行；(b) 多径迹高噪事件；(c) TeV+ 近直线径迹。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：AthenaMT 直接段错误崩溃；单线程偶发挂死；高动量径迹丢失或排序损坏。
-8. **Existing numerical evidence**：Stage 18 实测 `master dbe925de` 在 4 线程 AthenaMT 直接 **`SIGSEGV`**，`92edaf0d` `0 crash`；Stage 04-latest 实测 `110051` 存在 **750 条 `NaN`-chi2 seeds**。
-9. **Reproducible test**：`CircleFitTrackSeedFixes_test` 全部 6 项测试 + 4-thread AthenaMT 运行。
-10. **Minimal proposed fix**：移除 `static` 改为局部容器；`selectNonOverlappingSeeds` 无条件 `pop_front()`；`CircleFit` 2-pass 中心化 `Cov_xy` + 20 TeV 直线回退 + `isValid`/`seedRankLess` 排序守卫；密集索引注册。
-11. **Recommended MR classification**：**MR B2**。
+- **源码定位**：
+  - 基线缺陷：`master` (`43dc6000`) & `!529` (`da076044`) `FaserActsTrackingGeometrySvc.cxx:88–96`、`FaserActsLayerBuilder.cxx:129,259`；整改前初版 MR A `TransformingJsonMaterialDecorator.h:79–85` & `FaserActsTrackingGeometrySvc.cxx:143–149`。
+  - 最终修复：**MR A** (`a44e6faa`) `Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h:37,99–110`、`Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx:98–205`；**MR B0** (`5420395e`) `Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx:54–59,195`。
+- **数学/物理机制**：
+  1. **`!529` 未变换 `BinUtility`**：旋转系直接用未旋转 `material-maps-alma9.json` 查表，把束流坐标 $z_F \in [-2452, +2452]\text{ mm}$ 误作 `binX`（`±122.88 mm`），径迹全被钳位到边沿框架死材料；内存左乘 $T_A = T_{F\to A} T_F$ 严格满足 $T_A^{-1} p_A \equiv T_F^{-1} p_F$，零二进制文件无损闭合。
+  2. **`FASERNU-05` 9/12 硅面丢失（`master` 与旧 MR A 均有）**：PixelPreshower 插入使硅站 Volume ID 从 `{2,25,27,29}` 移至 `{2,26,28,30}`。严格按 GID 查找仅命中 Station 0（`3/12`），Stations 1–3 全为真空，而 8 个被动 `sen=1` 碰撞把旧计数推至 `3+8=11 >= 9`，静默吞掉告警。
+  3. **`FASER-01` 静默 `-1200 mm` 错站材料碰撞（`selfaudit_mra_mrc.md` `M-1`）**：3 站几何无 Station 0，硅站移至 `{23,25,27}`。按 GID 查找使 Station 1 (`vol=23`) 真空 (`0/3`)，**Station 2 (`vol=25`) 错套 Station 1 材料（`-1200 mm` 错位）**，**Station 3 (`vol=27`) 错套 Station 2 材料**，且 `6+9=15 >= 9` 零告警。
+  4. **`FASER-TB01` (`numStations=1`) 空指针 `SIGSEGV`（`M-3`）**：`FaserActsLayerBuilder` 循环 `iStation = 4 - nStations = 3` 查询不存在的 Station 3 硅片，空指针 `siDetElement == nullptr` 在 `SiDetectorElement::bounds()` 处触发 `0x20` 段错误。
+  5. **非 `.json` 路径静默跳过（`M-6`）**：旧 MR A 对不含 `.json` 的路径留 `matDeco = nullptr` 静默变真空。
+- **影响坐标系**：**Both**（`FASERNU-05` / `FASER-01` / `FASER-TB01` 影响双帧；`!529` 未旋转图影响 `ON`）。
+- **实证证据**：
+  - Stage 03/04：`!529` 未旋转图致 `110051` 左尾 `10.543% → 34.151%`；原生查表左乘闭合 `4.69e-13 mm`（相对动量差 `6.66e-16`）。
+  - 实时加载 `mra_v2` `libFaserActsGeometry.so` 验证（`/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/material_v2.csv`，`mra_v2` `66` 行实测，全表合计 `132` 行：每构建 `FASERNU-04` 24 + `FASERNU-05` 24 + `FASER-01` 18）：
+    - **`FASERNU-04`**：OFF `12/12`、ON `12/12`（测试点 `(17.23, -12.34)` `Station_1 lay=2 apr=1` 查表 `raw_X0 = lookup_X0 = 0.0261599 X0`，`Station_0 lay=6 apr=1` `17.9823 X0`，`bin=(34,54)` 双帧逐值一致）。
+    - **`FASERNU-05`**：OFF **`12/12`**、ON **`12/12`**（`vol={2,26,28,30}` 全部准确挂接，旧版仅 `3/12`）。
+    - **`FASER-01`**：OFF **`9/9`**、ON **`9/9`**（`vol={23,25,27}` 准确匹配各自站点，消除 `-1200 mm` 错站碰撞）。
+    - **`FASER-TB01`**：干净返回 `StatusCode::FAILURE`（0 `SIGSEGV`）。
+- **最小修复（Option 2B-Slim）**：
+  1. `TransformingJsonMaterialDecorator.h:37,99–110` 对直接 GID 命中强制施加 **`|z_map - z_srf| <= 5.0 mm` (`kMaxApproach1ZMatchMm`) 守卫**（彻底阻断 `FASER-01` `-1200 mm` 错站碰撞），并对 GID 漂移硅面提供**唯一居中 `approach==1` 未旋转 `z` 回退**（打清晰 `ATH_MSG_WARNING`）。
+  2. `FaserActsTrackingGeometrySvc.cxx:103,149–205` 拒绝非 `.json` / `.json.gz` 误配，并在几何构建后执行**强制逐站 `numStations * 3` 硅面材料审计**，任一硅面缺失即 `ATH_MSG_FATAL`。
+  3. `FaserActsLayerBuilder.cxx:54–59,195`（**MR B0**）无条件校验 `numStations ∈ {3, 4}` 及 `siDetElement != nullptr`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsGeometryMultiEpochMaterial_test_ctest`（覆盖 `FASERNU-04`、`FASERNU-05`、`FASER-01`、`FASER-TB01`）、`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`。
+- **目标 MR**：**MR A** (`a44e6faa`) + **MR B0** (`5420395e`，`FASER-TB01` guard)。
 
 ---
 
-### `BUG-15` `[Confirmed Bug | High]`：`CKF2` 忽略 `MinNumberMeasurements` 放行 3/4-hit 短径迹 + `NaN chi2` 排序未守卫 + 死 `m_fitter` *(92edaf0d 仍残留！)*
+### `BUG-12` `[Confirmed Bug | Blocker]`：`MR C1` 材料映射流水线损坏（ACTS `v32.0.2` 列主序 JSON、`TrackingGeometryTool` 未接线、离线程 `TTree::Fill` UB）
 
-1. **Exact source-code location**：`Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h:71`、`CKF2.cxx:84–86, 243, 304–308`（`master`、`!529`、**`92edaf0d` 全部存在**）。
-2. **Underlying issue**：(a) Gaudi 属性 `m_minNumberMeasurements`（默认 12）在 `CKF2.cxx` 中完全未被读取，L306 硬编码 `p.nMeasurements <= 12` 且仅过滤 `allTracks.front()` 之后的径迹，导致首条 3/4-hit 碎片无条件输出；(b) L243 `allTracks.sort` 未防护 `NaN` `chi2`；(c) L84–86 构造从未使用的 `m_fitter`。
-3. **Mathematical / physical explanation**：首条 `<5` hit 径迹穿透至 `CreateTrkTrackTool.cxx:140` 立即触发 `BUG-25` 无符号下溢；`NaN` 比较破坏链表排序 UB。
-4. **Trigger conditions**：事件中最佳候选测量数 `<5` 或用户调高 `MinNumberMeasurements` 期望过滤时；任意候选产出 `NaN` `chi2`。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（Round 3 审阅确认）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：配置参数形同虚设，短碎片穿透并诱发下游 `ndof` 溢出。
-8. **Existing numerical evidence**：源码逐行核实 `CKF2.h:71` & `CKF2.cxx:84–86, 243, 304–308`（生产高频路径未单独立项计数）。
-9. **Reproducible test**：构造仅含 4-hit 候选的模拟轨迹验证 `CKF2` 在选 `front()` 前过滤，及设 `MinNumberMeasurements=15` 验证生效。
-10. **Minimal proposed fix**：在选出 `front()` 之前先过滤 `p.nMeasurements < m_minNumberMeasurements`；L243 排序比较器加 `std::isfinite` 守卫；删除死成员与构造 `m_fitter`。
-11. **Recommended MR classification**：**MR B2**。
-
----
-
-### `BUG-16` `[Confirmed Bug | High]`：`RootTrajectoryStatesWriterTool` `rMax_fit[3]` 栈越界 + 双重 `new TTree` 泄漏 + `q/p` & `t` 单位错配
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx:51, 57, 378, 640`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) `std::array<double, 3> rMax_fit` 在循环 `ipar = 0..3`（`eUnbiased == 3`）时写 `rMax_fit[3]` 触发**确定性栈缓冲区溢出 UB**；(b) L51 与 L57 连续两次 `new TTree` 泄漏首个对象；(c) `res_eQOP`/`pull_eQOP` 用 `GeV^-1` 减 `MeV^-1`（差 $10^3$ 倍）；(d) `res_eT`/`pull_eT` 用 `c*t [mm]` 减 `t [ns]`（差 `299.79 mm/ns`）；(e) `eUnbiased` 对 $(H C_{\text{smt}} H^\top - V)$ 求逆无奇异性检查。
-3. **Mathematical / physical explanation**：栈越界破坏调用栈；量纲未统一使 `pull_eQOP` 与 `pull_eT` 彻底失真。
-4. **Trigger conditions**：任意启用 `RootTrajectoryStatesWriterTool`（`noDiagnostics = False`）的运行。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**（`!529` 仅改 `r`/`pT`，上述 5 项全留）；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：栈越界 UB 崩溃；所有 states 诊断残差与 pull 不可用。
-8. **Existing numerical evidence**：Stage 17/18 V5（`100047/48/100130/200006` 200 事例 × 4 态）证实修复后 `res_eQOP` 中位归零（`-2.8e-5` 至 `-1.1e-4 GeV^-1`）、`0` 无穷 pull；`RootTrajectoryStatesWriter_test` 全 6 项单测通过。
-9. **Reproducible test**：ASan 下运行旧代码即立刻报 `stack-buffer-overflow`；`RootTrajectoryStatesWriter_test`。
-10. **Minimal proposed fix**：**MR A 热修 2 行**（`rMax_fit` 改为 `std::array<double, eSize>` + 删 L57 重复 `new TTree`）；完整单位换算、周期 $\phi$ 与奇异性重构归 **MR B3**。
-11. **Recommended MR classification**：**MR A（2 行 OOB/泄漏热修）+ MR B3（完整单位重构）**。
+- **源码定位**：基线 `master` / `!529` / 旧版 MR C `FaserActsMaterialJsonWriterTool.{h,cxx}`、`ActsGeometryConfig.py:138–148`、`FaserActsMaterialMapping_jobOptions.py:19,37–42`、`FaserActsWriteTrackingGeometryConfig{,New}.py`、`FaserActsMaterialMapping.cxx:39–40,136–203`、`FaserActsMaterialTrackWriterSvc.cxx:57–68,145,213–405`；最终修复在 **MR C1** (`cf4cf105`)：
+  - `Tracking/Acts/FaserActsGeometry/FaserActsGeometry/MaterialMapJsonNormalization.h:14–75`
+  - `Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx:35–77`
+  - `Tracking/Acts/FaserActsGeometry/python/{ActsGeometryConfig.py, FaserActsMaterialMapping_jobOptions.py, FaserActsWriteTrackingGeometryConfig.py, FaserActsWriteTrackingGeometryConfigNew.py}`
+  - `Tracking/Acts/FaserActsGeometry/scripts/validate_or_rotate_material_map.py`
+  - `Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx:100,151–220`
+  - `Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialTrackWriterSvc.cxx:22–48,120,276–282`
+- **数学/物理与程序机制**：
+  1. **ACTS `v32.0.2` JSON 矩阵转置 & `"rotation": null` 缺陷**：`Acts::Transform3JsonConverter::toJson` 默认 `Options::transpose = true`（列主序写出），而 `fromJson` 按行主序读入，导致非对称旋转矩阵 $R \ne R^\top$（如 $R_y(+\pi/2)$）往返变成 $R^\top$；同时单位阵写出 `"rotation": null` 易被朴素脚本遗漏。离线脚本旧版也忽略 `entry["value"]["transform"]` 与 `Volumes` 段（`M-8` / `BUG-31`）。
+  2. **配置与运行时断链（`M-4`）**：旧版 `FaserActsMaterialJsonWriterTool` 缺 `m_cfg.context`（`processSensitives=true` 抛 `std::bad_any_cast`），加 `TrackingGeometryTool` 后未在 `ActsMaterialJsonWriterToolCfg` 与两份 `WriteTrackingGeometryConfig` 接线；`FaserActsMaterialMapping_jobOptions.py:19` 导入不存在的 `ActsMaterialStepConverterToolCfg`；三份配置全写错属性大小写 `processnonmaterial`（应为 `processNonMaterial`）。
+  3. **`FaserActsMaterialMapping.cxx` 缺陷（`M-11` / `BUG-32`）**：`!529` 缺旋转 context 与 G4 steps 旋转；旧版 `92edaf0d` L136 硬编码 `z_ini = -4000.0`（反向 geantino 错置，且 `±4000.0` 恰好落在 World 边界导致浮点越界），并在事件热循环打印 `ATH_MSG_INFO`。
+  4. **`FaserActsMaterialTrackWriterSvc.cxx` 并发与帧缺陷（`M-9` / `BUG-33`）**：后台 `std::thread` 未启 ROOT 线程安全即调用 `TTree::Fill()` / `TFile::Write()`（UB）；忽略 `Fill()`/`Write()` 返回值；在旋转系输出旋转帧 `v_eta ≈ 0`；未检 `surface->intersect(...).closest()` 有效性；分配从不挂 branch 的 6 个死向量 `m_step_*`。
+- **影响坐标系**：**Both**（旋转 JSON 转置影响 `ON`；配置崩溃、`TTree` UB、反向 `z_ini`、空 context 影响 `Both`）。
+- **实证证据**：`selfaudit_mra_mrc.md` `M-4`/`M-8`/`M-9`/`M-11` 实测复现；**MR C1** (`cf4cf105`) 3 个新增 CTest 覆盖 JSON 行主序往返、`value.transform` + `binUtility.transform` + `Volumes` 校验、配置实例化与映射验证。
+- **最小修复**：
+  1. 新增 `MaterialMapJsonNormalization.h` 在导出端将 `Surfaces` 与 `Volumes` 的 `transform` 与 `binUtility.transform` 统一归一化为行主序；同步加固 `validate_or_rotate_material_map.py`（处理 `rotation: null`、`value.transform`、`Volumes`、横向偏移与轴唯一性）。
+  2. 为 `ActsMaterialJsonWriterToolCfg(configFlags, ...)` 及三份配置正确绑定 `TrackingGeometryTool` 与 `processNonMaterial`，删除不存在的 `ActsMaterialStepConverterToolCfg` 导入。
+  3. `FaserActsMaterialMapping.cxx:154–220` 按 `v_imp_faser.z() >= 0 ? -3990.0 : +3990.0` 投影至 World 内安全区并用 `trafo` 变换；降级热循环日志为 `DEBUG`。
+  4. `FaserActsMaterialTrackWriterSvc.cxx` 改为 `std::mutex` 串行写盘、检查 `sfIntersection && sfIntersection.position().allFinite()`、逆变换回 GeoModel 帧、检查写盘错误码并移除死 `m_step_*` 向量。
+- **验证 CTest**：`FaserActsGeometry_MaterialMapMapping_test_ctest`、`FaserActsGeometry_MaterialMappingConfigs_test_ctest`、`FaserActsGeometry_MaterialMapValidator_test_ctest`（`mrc1_mapping` 16/16 PASS）。
+- **目标 MR**：**MR C1** (`cf4cf105`)。
 
 ---
 
-### `BUG-17` `[Confirmed Bug | Medium]`：`RootTrajectorySummaryWriterTool` & `RootSeedWriteTool` 实测数据崩溃 / 跨事件污染 / 向量错行
+### `BUG-13` `[Confirmed Bug | Blocker]`：`MR C2` 被动闪烁体重叠、Veto Y 半长笔误、Station 0 `+5.0 mm` 物理材料面偏移与 `CuboidVolumeBuilder` 双重释放
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx` 与 `RootSeedWriteTool.cxx`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) 实测数据 `isMC=false` 时解引用空 `simData` 崩溃；(b) `m_t_p`/`m_t_pT` 遗漏 `.clear()` 跨事件累积污染；(c) `if (!truthParameters) continue` 使同事件各 vector 分支长度不一致（静默错行）；(d) `res_ePHI` 未做周期包裹、`1/sqrt(var)` 无保护；(e) `counts > 1` 直接 `throw std::runtime_error` 中断整作业；(f) 强子 PDG 电荷及 `K±`/`tau±` 质量硬编码错误；(g) `RootSeedWriteTool` 缺 `m_outputTree` 判空。
-3. **Mathematical / physical explanation**：ROOT 并行 `std::vector` 分支要求逐径迹同步填充与逐事件清空；否则行索引静默错位。
-4. **Trigger conditions**：实测数据开启诊断（尤其 `!529` 硬编码 `writeMeasurements=True`），或 MC 多事件/含未匹配径迹开启诊断。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：实数据诊断必崩；MC summary 树静默错行。
-8. **Existing numerical evidence**：`92edaf0d` 源码 L225–228, 307–314, 559, 652, 665, 792 核实 + V5 `100130`/`200006` 强子验证。
-9. **Reproducible test**：2-event 实测数据 + 含 unmatched track 的 MC 开启 `RootTrajectorySummaryWriterTool`，断言 0 crash 且各 vector 长度逐事件一致；`TruthPDGHelpers_test`。
-10. **Minimal proposed fix**：加 `isMC && simData != nullptr` 守卫、补 `.clear()`、去 `continue` 改填 `NaN`、接入 `TrackingTruthUtils/TruthPDGHelpers.h`、`counts>1` 改警告。
-11. **Recommended MR classification**：**MR B3**。
-
----
-
-### `BUG-18` `[Confirmed Bug | Medium]`：`RootAlignmentDerivativesWriterTool` L230 重置 `save=true` 放行越界/NaN 导数 + 未检 `-99999.` 哨兵 *(92edaf0d 仍残留！)*
-
-1. **Exact source-code location**：`Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx:148, 230, 294–315`（`master`、`!529`、**`92edaf0d` 全部存在**）。
-2. **Underlying issue**：(a) 循环内每个有效 state 都执行 `save = true`（L230），覆盖前面 state 越界设下的 `save = false`；(b) `NaN` 对 `fabs(v) > limit` 恒返回 `false` 穿透过滤；(c) L302–313 的 12 个对齐导数未检查传播失败返回的 `-9999.`/`-99999.` 哨兵即推入输出。
-3. **Mathematical / physical explanation**：全局对齐求解器（Millepede）对单个含 `-99999.` 或 `NaN` 的异常雅可比行极度敏感，可污染整块矩阵求逆。
-4. **Trigger conditions**：径迹在靠前传感器外推/求导失败，其后仍有至少一个正常传感器 state。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（Round 3 审阅确认）。
-6. **Affects rotated / unrotated / both?**：**Both**（另 `!529` 整个对齐导数工具未做旋转适配）。
-7. **Expected physics consequences**：异常导数污染离线对齐常数拟合。
-8. **Existing numerical evidence**：源码直读确证（具体实数据对齐漂移未单独测量）。
-9. **Reproducible test**：在 `test_alignment_derivatives_frame.py` 构造首 state 越界/`NaN`/哨兵 `-99999.`、次 state 正常的轨迹，断言整条径迹被拒绝写入。
-10. **Minimal proposed fix**：去掉 L230 循环内重置（改用 `bool hasValidState = false; bool allValid = true;`），所有范围检查加 `!std::isfinite(v)`，并对 12 导数检验哨兵值。
-11. **Recommended MR classification**：**MR B3**（旋转适配同步落地）。
+- **源码定位**：基线 `master` / `!529` / 旧版 MR C `FaserActsLayerBuilder.cxx:108–134,225,304–342`、`CuboidVolumeBuilder.cxx:74,220`；最终修复在 **MR C2** (`f7b2d67e`) `Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx:183–221,332–425`、`Tracking/Acts/FaserActsGeometry/FaserActsGeometry/CuboidVolumeBuilder.h:80`、`src/CuboidVolumeBuilder.cxx`。
+- **数学/物理与程序机制**：
+  1. **被动闪烁体重合与 Veto 尺寸笔误**：重合闪烁体子体未切分引发 200 条 `Acts::LayerA Layers are overlapping at:` 错误；L198 原代码将 `childshape->getXHalfLength()` 误传给 Y 维。
+  2. **Run 15000 IFT `±2 mm` 包络越界**：`CONDBR3 + OFLCOND-FASER-06` Run 15000 下 Station 0 硅片对准偏移 `2.43 mm > 2.0 mm`，越出原始 `±2 mm` 层包络。
+  3. **Station 0 `+5.0 mm` 物理材料面位移缺陷（`selfaudit_mra_mrc.md` `M-5`）**：旧版 MR C 直接把 `IFTLayerEnvelopeMarginMm` 从 `2 mm` 拉到 `7 mm`，因 `Station_0` 位于 $z < 0$，`if (|envZInner| > |envZOuter|) std::swap(...)` 使承载高达 **`196.8 X0`**（抽样点 `(17.23, -12.34)` 为 **`17.9823 X0`**，代表乳胶/靶区材料）的 `approach==1` 物理材料面整体下游漂移 **`+5.0 mm`**（`-1883.11 → -1878.11 mm`, `-1851.61 → -1846.61 mm`, `-1820.11 → -1815.11 mm`），改变 OFF 与 ON 双帧的 4-station 散射杠杆臂！
+  4. **`CuboidVolumeBuilder` 裸指针 double-free（`M-10`）**：`LayerConfig` 按值浅拷贝裸指针 `Acts::GenericApproachDescriptor*` 并在 `buildLayer()` 交给 `unique_ptr`，重复构建必触发 double-free，中途异常即内存泄漏。
+- **影响坐标系**：**Both**。
+- **实证证据**：`material_v2.csv`（`mrc2_geometry` `66` 行实测：`FASERNU-04` 24 + `FASERNU-05` 24 + `FASER-01` 18，与 `mra_v2` `66` 行合计 `132` 行）证实 `FASERNU-04`、`FASERNU-05`、`FASER-01` OFF/ON 下 `Station_0` 三个 `approach==1` 材料面**精确保持在 `-1883.11 / -1851.61 / -1820.11 mm`**（与 `mra_v2` 逐位一致，`local_2 = +2 mm`、`raw_X0 = lookup_X0 = 17.9823 X0`），同时 **`0` 层重叠** 且通过 Run 15000 对准边界检验。
+- **最小修复**：
+  1. `FaserActsLayerBuilder.cxx:360–425` 将对齐 `ProtoLayer` 包络（`±7 mm`）与材料面解耦：构造 **4-approach-surface `GenericApproachDescriptor`**，`approach==1` 固定在标称 `±2 mm` 处（`-1883.11 / -1851.61 / -1820.11 mm`），额外追加无材料被动 `approach==4` 表面位于 `envZInner` 包容 `±7 mm` 对齐位移。
+  2. 切分重合被动闪烁体、修正 `childshape->getYHalfLength()`。
+  3. `CuboidVolumeBuilder.h:80` 将裸指针替换为 `std::vector<std::shared_ptr<const Acts::Surface>> approachSurfaces`。
+- **验证 CTest**：`FaserActsGeometry_FaserActsFrameTransforms_test_ctest`、`FaserActsGeometry_FaserActsGeometryBoundary_test_ctest`、`FaserActsGeometry_FaserActsGeometryBoundaryRotated_test_ctest`、`FaserActsGeometry_FaserActsGeometryMultiEpochMaterial_test_ctest`（`mrc2_geometry` 13/13 PASS）。
+- **目标 MR**：**MR C2** (`f7b2d67e`)。
 
 ---
 
-### `BUG-19` `[Confirmed Convention/Doc Defect | Medium]`：`RootAlignmentDerivativesWriterTool` `par_qop` 实际计算 $\partial(\text{loc}_0)/\partial(p/q)$ *(92edaf0d 仍残留！)*
+## §3 CLI、内存安全与诊断写出器崩溃缺陷（`MR B0` `5420395e` & `MR B3` `5e9777c8`）
 
-1. **Exact source-code location**：`Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx:573–586, 616`（`master`、`!529`、**`92edaf0d` 全部存在**）。
-2. **Underlying issue**：分支名 `fitParam_align_local_derivation_x_par_qop` 暗示对 $q/p$ 求偏导，但代码实际扰动 $u = 1/(q/p) = p/q$（`± 1 GeV`）并除以 `2 GeV`，产出 $\partial(\text{loc}_0)/\partial(p/q)$（单位 `mm/GeV`）。
-3. **Mathematical / physical explanation**：由链式法则 $\frac{\partial x}{\partial(p/q)} = -(q/p)^2 \frac{\partial x}{\partial(q/p)}$，1 TeV 时二者符号相反且差 $10^{-6}$ 倍。
-4. **Trigger conditions**：任意下游脚本按字面名称将 `*_par_qop` 当作 `q/p` 导数解析时。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（继承自 `master`，未文档化）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：若消费端未知该约定，参数尺度与符号全错；反之若 Millepede 消费端按 `p/q` 编写，盲目改数值反会破坏对齐。
-8. **Existing numerical evidence**：源码 L573–586, 616 代数核实。
-9. **Reproducible test**：解析对比已知均匀场下输出值与 $\partial y/\partial(p/q)$ 相等。
-10. **Minimal proposed fix**：与对齐组核对 Millepede 消费端；不破坏现有数值的前提下在代码注释与文档中明确写清该分支实为 $\partial/\partial(p/q)$。
-11. **Recommended MR classification**：**MR B3**（文档/注释澄清；若需改定义另提对齐 MR）。
+### `BUG-14` `[Confirmed Bug | Blocker]`：原生 CLI 崩溃（`faser_reco.py` / `faser_ntuple_maker.py` 实数据 & 4-st `merge`）、CKF2 互斥 Refit 计数与 `Overlay/SelectRDOAlg` 空指针
 
----
-
-### `BUG-20` `[Confirmed Bug | Medium]`：`OverlayRDOAlg` & `SelectRDOAlg` 未判空 `dynamic_cast` 解引用 SIGSEGV
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracker/TrackerRecAlgs/OverlayRDO/src/OverlayRDOAlg.cxx:148`、`SelectRDOAlg.cxx:183`；`92edaf0d` 已修复。
-2. **Underlying issue**：`dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters())` 未检查返回值即解引用 `*oldParam`。
-3. **Mathematical / physical explanation**：C++ 空指针解引用 UB。
-4. **Trigger conditions**：任意 `TrackStateOnSurface` 参数为空或非 `CurvilinearParameters` 类型时。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：Overlay 样本制作遇非 curvilinear 状态时直接崩溃。
-8. **Existing numerical evidence**：源码直读确证（常规作业未触发崩溃）。
-9. **Reproducible test**：传入空参数或 `AtaPlane` 状态的 `TrackStateOnSurface` 克隆验证 0 crash。
-10. **Minimal proposed fix**：改为 `oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr`（各 4 行）。
-11. **Recommended MR classification**：**MR B2**（与 MR A 彻底解耦）。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `faser_reco.py:211`、`faser_ntuple_maker.py:369–383,408`、`CKF2.cxx`、`OverlayRDOAlg.cxx:75–82,143–148`、`SelectRDOAlg.cxx:134–143,174–183`；最终修复在 **MR B0** (`5420395e`)：
+  - `Control/CalypsoExample/Reconstruction/scripts/faser_reco.py:209–211`
+  - `PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py:367–385,403–405`
+  - `Tracking/Acts/FaserActsKalmanFilter/src/CKF2.{h,cxx}:368`
+  - `Tracker/TrackerRecAlgs/OverlayRDO/src/{OverlayRDOAlg.cxx, SelectRDOAlg.cxx}`
+- **程序机制**：
+  1. `faser_reco.py:211` 打印 `{args.config}` 引发 `AttributeError`（实际参数为 `args.cond`），阻断全部 `--cond` 原生调用。
+  2. `faser_ntuple_maker.py:408` 向实数据 `NtupleDumperAlg` 传递已在上游删除的属性 `DoOverflowFilter`，导致 Phase F 3/3 实数据原生 CLI 全崩（`C-2`）。
+  3. `faser_ntuple_maker.py:372–383` 4-station `--useIFT --CKFTrackType merge` **双重损坏**（`C-1`，纠正了 `independent_review.md` §2.2）：`merge_kwargs` 键名写成不存在的 `CKFTrackCollectionWithoutIFT` 等（应为 `TrackCollectionForward`/`TrackCollectionBackward`/`MergeTrackCollection`），且 L379 调用 `MergeTrackCfg(configFlags)` 根本未传入 `**merge_kwargs`！
+  4. `CKF2` 原日志缺少互斥 refit 统计，导致外部分析器漏报 refit 失败；`OverlayRDOAlg`/`SelectRDOAlg` 对 `dynamic_cast<const Trk::CurvilinearParameters*>` 及 `upstreamParameters`/`fitQuality()`/`trackStateOnSurfaces()` 未判空解引用。
+- **影响坐标系**：**Both**（零物理漂移安全前置修复）。
+- **实证证据**：`selfaudit_mra_mrc.md` `C-1`/`C-2` 与 `selfaudit_mrb_mrd.md` `B2-4`；`NtupleDumper_FaserNtupleMakerCLI_test_ctest` 端到端覆盖实数据 CLI、4-st `merge` 接线与 `--overflowFilt` 弃用告警；Phase F-v2 Part 1 192/192 分片全部通过 CKF2 互斥 refit 闭合检验（`0` closure failures）。
+- **最小修复**：改 `{args.cond}`；移除 `DoOverflowFilter` 并在传 `--overflowFilt` 时打弃用告警；修正 `merge_kwargs` 键名并传 `MergeTrackCfg(configFlags, **merge_kwargs)`；在 `CKF2.cxx:368` 输出互斥计数 `not_attempted + succeeded + failed == selected` 及 `fallback_ckf + no_output == failed`；`Overlay/SelectRDOAlg` 改用多态 `clone()` 并补齐空指针守卫。
+- **验证 CTest**：`NtupleDumper_FaserNtupleMakerCLI_test_ctest`（`mrb0_prereq` 7/7 PASS）。
+- **目标 MR**：**MR B0** (`5420395e`)。
 
 ---
 
-### `BUG-21` `[Confirmed Bug | High]`：*(未触及上游)* `MergeTracksAlg.cxx` 4 项合轨缺陷（`BUG-M2..M5`）
+### `BUG-15` `[Confirmed Bug | High]`：`MeasurementCalibratorAdapter` 悬垂引用 UB + `KalmanFitterTool` 判空前解引用与 `sourceLink` Use-After-Move (`H-1`)
 
-1. **Exact source-code location**：`Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx:100–106, 116–232, 275–286, 310–315`（`master`、`!529`、`92edaf0d` 均未改）。
-2. **Underlying issue**：`BUG-M2`（L157–175）共享 hit 比较遗漏 `phi_module`/`eta_module`；`BUG-M3`（L116–232）4-st 短径迹（`IFT+S1+S2`）错杀完整 3-st 长径迹（`S1+S2+S3`）；`BUG-M4`（L275–286）`SeenByBoth` 内层 `continue` 仅跳内层且漏 `TrackFitter::Unknown`；`BUG-M5`（L100–106, 310–315）未护卫 `ndof <= 0`/`NaN` 的 `chi2/ndof`。
-3. **Mathematical / physical explanation**：不含 S3 的短径迹缺失下游磁场杠杆臂，不应覆盖完整 3 站磁谱仪径迹；忽略模块 ID 会将不同硅模块的同 strip 号误判为共享。
-4. **Trigger conditions**：启用 4-station `MergeTracksAlg` 合轨。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` 未触及（刻意隔离范围）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：直接损失有效 `S1+S2+S3` 长径迹效率与高动量分辨率。
-8. **Existing numerical evidence**：Stage 16B 10k 金丝雀实测修复 `BUG-M3` 直接挽救 **`+86`（unrot）/ `+56`（rot）** 条有效长径迹且 **`0` 损失**。
-9. **Reproducible test**：Stage 16B 10k 金丝雀对照 + 合成 `(IFT+S1+S2)` vs `(S1+S2+S3)` 合轨单测。
-10. **Minimal proposed fix**：共享 hit 补全 `phi_module`/`eta_module`、优先保护含 S3 长臂径迹、修复 `SeenByBoth` 控制流与 `ndof > 0` 守卫。
-11. **Recommended MR classification**：**Follow-up MR B5**（独立上游修复，不混入 MR A/B1–B3）。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `ActsInterop/Measurement.h:92`、`KalmanFitterTool.cxx:314–390`；最终修复在 **MR B0** (`5420395e`) `Tracking/Acts/ActsInterop/ActsInterop/Measurement.h:92`、`Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.cxx:331–415`。
+- **程序机制**：
+  1. `MeasurementCalibratorAdapter` 以 `const MeasurementCalibrator&` 绑定调用方传入的临时对象 `MeasurementCalibrator()`，分号处即析构构成悬垂引用 UB（ASan `-fsanitize-address-use-after-scope` 100% 触发）。
+  2. `KalmanFitterTool.cxx` 3 个 `getMeasurementsFromTrack` 重载均在 `if (clusterOnTrack)` **之前**执行 `clusterOnTrack->prepRawData()`（遇非 SCT 测量即 SIGSEGV），且 `ThisMeasurement(Acts::SourceLink{std::move(sourceLink)}, ...)` 之后又执行 `sourceLinks.push_back(sourceLink)`（use-after-move）。
+- **影响坐标系**：**Both**（零物理漂移纯内存安全修复）。
+- **实证证据**：ASan 实测与 `selfaudit_mra_mrc.md` `H-1`；`KalmanFitterCovarianceInflation_test::testMeasurementCalibratorMultiSeedLifetime`。
+- **最小修复**：`MeasurementCalibrator m_calibrator;` 改按值持有；将 `prepRawData()` 移入 `if (clusterOnTrack)` 并检查 `cluster != nullptr`；消除 move 后复用。
+- **验证 CTest**：`Reconstruction_ProdRecoPilotTracks_ctest`（`mrb0_prereq` 7/7 PASS）、`FaserActsKalmanFilter_KalmanFitterCovarianceInflation_test_ctest`。
+- **目标 MR**：**MR B0** (`5420395e`)。
 
 ---
 
-### `BUG-22` `[Confirmed Bug | Critical]`：*(未触及上游)* `SegmentFitAlg` 3 个可写 `static` 成员致 4 线程 AthenaMT 严重非确定性
+### `BUG-16` `[Confirmed Bug | Blocker]`：`RootSeedWriteTool` 实数据崩溃、越界读、`m_t_p/pT` 跨事件污染、`production_vertex()` 空指针与旋转帧错位
 
-1. **Exact source-code location**：`Tracker/TrackerRecAlgs/TrackerSegmentFit/src/SegmentFitAlg.h:187, 188, 286` 及 `.cxx` 对应引用（`master`、`!529`、`92edaf0d` 均未改）。
-2. **Underlying issue**：`AthReentrantAlgorithm` 内部声明 3 个跨线程共享的可写 `static` 成员：`fitInfo::zCenter`（L286）、`clusterInfo::nClusters`（L188）、`clusterInfo::nEdgeStrips`（L187）。
-3. **Mathematical / physical explanation**：多线程并发 `execute()` 互相覆写段拟合中心 `zCenter` 与 cluster 计数，破坏可重入性契约。
-4. **Trigger conditions**：任意 `--threads > 1` 的 AthenaMT 全链重建。
-5. **Exists in `master` / `!529`?**：**ALL YES**（未触及上游）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：多线程静默破坏约四分之一事件的重建位置与动量。
-8. **Existing numerical evidence**：Stage 18 Stage 5A-bis（200 连续事例 MC24 `100047`，1-thread vs 4-thread）实测导致 **`46 / 200` 事件结果漂移，`max_pos_diff = 8,412 mm`**；固定 `Segments` 输入后下游 ACTS 链 `200/200` 逐位一致。
-9. **Reproducible test**：同 200 事例分别以 `NumThreads=0` 与 `NumThreads=4` 运行并逐事件比对 `Segments`/`TrackCollection`。
-10. **Minimal proposed fix**：将 3 个 `static` 改为普通实例成员（~15 行）。
-11. **Recommended MR classification**：**Follow-up MR B4**（高优独立 MT 热修）。
-
----
-
-### `BUG-23` `[Confirmed Bug | Low-Med]`：`!529` `TruthBasedInitialParameterTool` 死 Diff 与未旋转 + `!531` `AlignmentTrackFinderAlg` MT 竞态
-
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/TrackFinders/{TrackFinders/TruthBasedInitialParameterTool.h, src/TruthBasedInitialParameterTool.cxx}`；`master` (`43dc6000`) `AlignmentTrackFinderAlg.cxx:105, 163`。
-2. **Underlying issue**：(a) `!529` 对 `TruthBasedInitialParameterTool` 仅继承 `!521` 的 6 行无用 `#include` 与 1 空行，0 旋转逻辑（若启用会生成未旋转 perigee）；(b) `!531` 新增的 `AlignmentTrackFinderAlg` 在 `AthReentrantAlgorithm::execute() const` 内执行非原子 `nTotal++` / `nPassed++`。
-3. **Mathematical / physical explanation**：(a) 无用 diff 干扰代码审查且遗留旋转盲区；(b) 非原子自增在多线程下构成数据竞争。
-4. **Trigger conditions**：(a) 审阅 `!529` 或旋转模式下调用 truth seed；(b) 启用并多线程运行 `AlignmentTrackFinderAlg`（当前未在 `package_filters.txt` 编译）。
-5. **Exists in `master` / `!529`?**：(a) 仅 `!529`（`92edaf0d` 已清为 0 diff）；(b) `master` & `!529`。
-6. **Affects rotated / unrotated / both?**：(a) Rotated；(b) Both (MT)。
-7. **Expected physics consequences**：低（默认重建均未调用两者）。
-8. **Existing numerical evidence**：源码 diff 直读确证。
-9. **Reproducible test**：`git diff 43dc6000..da076044 -- Tracking/Acts/TrackFinders`；检查 `AlignmentTrackFinderAlg.cxx:105,163`。
-10. **Minimal proposed fix**：在 MR A `C9` 中将 `TruthBasedInitialParameterTool.{h,cxx}` 回退至 `43dc6000`（0 diff）；`AlignmentTrackFinderAlg` 计数器改 `std::atomic<unsigned long>`（Follow-up）。
-11. **Recommended MR classification**：(a) **MR A 清理**；(b) **Follow-up**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` & 旧 MR A `RootSeedWriteTool.{h,cxx}`；最终修复在 **MR B3** (`5e9777c8`) `Tracking/Acts/FaserActsKalmanFilter/src/RootSeedWriteTool.cxx:47,366,387–413,518–521,611,689–703`、`RootSeedWriteTool.h`、`WriterDiagnosticHelpers.h`、`TruthExtrapolationHelpers.h`。
+- **程序/物理机制**：
+  1. 实数据 (`isMC=false`) 仍解引用空 `*simData` 崩溃，且无条件初始化 MC `ReadHandleKey` 破坏 AthenaMT 依赖；MC 无效 `SiHit` 句柄亦未判空。
+  2. `clusters[i]` 遍历 `seed.clusterSet` 无 `i < clusters.size()` 边界检查（独立于 B2 时稀疏 `s_indexMap` 引发堆越界 SIGSEGV，即 `B3-2`）且未判 `cluster`/`detectorElement()` 为空。
+  3. 遗漏 `m_t_p.clear()` / `m_t_pT.clear()`（`W-1`），从第 2 事例起无限累积并致并行向量错位。
+  4. 无条件解引用 `particle->production_vertex()->position()`（`W-2`），遇无产生顶点 HepMC 粒子即 SIGSEGV。
+  5. `std::numeric_limits<int>::quiet_NaN()` 恒求值为 `0`（`B3-4`），与合法下标/计数冲突；未初始化裸指针 `TFile*`/`TTree*`（`W-6`）；旋转模式下以 $z_A$ 算 `pT`/`eta` 得 `pT ≈ p_total, eta ≈ 0`（`AB-1`/`W-4`）；硬编码 `Forward` 真值外推在 `targetZ < vertex.z()` 时失败。
+- **影响坐标系**：**Both**（旋转系额外叠加 `pT`/`eta` 轴错误）。
+- **实证证据**：`selfaudit_mra_mrc.md` `W-1..W-6`、`selfaudit_mrb_mrd.md` `B3-2`/`B3-4`/`B3-8`/`AB-1`；`RootSummaryAndSeedWriter_test` 全覆盖。
+- **最小修复**：按 `useMCKeys` 条件初始化 MC handles 并判空 `simData`/`siHit`；加 `i < clusters.size()` 与 `detectorElement() != nullptr` 守卫；补 `m_t_p/pT.clear()`；判空 `production_vertex()`；改用显式整型哨兵 `-1` 与 `nullptr` 成员初始化；经 `trafo.linear().transpose()` 转回 GeoModel 帧算 `pT`/`eta`，委托 `TruthExtrapolationHelpers.h` 按带符号方向外推。
+- **验证 CTest**：`FaserActsKalmanFilter_RootSummaryAndSeedWriter_test_ctest`（PASS）。
+- **目标 MR**：**MR B3** (`5e9777c8`)。
 
 ---
 
-## §6.4 外推、`CreateTrkTrackTool`、POCA、`NtupleDumper` 与 CLI（Extrapolation, `Trk::Track`, POCA, `NtupleDumper` & CLI）
+### `BUG-17` `[Confirmed Bug | Blocker]`：`RootTrajectorySummaryWriterTool` 分支错行、`--noIFT` `identifierMap->at()` 崩溃、空 `cluster`、`m_t_charge` `NaN→int` UB 与未护卫 `effective*`
 
-### `BUG-24` `[Confirmed Bug | Critical]`：`!529` `CreateTrkTrackTool` 持久化旋转系 `Trk::Track`，静默破坏 11+ 下游消费者
-
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx:123–130`（未改，与 `master` 相同）。
-2. **Underlying issue**：`ConvertActsTrackParameterToATLAS` 未将旋转 ACTS 坐标 $(z_F, y_F, -x_F)$ 转回物理 GeoModel 坐标 $(x_F, y_F, z_F)$ 即写入 Athena `TrackCollection`。
-3. **Mathematical / physical explanation**：Athena `Trk::Track` EDM 契约定义在物理 GeoModel 帧；持久化旋转帧会令全仓 11+ 个读取 `TrackCollection` 的消费者（`NeutrinoSearchAlg`、`TwoTrackOverlayNTuplerAlg`、`!531` `AlignmentTrackFinderAlg`、`OverlayRDO`、`PairVertexAlg`、`HitEfficiencyAlg`、`FineTimeScanAlg`、`MergeTracksAlg`、`VTI12` 等）把 $-x_F$ 当作束流 $z_F$，且破坏新旧 xAOD 混读兼容。
-4. **Trigger conditions**：在 `!529` 下以 `--rotateACTS` 重建并运行任意下游消费者。
-5. **Exists in `master` / `!529`?**：`master` N/A；**`!529` YES**；`92edaf0d` FIXED（Option A）。
-6. **Affects rotated / unrotated / both?**：Rotated only（及跨帧读回）。
-7. **Expected physics consequences**：全部未反旋下游物理分析与事件显示直接失效（如 `NeutrinoSearchAlg.cxx:475` `position().z() < 0` 按 $-x_F < 0$ 随机丢弃半数径迹）。
-8. **Existing numerical evidence**：Stage 17/18 V3 验证 `92edaf0d` Option A 跨帧读回 8,002 径迹 + 808 POCA 顶点 `max|Δv_z| = 0.0 mm`、7 平面外推差 `<= 8.44e-9 mm`。
-9. **Reproducible test**：`ProdRecoPilotTracksRotated` 校验输出 `CKFTrackCollectionWithoutIFT` 满足 `z ∈ [-2000, 2800] mm` 且 `|x|, |y| < 500 mm`。
-10. **Minimal proposed fix**：在 `ConvertActsTrackParameterToATLAS` 使用 `fgctx.transformation().inverse()` 与通用 `actsBoundToGeoModelCurvilinearCovariance`（~85 行 `CurvilinearCovarianceTransforms.h`）统一输出物理 GeoModel `Trk::CurvilinearParameters`。
-11. **Recommended MR classification**：**MR A（必选核心）**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` & 旧 B3 `RootTrajectorySummaryWriterTool.{h,cxx}`；最终修复在 **MR B3** (`5e9777c8`) `Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.cxx:138,264,327,372,435–480,552–569,609,772`、`WriterDiagnosticHelpers.h`。
+- **程序/物理机制**：
+  1. `if (!truthParameters) continue;` 在真值外推失败时跳过后续 `push_back`，破坏 TTree 并行向量逐径迹等长不变量（`independent_review.md` §3.3）。
+  2. `--noIFT` 4-station MC 时 `SCT_Hits` 含 Station 0 hits 而 ACTS `identifierMap` 仅含 Stations 1–3，`identifierMap->at(id)` 第 1 事例即抛 `std::out_of_range` 中止作业（`B3-1`）。
+  3. `m_writeMeasurements` 循环未判 `cluster == nullptr` 即传给 `identifyContributingParticles` 与 `localPosition()`（`B3-C2`）；未检 `production_vertex()` 空指针；`counts > 1` 直接 `throw` 中断整作业。
+  4. `m_t_charge` 为 `std::vector<int>` 却推入 `float NaN`（UB，x86-64 写入 `-2147483648` `INT_MIN`，`B3-3`）；`NaNint` 实为 `0`（`B3-4`）；未检 `hasProjector() && hasCalibrated()` 即调用 `effectiveProjector/Calibrated`（`B3-5`）；旋转模式下 `pT`/`eta` 绕 $z_A$ 且混存 GeoModel 与 ACTS 全局坐标（`AB-1`/`W-4`）。
+- **影响坐标系**：**Both**。
+- **实证证据**：`independent_review.md` §3.3、`selfaudit_mrb_mrd.md` `B3-C2`/`B3-1`/`B3-3`/`B3-4`/`B3-5`/`AB-1`；`RootSummaryAndSeedWriter_test` 验证。
+- **最小修复**：删除 `continue` 改写 `NaN`/哨兵对齐向量；用 `lookupGeometryIdentifier(identifierMap.get(), id)` (`find` 替代 `at`)；补全 `cluster`/`element`/`production_vertex()`/`hasProjector()` 守卫；`t_charge` 用整型哨兵 `0`/`-999` 配合有限检查；`counts > 1` 改为 `ATH_MSG_WARNING`；统一 GeoModel 帧计算 `pT`/`eta`/全局坐标。
+- **验证 CTest**：`FaserActsKalmanFilter_RootSummaryAndSeedWriter_test_ctest`（PASS）。
+- **目标 MR**：**MR B3** (`5e9777c8`)。
 
 ---
 
-### `BUG-25` `[Confirmed Bug | High]`：`CreateTrkTrackTool::createTrack` `<5` hit 短径迹 `nMeasurements() - 5` 无符号下溢 *(92edaf0d 仍残留！)*
+### `BUG-18` `[Confirmed Bug | Blocker]`：`RootTrajectoryStatesWriterTool` `rMax_fit[3]` 栈溢出、双重 `new TTree` 泄漏、单位错配、空 `cluster` 与 `siHitMap.count()`
 
-1. **Exact source-code location**：`Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx:140`（`92edaf0d`）/ `:99`（`master 43dc6000` & `!529 da076044`）。
-2. **Underlying issue**：`static_cast<double>(track.nMeasurements() - 5)` 对无符号整型 `nMeasurements() < 5` 发生下溢回绕为 `4.294967e9`，随后 `Trk::FitQuality::numberDoF()` 转 `int` 触发浮点转整型溢出 UB（x86-64 得 `-2147483648`）。
-3. **Mathematical / physical explanation**：5 参数径迹自由度 $\text{ndof} = N_{\text{meas}} - 5 \le 0$ 在 $N_{\text{meas}} \le 5$ 时欠定；回绕为负极大值会令 `NtupleDumperAlg` 中 `chi2 / ndof < 25` 误放行劣质短径迹。
-4. **Trigger conditions**：任意 `<5` 测量径迹进入 `CreateTrkTrackTool::createTrack`（受 `BUG-15` 助推极易发生）。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；**`92edaf0d` OPEN**（Round 3 High #2）。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：UBSan 立即崩溃；生产环境短碎片 `DoF` 字段损坏并可能绕过质量截断。
-8. **Existing numerical evidence**：Round 3 审阅报告定量确认 `nMeasurements = 3, 4 → numberDoF() = -2147483648`。
-9. **Reproducible test**：构造 3-hit/4-hit `TrackProxy` 调用 `createTrack`，断言 `numberDoF() == 0` 且 UBSan 0 报错。
-10. **Minimal proposed fix**：1 行 `std::max(0, static_cast<int>(track.nMeasurements()) - 5)`（`NtupleDumperAlg` 中 `chi2/0.0 = +inf` 或 `NaN`，`< 25` 均为 `false`，安全拦截）。
-11. **Recommended MR classification**：**MR A**（MR A 已修改该文件，1 行直接闭环 UBSan）。
-
----
-
-### `BUG-26` `[Confirmed Bug | Medium]`：`CreateTrkTrackTool` 每态堆内存泄漏与 Stereo 协方差投影缺失
-
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsKalmanFilter/src/CreateTrkTrackTool.cxx:66, 113–128`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) L66 `new Trk::FitQualityOnSurface(...)` 解引用按值传入后永不 `delete`，每条径迹每个状态永久泄漏堆内存；(b) L113–128 缺 `q/p == 0`/非有限保护，且直接把传感器局域协方差当作 Athena `CurvilinearParameters` 协方差写入。
-3. **Mathematical / physical explanation**：未施加 $J_{\text{loc}} = [\mathbf{U}_F, \mathbf{V}_F]^\top R_{A\to F}[\mathbf{u}_S, \mathbf{v}_S]$ 会丢失 $\pm 20\text{ mrad}$ stereo 晶圆上约 `0.02 × 0.9 mm ≈ 18 µm` 的横向交叉耦合项；`new` 未释放为确定性内存泄漏。
-4. **Trigger conditions**：所有 `faser_reco` 作业的每条径迹每个测量态。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：长作业/高多重度事件内存缓慢增长；精顶点误差传播缺失 `18 µm` 交叉项。
-8. **Existing numerical evidence**：源码 L66 直接实证；`92edaf0d` 在 ASan/LSan 下零泄漏通过。
-9. **Reproducible test**：ASan/LSan 下运行 `CreateTrkTrackTool::createTrack`。
-10. **Minimal proposed fix**：L66 改为栈变量 `const Trk::FitQualityOnSurface quality(...)`；协方差经 `actsBoundToGeoModelCurvilinearCovariance` 转换。
-11. **Recommended MR classification**：**MR A**（随 Option A 修改自然闭环）。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `RootTrajectoryStatesWriterTool.cxx:51,57,378,418,438,477,640`；最终修复在 **MR B3** (`5e9777c8`) `Tracking/Acts/RootWriterTools/src/RootTrajectoryStatesWriterTool.cxx:42,52,94,503,641–880`、`RootWriterTools/TrajectoryStateHelpers.h`。
+- **数学/物理与程序机制**：
+  1. `std::array<double, 3> rMax_fit` 在 `ipar = 3` (`eUnbiased`) 发生确定性栈缓冲区溢出 UB；L51/L57 连续两次 `new TTree` 泄漏首个对象。
+  2. `res_eQOP`/`pull_eQOP` 用 `GeV^-1` 减 `MeV^-1`（差 `1000×`）；`res_eT`/`pull_eT` 用 `c*t [mm]` 减 `t [ns]`（差 `299.79 mm/ns`）；`eUnbiased` 对 $(H C_{\text{smt}} H^\top - V)$ 求逆无奇异性检查。
+  3. `siHitMap.count(...)` 在 `std::map<..., std::vector<...>>` 上恒为 `0`/`1` 而非 `vec.size()`，使多 hit 晶圆真值均值翻倍（`W-5`）。
+  4. 无条件调用 `getUncalibratedSourceLink()`、`cluster->identify()`、`element->transformHit()` 及 `effectiveProjector/Calibrated`（`B3-C1`/`B3-5`）；实数据分支向量错位；旋转模式 `m_eta` 仍绕 $z_A$ 计算（`AB-1`）。
+- **影响坐标系**：**Both**。
+- **实证证据**：Stage 17/18 V5 修复后 `res_eQOP` 中位归零（`-2.8e-5` 至 `-1.1e-4 GeV^-1`）、`0` 无穷 pull；`RootTrajectoryStatesWriter_test` 验证全部单位、周期 $\phi$、无偏态 `LDLT`、空 `cluster`/缺 projector 守卫及旋转帧 `pT`/`eta`。
+- **最小修复**：`rMax_fit` 扩为 `std::array<double, eSize>`；删重复 `new TTree`；抽取 `TrajectoryStateHelpers.h` 统一单位、周期差与 `LDLT` 正定保护；守卫 `hasUncalibratedSourceLink()`、`cluster`/`element`、`hasProjector() && hasCalibrated()`；用 `vec.size()` 替代 `.count()`；转回 GeoModel 帧计算 `pT` 与 `m_eta`。
+- **验证 CTest**：`RootWriterTools_RootTrajectoryStatesWriter_test_ctest`（PASS）。
+- **目标 MR**：**MR B3** (`5e9777c8`)。
 
 ---
 
-### `BUG-27` `[Confirmed Bug | Critical]`：`PointOfClosestApproachSearchTool` `!529` 旋转损坏 + `master` MT 竞争 / 堆越界 / 协方差错位
+### `BUG-19` `[Confirmed Bug | Major]` & `BUG-19b` `[Convention Defect | Medium]`：`RootAlignmentDerivativesWriterTool` 越界穿透、180° 翻转模块被丢弃与 `par_qop` 命名约定
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `Tracking/Acts/FaserActsVertexing/src/PointOfClosestApproachSearchTool.cxx:33–34, 48, 99–113, 184–207`；`!529` `NtupleDumperAlg.cxx:2210–2265`；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) `!529` 未改 POCA 却在 `NtupleDumperAlg` 反旋 `vertex->position`，导致 `--rotateACTS` 下 POCA 目标面、导航方向与横向坐标全错；(b) `master` 存在 4 个 `mutable` 成员线程竞争、L48 `i < nSteps - 1` 在外推失败时**堆越界读**、L198–203 `cov(i,4) /= 1_MeV` 循环 `i < 6` 错缩第 5 维时间行/列、未检 `cov(0,0), cov(1,1) > 0` 即求逆、`int z` 截断步长。
-3. **Mathematical / physical explanation**：旋转系 `PlaneSurface((0,0,z),(0,0,1))` 垂直于物理 $x_F$ 而非束流 $z_F$；外推失败时 `allVertexCandidates.size() < nSteps` 造成越界访问。
-4. **Trigger conditions**：`!529` `--rotateACTS` 下任意 `>= 2` good tracks 事件（如 $A'\to e^+e^-$）；`master` 堆越界在任意 POCA 外推失败时触发。
-5. **Exists in `master` / `!529`?**：旋转损坏仅 **`!529`**；MT/OOB/cov 缺陷同时存在于 **`master` 与 `!529`**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：旋转适配影响 **Rotated**；MT/OOB/cov 影响 **Both**。
-7. **Expected physics consequences**：暗光子/双径迹衰变顶点 `vertex_x/y/z`、`vertex_chi2` 与顶点动量在 `!529` 旋转下完全垃圾化。
-8. **Existing numerical evidence**：Stage 12 `110051`（15,449 顶点）& `110033`（5,544 顶点）恢复物理坐标与 $\chi^2$；Stage 18 V3 808 顶点跨帧闭合 `max|Δv_z| = 0.0 mm`。
-9. **Reproducible test**：精简版 `PointOfClosestApproachTransport_test` + 2-track `110051` 旋转/未旋转 Ntuple 对比。
-10. **Minimal proposed fix**：改调 `IFaserActsExtrapolationTool::propagateToGeoModelZ(...)`（使 POCA 源码 0 行旋转逻辑）、删除 4 个 `mutable` 改局部变量、修循环边界为 `i + 1 < allVertexCandidates.size()`、正定方差检查。
-11. **Recommended MR classification**：**MR A**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` & `92edaf0d` `RootAlignmentDerivativesWriterTool.cxx:130,148,230–247,294–315,573–616`；最终修复在 **MR B3** (`5e9777c8`) `Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx:267–289,355–367`、`src/WriterDiagnosticHelpers.h:51–76`。
+- **数学/物理机制**：
+  1. **`BUG-19`（已确证缺陷）**：(a) 循环内每有效 state 重置 `save = true` 覆盖前面 state 的越界标记；(b) `NaN` 穿透 `fabs(v) > limit`；(c) 12 个对齐导数未检查传播失败哨兵 `-9999.`/`-99999.`；(d) 非对称阈值 `|deri_x_x - 1.0| <= 2.0` 对本地 `loc0` 朝 $-Y_F$ 的 **180° 翻转硅模块**（`deri_x_x ≈ -1.005`）判 `|-1.005 - 1.0| = 2.005 > 2.0`，直接丢弃整条对齐径迹（`B3-7`）；(e) 未守卫 `sqrt` 非负且 `trackid++` 在截断前递增阻断次径迹评估。
+  2. **`BUG-19b`（命名/约定缺陷，保留数值兼容）**：分支名 `*_par_qop` 实际扰动 $u = p/q$（`±1 GeV`）产出 $\partial(\text{loc}_0)/\partial(p/q) = -(q/p)^2 \partial(\text{loc}_0)/\partial(q/p)$（单位 `mm/GeV`）。为免破坏已有 Millepede 消费端，保留数值定义并在源码/文档明确写清。
+- **影响坐标系**：**Both**（旋转模式目前由 `MR A` `FATAL` 护栏显式拒绝，避免误用）。
+- **实证证据**：`selfaudit_mrb_mrd.md` `B3-7`；`RootAlignmentDerivatives_test` 验证 `areAlignmentParamDerivativesValid`（含 `-1.005` 翻转模块接受、`NaN` 拒绝）与 `areAlignmentDofDerivativesValid`（`-9999.`/`-99999.` 哨兵拒绝）。
+- **最小修复**：改用 `bool hasValidState = false; bool allStatesValid = true;` 不再循环重置；在 `WriterDiagnosticHelpers.h` 实现对称 `std::abs(deri_x_x) <= 3.0` 与全有限/哨兵检验；守卫 `sqrt` 并后移 `trackid++`；文档化 `par_qop` 的 $p/q$ 导数约定。
+- **验证 CTest**：`FaserActsKalmanFilter_RootAlignmentDerivatives_test_ctest`（PASS）。
+- **目标 MR**：**MR B3** (`5e9777c8`)。
 
 ---
 
-### `BUG-28` `[Confirmed Bug | Critical]`：`!529` `NtupleDumperAlg` `FASERNU-05` PixelPreshower 留 `// TODO` + 硬编码导航方向
+### `BUG-20` `[Confirmed Bug | Major]`：`TruthPDGHelpers.h` ACTS `v32.0.2` `findParticleData` 恒空 + 暗光子 `PDG=32` 错映带电 `muon()` 与核碎片 `q=0`
 
-1. **Exact source-code location**：`!529` (`da076044`) `PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx:2091–2156`（PixelPS）及 `master`/`!529` `VetoNu`/Preshower/Calo 块；`92edaf0d` 已修复。
-2. **Underlying issue**：`!529` 将 `m_usePixelPreshower` 明确留作 `// TODO`，直接把 GeoModel 平面送入旋转外推器；且 `master` & `!529` 对 `VetoNu`、Preshower、`PixelLayer`、Calo 仍硬编码 `Backward`/`Forward`。
-3. **Mathematical / physical explanation**：GeoModel 平面未旋转即差 $90^\circ$；硬编码方向无法正确处理 4-station IFT 起点跨越目标面或反向径迹，正确方向由符号不变量 $\operatorname{sgn}[((\mathbf{r}_p - \mathbf{r}_0)\cdot \mathbf{n})(\mathbf{p}\cdot \mathbf{n})]$ 决定。
-4. **Trigger conditions**：2025/2026 `FASERNU-05` 数据/MC（如 `020012`/`022404`）在 `!529` `--rotateACTS` 下运行 `NtupleDumper`；4-station 或反向径迹外推。
-5. **Exists in `master` / `!529`?**：PixelPS 损坏仅 **`!529`**；硬编码方向在 **`master` 与 `!529`**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：PixelPS 影响 **Rotated**；硬编码方向影响 **Both**。
-7. **Expected physics consequences**：2025/2026 全部 12 个 Pixel/Preshower 外推分支失效；4-station 上游外推失败。
-8. **Existing numerical evidence**：Stage 12 Run `020012`（10,836 匹配径迹）实测修复后 12 分支跨帧中位差仅 **`|ΔY| = 1.39–5.00 µm`**；Stage 14/18 4-st 外推成功率 **`0% → 99.9986%`**。
-9. **Reproducible test**：Run `020012`/`022404`（`FASERNU-05`）单文件旋转 vs 未旋转 Ntuple 对比 + `test_ntuple_frame_roundtrip.py`。
-10. **Minimal proposed fix**：将 `NtupleDumperAlg.cxx` 的 10 处平面外推与 2 处顶点动量外推全部替换为 `m_extrapolationTool->propagateToGeoModelPlane/Z(...)`（零旋转分支，净删 26 行代码）。
-11. **Recommended MR classification**：**MR A**。
+- **源码定位**：整改前初版 B3 `TruthPDGHelpers.h:29–142`（及 `master` 硬编码 `pdg > 0 ? -1 : 1`）；最终修复在 **MR B3** (`5e9777c8`) `Tracking/Acts/TrackingTruthUtils/TrackingTruthUtils/TruthPDGHelpers.h:28–65`。
+- **数学/物理与程序机制**：
+  1. CVMFS ACTS `v32.0.2` 中 `Acts::findParticleData(...)` **无条件返回 `std::nullopt`**（实际查表函数为 `Acts::findMass(...)`）。
+  2. 旧版硬编码 switch 表把所有 Geant4 核碎片（`d, t, 3He, alpha, 12C, 184W`）、粲/底重子（`Lambda_c+, Sigma_c++, Xi_b-`）与带电共振态（`rho+, Delta++`）全部判为中性 `q = 0`；同时 `actsParticleHypothesis` 的 `default:` 分支把所有未列举中性粒子——包括 FASER 信号**暗光子 `PDG = 32`**、$J/\psi$ (`443`)、$\Lambda_b^0$ (`5122`)——全部错映为带电 `Acts::ParticleHypothesis::muon()`（`|q| = 1`），与 `pdgToCharge(32) == 0.0` 自相矛盾！
+- **影响坐标系**：**Both**。
+- **实证证据**：`selfaudit_mrb_mrd.md` `B3-6` 编译对照 CVMFS `TruthUtils/AtlasPID.h` & `Acts/Definitions/ParticleData.hpp` 实测确证；`TruthPDGHelpers_test` 实测覆盖 `e/mu/pi/K/p/tau`、暗光子 `32`、中性介子/重子、核碎片（`alpha` `q=+2`、`12C` `q=+6`）及 `PDG=0/INT_MIN`。
+- **最小修复**：`pdgToCharge` 委托 Athena `MC::charge3(pdgId) / 3.0`（含 `0`/`INT_MIN` 守卫）；`actsParticleHypothesis` 使用 `Acts::findMass(absPdg)`，中性返回 `photon()`/`pion0()`/`geantino()`，`|q| == 1` 用精确 ACTS 质量，`|q| > 1` 构造 `Acts::ParticleHypothesis(pdg, mass, Acts::AnyCharge(std::abs(q)))`。
+- **验证 CTest**：`TrackingTruthUtils_TruthPDGHelpers_test_ctest`（PASS）。
+- **目标 MR**：**MR B3** (`5e9777c8`)。
 
 ---
 
-### `BUG-29` `[Confirmed Bug | High]`：`faser_ntuple_maker.py` 4-station Merge 接线失效 / CLI 崩溃 + `faser_reco.py` `{args.config}` 崩溃 + `Track_hitSet` 索引错位
+## §4 种子生成与 CKF2 寻迹缺陷（`MR B0` `5420395e` & `MR B2` `6127061e`）
 
-1. **Exact source-code location**：`master` (`43dc6000`) & `!529` (`da076044`) `PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py:225, 369–382, 404`、`Control/CalypsoExample/Reconstruction/scripts/faser_reco.py:211`、`NtupleDumperAlg.cxx`（`Track_hitSet`）；`92edaf0d` 已修复。
-2. **Underlying issue**：(a) `faser_ntuple_maker.py --useIFT --CKFTrackType merge` 未将 `**merge_kwargs` 传给 `MergeTrackCfg` 且硬编码读 3-st 集合，静默丢失 4-station 合并径迹；(b) `--overflowFilt` 传递已删除属性 `DoOverflowFilter` 崩溃；(c) `faser_reco.py:211` `--cond` 触发 `{args.config}` `AttributeError` 崩溃；(d) `Track_hitSet` 含 2-st 径迹与 `longTracks` 向量错位。
-3. **Mathematical / physical explanation**：脚本接线错误导致 4-station merge ntuple 静默输出 3-station 数据；索引错位使分析按 `longTracks` 下标读取错误击中掩码。
-4. **Trigger conditions**：运行 `faser_ntuple_maker.py --useIFT --CKFTrackType merge`、`--overflowFilt`、或 `faser_reco.py --cond ...`；任意含 2-st 径迹的 ntuple 事例。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` FIXED。
-6. **Affects rotated / unrotated / both?**：**Both**（独立于旋转）。
-7. **Expected physics consequences**：4-station merge 分析静默读错集合；CLI 崩溃；多径迹 `Track_hitSet` 错位。
-8. **Existing numerical evidence**：源码直接确证；V3 验证 8,002 径迹中 511 个 `raw > long` 事例 `NtupleTrackIndexing` 0 违例。
-9. **Reproducible test**：`faser_ntuple_maker.py --useIFT --CKFTrackType merge` 检查 `TrackCollection` 与 `MergeTrackAlg` 配置；`faser_reco.py --cond ...`；`NtupleTrackIndexing_test`。
-10. **Minimal proposed fix**：`faser_reco.py:211` `{args.cond}` 1 行可顺带入 **MR A**；`faser_ntuple_maker.py` 4-st merge/`--overflowFilt` 修复入 **MR B3**；`NtupleTrackIndexing`（新增 3 branch）拆为独立 schema MR。
-11. **Recommended MR classification**：**MR A（1 行 `{args.cond}`）+ MR B3（CLI）+ 独立 schema MR（索引）**。
+### `BUG-21` `[Confirmed Bug | Blocker]`：`CKF2` `unsigned nSeed` 恒 `0` 致 `trackGroup = UINT_MAX` + `MinNumberMeasurements` 未接线（保留 `<= 12` 嵌合鬼径迹剪枝）+ `NaN` 排序与死 `m_fitter`
 
----
-
-## §6.5 材料图、几何构建与对准（Material Maps, Geometry & Alignment）
-
-### `BUG-30` `[Confirmed Bug | Critical]`：`!529` 旋转几何直接加载未旋转 CVMFS 材料图
-
-1. **Exact source-code location**：`!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx:88–96` 与 `python/ActsGeometryConfig.py:15–17`。
-2. **Underlying issue**：`--rotateACTS` 开启时仍使用标准 `Acts::JsonMaterialDecorator` 加载未旋转 `material-maps-alma9.json`，未变换各 `BinnedSurfaceMaterial` 的 `BinUtility.transform`。
-3. **Mathematical / physical explanation**：ACTS 通过 $T_{\text{unrot}}^{-1} p_A = (z_F, y_F, -x_F - z_{\text{plane}})$ 查表，将长达 `±2452 mm` 的束流坐标 $z_F$ 误当作 `binX`（`±122.88 mm`），几乎所有径迹被钳位到边沿支撑框死材料。反之，在内存将 `BinUtility` 左乘 `geomodelToActs` 得 $T_A = T_{F\to A} T_F$，严格满足 $T_A^{-1} p_A \equiv T_F^{-1} p_F$（对 `(binX,binY)` 硅面与 `(binPhi,binR)` 偶极面均 100% 精确）。
-4. **Trigger conditions**：在 `!529` 下以 `--rotateACTS` 运行任意含材料图重建。
-5. **Exists in `master` / `!529`?**：`master` N/A；**`!529` YES**；`92edaf0d` 通过内置 `.json.gz` 规避（现已证明可用内存变换 0 二进制文件无损替代）。
-6. **Affects rotated / unrotated / both?**：Rotated only。
-7. **Expected physics consequences**：严重高估散射/能损，电子与高能径迹动量左偏、效率大幅下跌。
-8. **Existing numerical evidence**：Stage 03/04 实测 `110051` `p_reco/p_true < 0.5` 左尾由 **`10.543%` 暴增至 `34.151%`**（Good95 效率跌 `4.018 pp`）；Stage 06 原生查表证实正确左乘闭合至 `4.69e-13 mm`（相对动量差 `6.66e-16`）。
-9. **Reproducible test**：旋转几何下在硅面中心 $(z_F, y_F, -x_F)$ 查询 `surfaceMaterial()->materialSlab(gp)` 与未旋转 $(x_F, y_F, z_F)$ 比对，断言 slab 逐字段相等。
-10. **Minimal proposed fix**：在 `FaserActsTrackingGeometrySvc.cxx` 新增 ~48 行 `TransformingJsonMaterialDecorator`（调用 `MaterialMapJsonConverter::jsonToMaterialMaps` + `Acts::BinUtility(geomodelToActs) += bsm->binUtility()`，含幂等、逆向错配、转置 $R^T$ 与非空 `Volumes` fail-fast），**彻底删除 `2.27 MB` `.json.gz`**。
-11. **Recommended MR classification**：**MR A（必选核心）**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `CKF2.h:71`、`CKF2.cxx:84–86,207,229,243,262`、`CombinatorialKalmanFilterAlg.cxx:160`；最终修复在 **MR B0** (`5420395e`) `CKF2.cxx:244`（`seedNumber(track) = static_cast<unsigned int>(iseed);`）与 **MR B2** (`6127061e`) `Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx:50,295–310`、`CircleFitTrackSeedHelpers.h`（`selectNonOverlappingTracks`）。
+- **程序/物理机制**：
+  1. `unsigned int nSeed = 0;` 从未递增，`seedNumber(track) = nSeed - 1;` 无符号下溢把每条径迹的 `trackGroup` / `seed_nr` 写成 **`4294967295` (`UINT_MAX`)**（`independent_review.md` §3.4）。
+  2. **`MinNumberMeasurements` 未接线及 `<= 12` 嵌合鬼径迹（chimeric ghost）物理机制（`B2-1`）**：`master` 中 `m_minNumberMeasurements`（默认 `12`）从未接入次级径迹剪枝，而是硬编码为 `p.nMeasurements <= 12`。前期修订版曾误将 `<= 12` 视为 off-by-one 缺陷并改为严格 `< minSecondaryMeasurements`（放行 12-hit 次级径迹），但 **Phase F-v2 Part 2 验证（`B6` 与 `B7` 在 `P4` 双径迹 overlay 与 `P3` 暗光子样本上）立即暴露出 `master` 的 `<= 12`（同时存在于 `CKF2.cxx:262` 与 `CombinatorialKalmanFilterAlg.cxx:160`）并非 off-by-one 缺陷**：在每站含 6 片硅传感器的三站追踪器（3-station tracker）中，一条从 Track A 窃取 1 站（6 hits）并从 Track B 窃取 1 站（6 hits）的 2-station **嵌合鬼径迹**恰好拥有 **`6 + 6 = 12` hits**，且与每条真实径迹共享 `<= 6` hits，因此重叠判定 `(clusterSet & selected).count() > 6` 无法将其拦截。放行 12-hit 次级径迹导致 `B6` 中 `lt >= 3` 嵌合鬼径迹暴增 **`5.9×`**（`10004X_b00`：`260 → 1,534`，使 `small |dY0| < 2 mm` 效率从 `85.67% → 73.04%`，并令 `P3` 假径迹率上升 **`+2.45 pp`**），同时也使 `B7` ON 模式相对 Part 1 `ON_FullB1` 在 `small |dY0| < 2 mm` 上下降 **`-1.3` 至 `-3.5 pp`**。
+  3. `allTracks.sort` 缺 `std::isfinite` 守卫（`NaN chi2` 违反严格弱序 UB）；构造从未使用的死成员 `m_fitter`。
+- **影响坐标系**：**Both**。
+- **实证证据**：
+  - `independent_review.md` §3.4、`selfaudit_mrb_mrd.md` `B2-C1`；
+  - **Phase F-v2 Part 2 实机 Athena 因果验证**：在 `mra_plus_mrb_v2` OFF 模式下对 `10004X_b00` 前 1,500 事例设置 `MinNumberMeasurements=13`（等效 `<= 12`），实测 `lt == 2` 从 `1,349 → 1,384`（精确匹配 `B4 = 1,384`）、`lt >= 3` 从 `50 → 6`（精确匹配 `B4 = 6`），100% 因果闭环证实 `<= 12` 为嵌合鬼径迹抑制关键阈值；
+  - 最终 `MR B2` (`6127061e`) 经 `CircleFitTrackSeedFixes_test::testSecondaryTrackPruningB21` 验证：12-hit `6+6` 嵌合鬼径迹被剪除、13-hit 三站次级径迹被保留、首条 `allTracks.front()` 无条件保留以维持 2-station / Pilot Data 主径迹兼容、以及自定义 `minSecondaryMeasurements` 阈值行为正确。
+- **最小修复**：`seedNumber(track) = static_cast<unsigned int>(iseed)`（MR B0）；`CKF2.cxx:295–310` 接线 `MinNumberMeasurements`（替代硬编码 `12`，默认 `12`，`<= 0` 钳位至 `0UL`）并在 `selectNonOverlappingTracks` 中使用 **`<= minSecondaryMeasurements`** 保留 `master` 精确的 2-station `6+6=12` 嵌合鬼径迹剔除语义，同时无条件保留 `allTracks.front()` 维持 2-station / Pilot Data 兼容；排序加 `std::isfinite` 守卫并删除死 `m_fitter`。
+- **验证 CTest**：`FaserActsKalmanFilter_CircleFitTrackSeedFixes_test_ctest`（含 `testSecondaryTrackPruningB21`，PASS）。
+- **目标 MR**：**MR B0** (`5420395e`，`iseed`) + **MR B2** (`6127061e`，配置接线/剪枝/排序/死代码)。
 
 ---
 
-### `BUG-31` `[Confirmed Bug | High]`：`92edaf0d` `RotatedMaterialMap.py` / `FaserJsonMaterialDecorator` 漏检横向 Y 偏移与重复 `binX` + `validate_or_rotate` 漏 `Volumes` *(92edaf0d 仍残留！)*
+### `BUG-22` `[Confirmed Bug | Critical]`：`CircleFitTrackSeedTool` MT 竞态、去重死循环、共线 `NaN` 排序、$O(N^2)$ 嵌套循环、过早降站回退与负先验未拦截
 
-1. **Exact source-code location**：`92edaf0d` `Tracking/Acts/FaserActsGeometry/python/RotatedMaterialMap.py:237–251`、`src/FaserJsonMaterialDecorator.cxx:244–256, 382–394`、`scripts/validate_or_rotate_material_map.py:83–90`。
-2. **Underlying issue**：(a) Python 校验将 `translation[1]` 丢弃为 `_ty`，C++ 装饰器仅查单一束流轴 `extractBeamCoord`，漏检横向 Y（及旋转 $z_A$）偏移；(b) 均未校验 `binningData` 轴唯一性（如双 `binX`）；(c) 离线旋转脚本忽略非空 `Volumes.entries` 直接透传。
-3. **Mathematical / physical explanation**：横向偏移使 `BinnedSurfaceMaterial` 查表整体错位，把模块边框材料映射到敏感区；未变换的体材料在旋转系沿错轴查表。
-4. **Trigger conditions**：向 `92edaf0d` 传入被横向偏移、轴损坏或含体材料的自定义 JSON。
-5. **Exists in `master` / `!529`?**：`master` / `!529` 不适用（无此 3 文件）；**`92edaf0d` OPEN**（Round 3 High 发现）。
-6. **Affects rotated / unrotated / both?**：**Both**（使用该装饰器时）。
-7. **Expected physics consequences**：损坏材料图绕过启动校验导致隐蔽散射/能损偏差。
-8. **Existing numerical evidence**：Round 3 实测构造 `translation[1] = -30.0 mm` 的 JSON 绕过双道校验，造成离轴 $X/X_0$ 偏移 **`-44.2% / +54.4%`**。
-9. **Reproducible test**：传入 `translation[1] = -30.0`、双 `binX` 或非空 `Volumes.entries` JSON，断言装饰器/脚本抛出异常。
-10. **Minimal proposed fix**：**MR A 直接删除这 3 个文件**（改用 `BUG-30` ~48 行原生内存装饰器自动免疫）；MR C 落地布局安全装饰器时补齐三维平移（横向容差 `<= 1 mm`）、轴唯一性与 `Volumes` 非空校验。
-11. **Recommended MR classification**：**MR A 删除 / MR C 修复**。
-
----
-
-### `BUG-32` `[Confirmed Bug | High]`：`FaserActsMaterialMapping` `!529` 未旋转化 + `92edaf0d` 反向步长硬编码 `z_ini = -4000 mm` *(92edaf0d 局部残留！)*
-
-1. **Exact source-code location**：`Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialMapping.cxx:39–40, 100–145`（`master`、`!529`、`92edaf0d` L136）。
-2. **Underlying issue**：(a) `master` & `!529` 使用默认空 `m_gctx` 且不将 G4 steps 旋至 ACTS 帧，在 `!529` 中无法生成旋转材料图；(b) `92edaf0d` L136 仍硬编码 `const double z_ini = -4000.0;`，当 geantino 反向（`dz < 0`）时初始外推顶点错置下游。
-3. **Mathematical / physical explanation**：`RecordedMaterialTrack` 要求起始顶点位于步长上游且与几何同帧；反向粒子应由 `+4000 mm` 出发。
-4. **Trigger conditions**：运行 `FaserActsMaterialMapping_jobOptions.py` 生成材料图（`!529` 旋转必现；`92edaf0d` 反向步长必现）。
-5. **Exists in `master` / `!529`?**：`master` 存在 (b)+空 context；`!529` 存在 (a)+(b)；**`92edaf0d` L136 (b) OPEN**。
-6. **Affects rotated / unrotated / both?**：(a) Rotated；(b) **Both**。
-7. **Expected physics consequences**：阻碍在旋转系从 Geant4 geantino 重生成全新 24-surface 材料图。
-8. **Existing numerical evidence**：源码 L136 直接确证 + Round 3 报告（反向 geantino 偏差未单独测量）。
-9. **Reproducible test**：输入反向 geantino 步长序列运行 `FaserActsMaterialMapping` 断言起始顶点 $z_F = +4000\text{ mm}$ 且经 `gctx.transformation()` 变换。
-10. **Minimal proposed fix**：绑定 `getNominalGeometryContext()`、用 `gctx.transformation()` 变换 steps/方向、按 `z_length >= 0 ? -4000.0 : +4000.0` 选起点并保留 MT 锁。
-11. **Recommended MR classification**：**MR C**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` & 旧 B2 `CircleFitTrackSeedTool.{h,cxx}`、`CircleFit.cxx`、`LinearFit.h`；最终修复在 **MR B2** (`6127061e`) `Tracking/Acts/FaserActsKalmanFilter/src/{CircleFitTrackSeedTool.h, CircleFitTrackSeedTool.cxx:207–290, CircleFitTrackSeedHelpers.h, CircleFit.cxx, LinearFit.h}`。
+- **数学/物理与程序机制**：
+  1. **静态全局 map 致 AthenaMT `SIGSEGV`**：`s_indexMap`/`s_spacePointMap` 为 `static`，多线程并发写入直接破坏堆内存。
+  2. **去重死循环与稀疏索引**：`selectNonOverlappingSeeds` 未无条件 `pop_front()` 可挂死；屏蔽 cluster 致稀疏索引与 `used_clusters` 错位。
+  3. **共线高动量 `NaN` 排序 UB**：单遍 Taubin 圆拟合在 $R \to \infty$ 出现 $0/0$ 奇异抵消，`getY()` 负根号产 `NaN`，破坏 `std::list::sort` 严格弱序。
+  4. **`Segment` $O(N^2)$ 嵌套循环与空指针（`B2-2`）**：原 `for (i = 1; i < trackParameters()->size(); ++i)` 误嵌套在 `trackStateOnSurfaces()` 循环内，将 `clPositions`/`clMomentum` 重复推入 $N_{\text{TSOS}}\times$（18–24×）且未判 `trackParameters()->at(i) != nullptr`。
+  5. **过早降站回退（`B2-C2`）**：原代码在剔除 `isValid == false` 无效种子前即检查 `if (seeds.size() < 2)`，若 $\ge 2$ 条高站组合无效则永不回退低站，整事例输出 `0` seeds。
+  6. **屏蔽测量污染（`B2-3`）与非法先验未拦截（`BUG-09`）**：原代码在 `maskedLayers`/空 cluster 跳过之前即 `Measurements.push_back`，拉偏 `t_truthHitRatio`；未检验 `m_cov* > 0` 与 `m_std_cluster > 0`。
+- **影响坐标系**：**Both**。
+- **实证证据**：Stage 18 实测 4-thread AthenaMT `master` 直接 **`SIGSEGV`**，修复后 `0 crash`；Stage 04-latest 实测 `110051` 存在 **750 条 `NaN`-chi2 seeds**；`CircleFitTrackSeedFixes_test` 全项通过（覆盖 MT 无静态、密集索引、去重终止、2-pass Taubin + 20 TeV 直线回退、$O(N)$ `extractSegmentClusterParameters`、全高站无效时的降站回退及非法协方差拒绝）。
+- **最小修复**：移除 `static` 改局部变量与密集索引；`selectNonOverlappingSeeds` 无条件 `pop_front()`；`CircleFit` 改 2-pass 中心化 + 20 TeV 直线回退；将 `extractSegmentClusterParameters` 移出 TSOS 循环并判空；在 `go()` 仅压入 `cand.isValid` 种子后再做降站判断；后移 `Measurements.push_back` 至 `maskedLayers` 之后；在 `initialize()` 校验 6 个 `m_cov*` 与 `m_std_cluster` 均满足 `std::isfinite(v) && v > 0.0`。
+- **验证 CTest**：`FaserActsKalmanFilter_CircleFitTrackSeedFixes_test_ctest`（`mrb_seeding_v2` 18/18 PASS）。
+- **目标 MR**：**MR B2** (`6127061e`)。
 
 ---
 
-### `BUG-33` `[Confirmed Bug | Medium]`：`FaserActsMaterialJsonWriterTool` 空 Context + `FaserActsMaterialTrackWriterSvc` 忽略 ROOT 写盘失败 *(92edaf0d 局部残留！)*
+## §5 卡尔曼拟合器、Refit、协方差缺陷与 Phase F-v2 Part 1 单因素归因（`MR B1` `d7e13cca`）
 
-1. **Exact source-code location**：`Tracking/Acts/FaserActsGeometry/src/FaserActsMaterialJsonWriterTool.cxx:42, 54`（全版本）；`FaserActsMaterialTrackWriterSvc.cxx:165–169, 355–364, 431`（全版本）。
-2. **Underlying issue**：(a) `FaserActsMaterialJsonWriterTool` 的 `m_cfg.context` 保持默认空 `Acts::GeometryContext{}`（`!531` `ConfigNew.py` 因设 `processSensitives=False` 暂时避开，但 `.h:49` 默认 `true`，一旦启用即抛 `std::bad_any_cast`）；(b) `!529` `MaterialTrackWriterSvc` 缺旋转 context；(c) 全版本均忽略 `p_tree->Fill()`、`FlushBaskets()`、`AutoSave()`、`Write()` 返回值，写盘失败静默报 `SUCCESS`。
-3. **Mathematical / physical explanation**：`FaserActsDetectorElement::transform(gctx)` 强制 `any_cast<const FaserActsGeometryContext*>`；I/O 返回值忽略导致损坏/截断文件不被作业捕获。
-4. **Trigger conditions**：(a) `processSensitives=true` 导出材料 JSON；(b)(c) 启用 `MaterialTrackWriterSvc` 写 ROOT 文件。
-5. **Exists in `master` / `!529`?**：`master` **YES** (a)(c)；`!529` **YES** (a)(b)(c)；**`92edaf0d` OPEN** (a)(c)。
-6. **Affects rotated / unrotated / both?**：(b) Rotated；(a)(c) **Both**。
-7. **Expected physics consequences**：材料映射导出工具崩溃或静默产出截断 ROOT 文件。
-8. **Existing numerical evidence**：源码直读确证 + `verify_material_and_531.md`。
-9. **Reproducible test**：以 `processSensitives=True` 运行 `FaserActsWriteTrackingGeometryConfigNew.py`；向只读路径运行 `MaterialTrackWriterSvc` 断言 `finalize()` 返回失败。
-10. **Minimal proposed fix**：向 `MaterialJsonWriterTool` 注入 `IFaserActsTrackingGeometryTool` 并设置 `cfg.context = nomGctx.context()`；在 `MaterialTrackWriterSvc` 加 1 行旋转 context 及原子写错标志校验 `Fill() < 0` / `Write() <= 0`。
-11. **Recommended MR classification**：**MR C**。
+### `BUG-23` `[Confirmed Bug | Critical]`：`KalmanFitterTool` 双重仅对角膨胀、未输运 `-10 mm` 平面、`B1-1` `loc0` 反转与 `B1-2` 钳位 `inputVector` 失配
 
----
-
-### `BUG-34` `[Confirmed Bug | Med-High]`：`FaserActsLayerBuilder` 被动层重合、Veto Y 半长笔误与 IFT `±2 mm` 包络越界 *(L111 在 92edaf0d 仍残留！)*
-
-1. **Exact source-code location**：`Tracking/Acts/FaserActsGeometry/src/FaserActsLayerBuilder.cxx:108–134, 111, 225`（`master` & `!529` 三项全在；`92edaf0d` 已修 (1)(3)，L111 仍残留）。
-2. **Underlying issue**：(1) 重合闪烁体/包裹子体未切分，致 `Acts::LayerArrayCreator` 打印 200 条被动层重叠告警；(2) L111 `childshape->getXHalfLength(), childshape->getXHalfLength()` 把 X 半长误传给 Y；(3) L225 固定 `+4_mm` 层厚在 `CONDBR3 + OFLCOND-FASER-06` Run 15000 IFT 对准（位移 `2.43 mm`）下使敏感面越出 approach 边界。
-3. **Mathematical / physical explanation**：重叠层破坏导航层序不变量；位移 `2.43 mm > 2.0 mm` 半厚导致边界检验失败。
-4. **Trigger conditions**：构建 `FASERNU-04`/`FASERNU-05` 几何（(1)(2) 必现）；在 `CONDBR3 + OFLCOND-FASER-06` Run 15000 运行 4-st 几何边界检验（(3) 必现）。
-5. **Exists in `master` / `!529`?**：`master` **YES** (1)(2)(3)；`!529` **YES** (1)(2)(3)；`92edaf0d` **L111 OPEN**。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：大量导航告警、Veto 被动面尺寸偏差、实测数据 IFT 几何越界。
-8. **Existing numerical evidence**：Stage 17/18 V2 实测被动重叠告警 `200 → 0`；Round 2 实测 Run 15000 IFT 偏移 `2.43 mm > 2.0 mm`。
-9. **Reproducible test**：`FaserActsGeometryBoundary_test.py` 在 `FASERNU-04`/`FASERNU-05` + Run 15000 条件下运行。
-10. **Minimal proposed fix**：切分重合子体、将 L111 第二参数改为 `childshape->getYHalfLength()`、引入可配 `IFTLayerEnvelopeMarginMm` 并同步 `CuboidVolumeBuilder::binningRange`。
-11. **Recommended MR classification**：**MR C**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` & 整改前初版 B1 `KalmanFitterTool.{h,cxx}`；最终修复在 **MR B1** (`d7e13cca`) `Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterTool.h:143–146`、`KalmanFitterTool.cxx:88,160,944–1040`、`KalmanFitterHelpers.h`、`python/CKF2Config.py:47–48`。
+- **数学/物理机制**：
+  1. **双重 `10×` 仅对角膨胀（`F2`）**：`master` 在 `getParametersFromTrack` 仅将对角元 `cov(i,i) *= 10`，随后 `fit()` 再整矩阵 `cov *= 10`（净结果：对角 `100×`、非对角 `10×`，把相关系数压扁 $10\times$，撕裂误差椭圆主轴）。
+  2. **未输运 `-10 mm` 参考面与缺 IFT 钳位（`F4a`/`F4b`）**：`master` 把参考面前移 `-10 mm` 却直接拷贝旧平面 `(y, x)` 与协方差，且对 4-station IFT ($z_F \approx -1860\text{ mm}$) 无受限几何边界钳位。
+  3. **`B1-1` 独立 `master` 下 `CurvilinearUVT` `loc0` 反转**：旧 B1 在未合入 MR A Option II 时把 `master` 原始晶圆协方差（`loc0 = +y_F`）塞进 Athena `CurvilinearUVT`（`u_F = -y_F`）再输运至目标面（`u_D = +y_F`），把第 0 行/列乘 `-1` 翻转全部 `loc0` 非对角相关项！将 MR B1 堆叠于 `BASE_A` 并改用 `localPreservingGeoModelToActsCovariance`（`KalmanFitterTool.cxx:998–1014`）彻底消除该缺陷。
+  4. **`B1-2` 钳位 `origin` 未移 `inputVector`**：旧 B1 在 `clampAndMakeTargetPlane` 钳位了 `origin` 后仍把调用方传入的 `inputVector` 直接赋给钳位平面；最终版（`KalmanFitterTool.cxx:1030–1040`）当钳位改变了 `origin` 时同步输运 `inputVector`。
+- **影响坐标系**：**Both**（但下方 Phase F-v2 Part 1 单因素归因证实在 `OFF` 极点奇异系启用 `F2` 会显著伤害多径迹 P4/P3 与 `dtx`，因此 **MR B1 默认门控 `FullMatrixSeedInflation = rotate_acts`、`RefitTransportMode = 2 if rotate_acts else 0`**）。
+- **验证 CTest**：`FaserActsKalmanFilter_KalmanFitterCovarianceInflation_test_ctest`（PASS）。
+- **目标 MR**：**MR B1** (`d7e13cca`)。
 
 ---
 
-### `BUG-35` `[Confirmed Bug | High]`：现役 CVMFS `material-maps-alma9.json` 在 `FASERNU-05`/`FASER-01` GID 漂移丢材料 + 2024 图被动面全 0 与 `NdFeB` Chimera
+### `BUG-24` `[Confirmed Bug | High]`：`CKF2Config.py` / `TI12CKF2Config.py` `covLoc0` 与 `covLoc1` 写反 (`F3`) 及未旋转专用配置范围标注
 
-1. **Exact source-code location**：`/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json` 及 `FaserActsTrackingGeometrySvc.cxx` 标准 GID 装饰逻辑（`master` & `!529`）。
-2. **Underlying issue**：(a) 现役图将 4 硅站硬编码在 `vol={2,25,27,29}`，而在 2025/2026 `FASERNU-05`（插入 PixelPreshower 后硅站移至 `vol={2,26,28,30}`）与 `FASER-01` 中，标准 GID 查表静默丢失 Stations 1–3 共 9 个硅面材料；(b) 现役图 10 个被动面非零 bin 全为 `0/4` 或 `0/30`，且 Stage 15 证实 2024 图存在 SCT 外围 `NdFeB` 磁轭 chimera（`51 X0` 假高峰）并缺失 3 偶极空气盘/2 Dipole0 窗口/2 Trigger 闪烁体。
-3. **Mathematical / physical explanation**：缺失硅材料低估多重散射（低估协方差与拉大 pull）；`NdFeB` 假高峰与缺失被动面在 4-st/宽角径迹上引入系统能损与散射偏差。
-4. **Trigger conditions**：所有 `FASERNU-05`/`FASER-01` 作业触发 (a)；所有使用现役 22-entry 图的作业受 (b) 影响。
-5. **Exists in `master` / `!529`?**：`master` **YES**；`!529` **YES**；`92edaf0d` 通过 `FaserJsonMaterialDecorator` 缓解 (a) 但带 `BUG-31`。
-6. **Affects rotated / unrotated / both?**：**Both**。
-7. **Expected physics consequences**：2025/2026 `FASERNU-05` 硅站材料静默清零；24-surface 升级前 4-station 多重散射预算不完整。
-8. **Existing numerical evidence**：直接解析 CVMFS `material-maps-alma9.json` 证实 10/22 被动面全 0 厚度；Stage 14/15 24-surface `FASERNU-04` 核验 I4 辐射长度 `18.052620 X0` vs G4 `18.052740 X0`（差仅 `0.0007%`）。
-9. **Reproducible test**：在 `FASERNU-05` 下统计装饰后非零材料硅面数（`master` 仅命中 `3/12`）。
-10. **Minimal proposed fix**：**MR A** 在 `TransformingJsonMaterialDecorator` 装饰后若命中 `< 9` 面打印 1 条清晰 `ATH_MSG_WARNING`（不塞 444 行重映射器）；**MR C** 修复 `BUG-31/32/33` 后向 DBRelease/CVMFS 提交分纪元全新 24-surface 材料图。
-11. **Recommended MR classification**：**MR A（1 条诊断告警）+ MR C（全面重生成与多纪元支持）**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `CKF2Config.py:55–56`、`TI12CKF2Config.py:51–52`、`CKF2Alignment.py`、`FaserActsKalmanFilterConfig.py:98–99`；最终实现在 **MR B1** (`d7e13cca`)：`CKF2Config.py:49–77` 与 `TI12CKF2Config.py` 实施 `rotate_acts` 门控 `covLoc0/1` 修正，而仅支持未旋转模式的 `CKF2Alignment.py`（1 行注释）与旧 `FaserActsKalmanFilterConfig.py`（2 行注释，`B1-5`，因 `FaserActsKalmanFilterAlg` 拒绝 `ActsGeometryRotation=True`）明确文档化未旋转限定范围并保留 `master` OFF-mode `covLoc0/1`。
+- **精确数值与物理定义（消除膨胀前后混用）**：
+  - `makeTargetPlaneSurface` 在 OFF 与 ON 双帧均定义目标面 `loc0 = +y_F`（精细弯曲轴，硅条分辨率 $\sigma_{\text{loc0}} = 1.9\times 10^{-2}\text{ mm} = 19\,\mu\text{m}$）、`loc1 = +x_F`（粗糙立体角轴，$\sigma_{\text{loc1}} = 0.9\text{ mm}$），`initial_variance_inflation = [100, 100, 100, 100, 1000]`（标准差放大 `10×`）：
+    - **`master` / OFF 基线（写反）**：膨胀前 `(0.9, 0.019) mm`，膨胀后有效标准差 **`(9.0, 0.19) mm`**（方差 `covLoc0 = 81.0 mm²`, `covLoc1 = 0.0361 mm²`）；`covPhi`：OFF = `100 × (3.3e-2)² = 0.1089 rad²`，ON = `100 × (2.9e-4)² = 8.41e-6 rad²`。
+    - **物理修正（`F3` / ON 默认）**：膨胀前 `(0.019, 0.9) mm`，膨胀后有效标准差 **`(0.19, 9.0) mm`**（方差 `covLoc0 = 0.0361 mm²`, `covLoc1 = 81.0 mm²`）。
+- **影响坐标系**：**Both**（ON 模式下显著收益且 0 refit 失败；OFF 模式下会诱发 `7` 例 `refit_failed` 且 P3 POCA 微降 `-0.750 pp`，故 `CKF2Config.py:66–75` 默认在 `rotate_acts == True` 时启用修正，OFF 保留 `master` 基线）。
+- **实证证据**：Stage 04-latest `110051` 种子跨径迹串扰 `23.52% → 6.30%`；Phase F-v2 Part 1 ON 模式下 `ON_onlyF3` 使 P4 overlay `+0.290 pp`（`small_dY0` `+1.902 pp`）、P3 POCA `+0.650 pp`、`total_errors` `-316`。
+- **验证 CTest**：`FaserActsKalmanFilter_KalmanFitterCovarianceInflation_test_ctest`（PASS）。
+- **目标 MR**：**MR B1** (`d7e13cca`)。
 
 ---
 
-## 潜在隐患（Suspected / Latent Issues：`LAT-01`–`LAT-04`）
+### `BUG-25` `[Confirmed Bug | Critical]`：`!530` `removeIFTClusters` `z < -2000` 100% 失效 (`F5`) + 预更新 `state.chi2() == 0` 死代码 (`F6`) + `B1-6` 无偏残差污染
 
-### `LAT-01` `[Latent Issue | Low]`：`!529` `FaserActsDetectorElement::getDefaultTransformMutexed` 单缓存不校验 `geomodelToActs` 变化
-1. **Location**：`!529` (`da076044`) `Tracking/Acts/FaserActsGeometry/src/FaserActsDetectorElement.cxx:142–159`。
-2. **Issue**：首次调用后将结果缓存于 `m_defTransform`，若同一 `FaserActsDetectorElement` 先后被不同 `geomodelToActs` 调用则返回陈旧变换。
-3. **Math/Physics**：缓存键缺少变换标识。
-4. **Trigger**：单进程多服务单元测试（常规单服务 Athena 作业不触发）。
-5. **Exists in `master` / `!529`?**：仅 `!529`（`92edaf0d` 用双缓存）。
-6. **Affects**：Both（跨帧单进程复用）。
-7. **Impact**：生产为 0，仅潜在影响单进程双帧测试。
-8. **Evidence**：源码直读确证（未测量生产影响）。
-9. **Test**：对同一 `FaserActsDetectorElement` 依次传 `Identity` 与 $R_y(+\pi/2)$ 断言变换不同。
-10. **Fix**：缓存中记录已缓存的 `Acts::Transform3` 或加 `assert` 校验不变。
-11. **MR class**：**MR A**（可选 3 行防呆）。
-
-### `LAT-02` `[Latent Issue | Low]`：`!529` `vec[beamAxis]` 隐式依赖 `Acts::BinningValue` 枚举整数值
-1. **Location**：`!529` (`da076044`) `CuboidVolumeBuilder.cxx:105,251,256`、`FaserActsLayerBuilder.cxx:158`、`FaserActsGeometryBoundaryTestAlg.cxx:48,55`。
-2. **Issue**：直接将 `Acts::BinningValue`（`binX/binZ`）用作 `Eigen::Vector3` 下标。
-3. **Math/Physics**：仅在 ACTS `binX==0, binZ==2` 且旋转为严格 $90^\circ$ 轴置换时正确；若未来引入交叉角等一般旋转将静默失效。
-4. **Trigger**：未来升级 ACTS 枚举顺序或扩展至非轴对齐旋转。
-5. **Exists in `master` / `!529`?**：仅 `!529`。
-6. **Affects**：Rotated（未来一般旋转）。
-7. **Impact**：当前 $R_y(+\pi/2)$ + ACTS v32.0.2 下为 0。
-8. **Evidence**：CVMFS ACTS v32.0.2 头文件核实 `binX=0, binZ=2`。
-9. **Test**：`static_assert(Acts::binX == 0 && Acts::binZ == 2)`。
-10. **Fix**：加 `static_assert` 并在 `FaserActsGeometryContext::beamAxis()` 注释写明仅适用轴对齐 $90^\circ$ 旋转。
-11. **MR class**：**MR A**（1 行 `static_assert` + 注释）。
-
-### `LAT-03` `[Latent Issue | High — Phase E 必防陷阱]`：MR A 剥离 `FaserActsTrackTransport.h` 后 `KalmanFitterTool::getParametersFromTrack` 的 2×2 横向基底往返陷阱
-1. **Location**：Phase E 重构中的 `CreateTrkTrackTool.cxx` 与 `KalmanFitterTool.cxx`（`getParametersFromTrack`）。
-2. **Issue**：当 MR A 在 `CreateTrkTrackTool` 引入 $J_{\text{loc}}^{p\to C} = [U_F, V_F]^\top R_{A\to F}[u_S, v_S]$（随径迹方位角 $\phi_F$ 旋转）并把 `FaserActsTrackTransport.h` 移至 MR B1 时，若 `KalmanFitterTool::getParametersFromTrack` 左上 2×2 块仍用单位阵 $I_2$ 而非逆投影 $J_{\text{loc}}^{C\to p} = (J_{\text{loc}}^{p\to C})^\top$，则即使在**未旋转模式**下 `CKF2 → Trk::Track → Refit` 往返协方差也会被方位角 $\phi_F$ 旋转扭曲。
-3. **Math/Physics**：只有满足 $J_{\text{loc}}^{C\to p} = [u_{p,F}, v_{p,F}]^\top [U_F, V_F]$ 才能保证 $J^{C\to p} J^{p\to C} \equiv I_5$ 精确闭合至 $10^{-15}$。
-4. **Trigger**：MR A 拆分实施时若遗漏该 4 行逆投影。
-5. **Exists in `master` / `!529`?**：架构拆分新风险（Strategist Phase D 发现 B）。
-6. **Affects**：**Both**（破坏 MR A 未旋转 0 漂移铁律）。
-7. **Impact**：未旋转 refit 初始位置协方差异常耦合，导致与 `master` 出现事例差异。
-8. **Evidence**：代数证明 + Phase D 交叉核查（未触发于生产）。
-9. **Test**：编写未旋转 + 旋转双帧 `actsBound → faserCurvilinear → actsBound` 5×5 往返测试，断言 `max|C_out - C_in| < 1e-13`。
-10. **Fix**：在 `geoModelCurvilinearToActsBoundCovariance` 中显式计算 4 行点积 $J_{\text{loc}}^{C\to p} = [u_{p,F}, v_{p,F}]^\top [U_F, V_F]$。
-11. **MR class**：**MR A**（Phase E 实施强制门禁）。
-
-### `LAT-04` `[Latent Issue | Low]`：`92edaf0d` `test_rotated_material_map.py` 触发 8 条未 Merge `ComponentAccumulator` `ERROR`（附已证伪疑点记录）
-1. **Location**：`92edaf0d` `Tracking/Acts/FaserActsGeometry/test/test_rotated_material_map.py`。
-2. **Issue**：部分单测构造 `ComponentAccumulator` 后未调用 `wasMerged()`，析构打印 8 条框架 `ERROR`。
-3. **Math/Physics**：Athena Python 配置对象生命周期卫生问题。
-4. **Trigger**：运行 `test_rotated_material_map.py`。
-5. **Exists in `master` / `!529`?**：仅 `92edaf0d`（Round 3 Low #8）。
-6. **Affects**：Both（仅测试日志）。
-7. **Impact**：无物理影响，但干扰 CI 日志判读。
-8. **Evidence**：Round 3 审阅报告确认 8 条 `ERROR`。
-9. **Test**：运行测试并检查 stderr 无 `ComponentAccumulator was never merged`。
-10. **Fix**：MR A 删除该文件；MR C 保留精简版时补 `acc.wasMerged()`。
-11. **MR class**：**MR C**。
-> *已证伪非缺陷备注*：`!533` `FaserActsLayerBuilder.cxx:84`（`volumeConfig.position = surfacecfg.position`）经 Area 1 逐行核实 `buildLayers:229` 本身由 `trafo * (0,0,layerZ)` 生成，横向恒为 `0.0`，**与显式横向归零逐位等价，不是 Bug**。
+- **源码定位**：基线 `master` (`43dc6000`) & `!529` `TrackFitterFunction.cxx:11,25`；最终修复在 **MR B1** (`d7e13cca`) `Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.h:76–167`、`KalmanFitterTool.cxx:268–310`。
+- **数学/物理机制**：
+  1. **`F5`（`UseStationIdForIFT`）**：`!530` 将 `removeIFTClusters` 条件改为 `z < -2000`，而 `FASERNU-04`/`05` 真实 IFT 位于 $z_F \in [-1915, -1805]\text{ mm}$（中心 `-1860.15 mm`），`z < -2000` 对 **100% 真实 IFT clusters 恒假**。
+  2. **`F6`（`UsePreUpdateInnovationChi2`）**：ACTS `v32.0.2` 在 `GainMatrixUpdater` **之前**调用 `OutlierFinder`，此时 `state.chi2()` 恒为 `0.0`，离群点剔除完全死代码。正确检验量为预更新创新马氏距离平方 $\chi^2_{\text{innov}} = r^\top (V + H P_{\text{pred}} H^\top)^{-1} r > 10000 \cdot \text{dim}$（带单轴 `eBoundPhi` 周期包裹守卫 `B1-7` 与 `LDLT` 奇异性检查）。
+  3. **`B1-6`（`getUnbiasedResidualImpl` 离群点污染）**：旧 B1 激活 `F6` 后，`getUnbiasedResidualImpl` 返回所有带 `OutlierFlag` 的 state，把其他站点因 $\chi^2 > 10000$ 剔除的 hit 混入目标层的无偏残差。最终版（`KalmanFitterTool.cxx:278–310`）在无偏残差评估中将 `StateChiSquaredPerNumberDoFCut` 设为 `+inf` 并二次核对 `isExplicitlyExcludedCluster(cluster)`。
+- **影响坐标系**：**Both**（`F5` 与 `F6` 在 OFF 与 ON 默认全开）。
+- **实证证据**：`KalmanFitterCovarianceInflation_test` 实测 `F5` 将真实 IFT 剔除率从 `0%` 提至 `100%`、`F6` 在真实 ACTS `KalmanFitter` 正确剔除 `120σ` 离群点、`B1-6` 不混入非目标站点；Phase F-v2 Part 1 实测 `OFF_onlyF6` 相对 `OFF_Base` 在 P4/P3/3-st/4-st 上 **`0.000 pp` 零退化**（证伪了早期对 `F6` 导致 P3/P4 损失的猜测）。
+- **验证 CTest**：`FaserActsKalmanFilter_KalmanFitterCovarianceInflation_test_ctest`（PASS）。
+- **目标 MR**：**MR B1** (`d7e13cca`)。
 
 ---
 
-## 数值限制（Numerical Limitations：`NUM-01`–`NUM-03`）
+### §5.1 Phase F-v2 Part 1（`192/192` 分片）`MR B1` 精确单因素归因（`F2`–`F6`，OFF vs ON）
 
-### `NUM-01` `[Numerical Limitation]`：未旋转坐标系 $\theta_F \to 0$ 球面极点奇异性
-1. **Location**：ACTS 球坐标绑定参数表示（`CKF2`、`CircleFitTrackSeedTool`、`KalmanFitterTool`、`CurvilinearCovarianceTransforms.h`）。
-2. **Issue**：束流沿 $+z_F$ 时前向径迹倾角 $\theta_F \sim 0.3\text{--}3\text{ mrad}$，$\sin\theta_F \sim 10^{-3}$ 造成 $\delta\phi_F = \delta\alpha_\perp / \sin\theta_F$ 放大 $10^3\times$ 且 $(\phi_F, \theta_F)$ 极强相关。
-3. **Math/Physics**：球坐标在极点非正则，一阶线性化误差传播与非整矩阵协方差操作条件数急剧恶化；边界转换时需用精确 $SO(2)$ 视差旋转配 `kAngularJacobianMinSinTheta = 1e-12 rad` 正则化。
-4. **Trigger**：`GeometryRotation = False` 下所有前向小角径迹（尤其高动量微角与 4-station 长臂）。
-5. **Exists in `master` / `!529`?**：坐标卡固有数学特性（`--rotateACTS` 从根源规避）。
-6. **Affects**：Unrotated only。
-7. **Impact**：叠加 `BUG-08` 时引爆 `4ST>3ST` 倒挂与 `7.64×` TeV mis-ID；即使修复 `BUG-08`，赤道旋转卡仍具备最优条件数与解耦角先验。
-8. **Evidence**：S04/S08/S09/S16/S17/S18 全量对比；`3db5c791` 反例 `dF=(0, 5e-7, √(1-2.5e-13))` 中心差分闭合验证。
-9. **Test**：`CurvilinearCovarianceTransforms` 极点反例 `theta_F = 5e-7 rad` 中心有限差分测试。
-10. **Fix**：启用 `--rotateACTS`（MR A）并在边界转换采用通用 $SO(2)$ 视差旋转。
-11. **MR class**：**MR A 核心存在动机**。
+数据来源：冻结档案 `/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/validation_runs/phase_f_v2_part1/report/phase_f_summary.json`（16 臂 × 12 分片 = 192 分片，100% 完成，`0` refit closure 失败；样本含 3-st/4-st $\mu^\pm$ 前/后向各 1,000 事例、P3 暗光子 2,000 事例、P4 双径迹 overlay `110,875` 事例）：
 
-### `NUM-02` `[Numerical Limitation]`：S1→S2 弦角偏置与紧 `covPhi` 耦合定律（Phase D 关键发现）
-1. **Location**：`CircleFitTrackSeedTool.cxx`（原生 S1→S2 割线弦角）与 `CKF2Config.py`（`sigma_phi` 先验）。
-2. **Issue**：在不含 `UseLocalTangent` 的原生圆拟合种子中，弯曲径迹 S1→S2 弦角相对 S1 真实切线存在确定性偏角 $\Delta\phi_{\text{chord}}(p) = \Lambda_1 / p$（Stage 11 测定 $\Lambda_1 = 85.59\text{ MeV}\cdot\text{rad}$），在 $20\text{--}30\text{ GeV}$ 达 `2.85–4.28 mrad`。
-3. **Math/Physics**：若强行把旋转先验压至调优值 `sigma_phi = 1.0e-4`（$\sigma_{\phi,\text{eff}} = 1.00\text{ mrad}$）而不开 `UseLocalTangent`，低动量种子将偏离先验中心 **$2.85\sigma\text{--}4.28\sigma$**；而采用零调优各向同性 `sigma_phi = sigma_theta = 2.9e-4`（$\sigma_{\phi,\text{eff}} = 2.90\text{ mrad}$）时，$30\text{ GeV}$ 仅 $0.98\sigma_{\text{eff}}$，天然安全。
-4. **Trigger**：紧 `covPhi = 1e-6` 且关闭 `UseLocalTangent` 下的 $p \lesssim 50\text{ GeV}$ 弯曲径迹。
-5. **Exists in `master` / `!529`?**：基础物理几何定律（指导 MR A 选型）。
-6. **Affects**：Rotated（紧 `covPhi` 时）。
-7. **Impact**：无切线角下误用 `1.0e-6` 会在低动量段损失 `1.01%–2.08%` 电荷识别效率。
-8. **Evidence**：Stage 09 表 2B（`<20 GeV` $1\sigma_{\text{eff}}$ 覆盖率：`pt5_sym29 98.2%` vs `pt3_aniso10 93.6%`）+ Stage 10/11 低动量 charge-ID 消融。
-9. **Test**：低动量 `100116+17` 对比 `2.9e-4` vs `1.0e-4`（关闭 `UseLocalTangent`）。
-10. **Fix**：**MR A 采用零调优 `sigma_phi = sigma_theta = 2.9e-4`**；**MR D** 将 `sigma_phi = 1.0e-4` 与 `UseLocalTangent = True` 成对引入。
-11. **MR class**：**架构约束（MR A vs MR D 拆分边界）**。
+| 臂名（相对基线变更） | 3-st 前向效 / $\sigma(\Delta p/p)$ / $\sigma(\Delta t_x)$ | 4-st 前向效 / 后向效 / $\ge 1\text{ TeV}$ 错号 | P3 效 / 有效 POCA（$\Delta$） | P4 Overlay `c2R`（$\Delta$） / `small_dY0` | Refit 失败 / `ERROR` / `WARNING` |
+| --- | --- | --- | --- | --- | --- |
+| **`OFF_Base`**（基线 `BASE_A` OFF） | `93.810%` / `0.0959` / **`0.609 mrad`** | `89.353%` / `93.813%` / `6/213 (2.82%)` | `75.683%` / **`71.200%`** (`1,424`) | **`91.613%`** (`101,576`) / `85.665%` | `0` / `1,471` / `25,055` |
+| **`OFF_onlyF2`**（仅开全矩阵 `cov*=10`） | `93.673%` / `0.0722` / **`0.761 mrad`** | `89.784%` / `94.245%` / `4/213 (1.88%)` | `75.529%` / **`58.700%` (`-12.500 pp`, `-250`)** | **`89.333%` (`-2.280 pp`)** / `81.935%` | `0` / `1,468` / `25,055` |
+| **`OFF_onlyF3`**（仅修 `covLoc0/1`） | `93.810%` / `0.0938` / `0.638 mrad` | `89.784%` / `93.237%` / `5/210 (2.38%)` | `75.836%` / `70.450%` (`-0.750 pp`) | `91.717%` (`+0.104 pp`) / `86.759%` | **`7`** / `1,332` / `24,973` |
+| **`OFF_onlyF4a`**（仅开 `TransportMode=1`） | `93.810%` / `0.0971` / `0.620 mrad` | `89.353%` / `93.237%` / `6/213 (2.82%)` | `75.708%` / `71.300%` (`+0.100 pp`) | `91.603%` (`-0.010 pp`) / `85.620%` | `0` / `1,474` / `25,056` |
+| **`OFF_onlyF4b`**（仅开 `TransportMode=2`） | `93.810%` / `0.0971` / `0.620 mrad` | `89.353%` / `93.237%` / `6/213 (2.82%)` | `75.708%` / `71.300%` (`+0.100 pp`) | `91.603%` (`-0.010 pp`) / `85.620%` | `0` / `1,471` / **`24,067`** |
+| **`OFF_onlyF6`**（仅开预更新创新 $\chi^2$） | `93.810%` / `0.0959` / `0.609 mrad` | `89.353%` / `93.813%` / `6/213 (2.82%)` | `75.683%` / `71.200%` (`+0.000 pp`) | `91.613%` (`+0.000 pp`) / `85.665%` | `0` / `1,468` / `25,053` |
+| **`OFF_noF2`**（`FullB1` 去掉 `F2`） | `93.810%` / `0.0933` / **`0.643 mrad`** | `89.209%` / `92.374%` / `4/210 (1.90%)` | `75.810%` / `69.900%` (`-1.300 pp`) | **`91.703%` (`+0.090 pp`)** / `86.744%` | `7` / `1,330` / `23,992` |
+| **`OFF_FullB1`**（OFF 全开 `F2+F3+F4b+F5+F6`） | `93.673%` / `0.0768` / **`0.790 mrad`** | `90.360%` / `94.532%` / `2/210 (0.95%)` | `75.223%` / **`59.750%` (`-11.450 pp`)** | **`89.321%` (`-2.292 pp`)** / `82.235%` | `7` / `1,330` / `23,991` |
+| **`ON_Base`**（基线 `BASE_A` ON） | `94.498%` / `0.0691` / **`0.600 mrad`** | `93.525%` / `93.094%` / `2/212 (0.94%)` | `77.826%` / **`75.800%`** (`1,516`) | **`92.528%`** (`102,590`) / `86.923%` | `0` / `1,642` / `25,148` |
+| **`ON_onlyF2`**（ON 仅开 `F2`） | `94.498%` / `0.0698` / `0.617 mrad` | **`94.820%` (`+1.295 pp`)** / **`94.388%` (`+1.295 pp`)** / `1/212` | `77.826%` / `75.900%` (`+0.100 pp`) | `92.530%` (`+0.003 pp`) / `86.908%` | `0` / `1,642` / `25,148` |
+| **`ON_onlyF3`**（ON 仅开 `F3`） | `94.360%` / `0.0683` / `0.612 mrad` | `93.381%` / `92.086%` / `2/211 (0.95%)` | `77.826%` / **`76.450%` (`+0.650 pp`)** | **`92.818%` (`+0.290 pp`)** / **`88.826%`** | `0` / **`1,326`** / `24,965` |
+| **`ON_noF3`**（ON `F2+F4b+F5+F6`） | `94.498%` / `0.0690` / `0.615 mrad` | `94.820%` / `95.252%` / `1/212 (0.47%)` | `77.826%` / `75.900%` (`+0.100 pp`) | `92.530%` (`+0.003 pp`) / `86.908%` | `0` / `1,642` / `24,180` |
+| **`ON_FullB1`**（**MR B1 ON 默认**） | `94.360%` / `0.0684` / `0.618 mrad` | **`94.676%` (`+1.151 pp`)** / **`94.388%` (`+1.295 pp`)** / **`0/211 (0.00%)`** | `77.851%` / **`76.500%` (`+0.700 pp`, `+14`)** | **`92.821%` (`+0.293 pp`, `+325`)** / **`88.826%` (`+1.902 pp`)** | **`0`** / **`1,326` (`-316`)** / **`24,010` (`-1,138`)** |
 
-### `NUM-03` `[Numerical Limitation]`：固定对角 Seed Prior 跨全动量谱、2-Station 种子与非高斯重尾的固有边界
-1. **Location**：`CKF2Config.py` 静态对角 `covPhi`/`covTheta` 先验模型。
-2. **Issue**：实测旋转系 $\Delta\phi_A$ 满足 $\sigma_{\text{IQR68}}(p) = \sqrt{(22.2\,\mu\text{rad})^2 + (6.61\text{ MeV}/p)^2}$ 且 2-st 种子宽达 `493–1,051 μrad`、呈重尾 Student-$t$（$\nu = 1.03\text{--}2.27$），任何单一静态常量都是高低动量与 2-st/3-st 间的折中。
-3. **Math/Physics**：多重散射 $\propto 1/p$ 与电子硬韧致辐射非高斯尾决定最优先验应随 $(p_{\text{seed}}, N_{\text{stations}})$ 动态缩放或采用 GSF。
-4. **Trigger**：极低动量（`<20 GeV`）、超近距缺 St.1 段的 2-st 种子及硬辐射 $e^\pm$。
-5. **Exists in `master` / `!529`?**：全版本固有建模简化。
-6. **Affects**：**Both**（旋转系解耦后才具备进一步自适应化条件）。
-7. **Impact**：固定 `2.9e-4` 或 `1.0e-4` 已达 `>94%` 双径迹效率；自适应协方差属未来增量优化。
-8. **Evidence**：Stage 09 Phase 2（15 万+ $\mu^\pm$ + 7.5 万 $A'$ + $K_S$）精确标度拟合。
-9. **Test**：分动量箱与 2-st/3-st 检验 seed pull 分布宽度。
-10. **Fix**：当前阶段保持静态先验，未来可在独立研究分支探索 $p$-dependent `covPhi` 或 GSF。
-11. **MR class**：**未来研究（不进当前 MRs）**。
+**核心物理结论（为什么 `F2` 在 OFF 退化而在 ON 全面受益）**：
+1. **OFF 模式退化 100% 由 `F2` 驱动**：单因素 `OFF_onlyF2` 精确复现了旧 `A1` 的全部损失（P4 overlay **`-2.280 pp`**、P3 POCA **`-12.500 pp`**、`sigma(Delta t_x)` 由 **`0.609 → 0.761 mrad`**），而留一法 `OFF_noF2` 立刻恢复全部三项指标（P4 `+0.090 pp`、P3 POCA `-1.300 pp`、`dtx = 0.643 mrad`）。`F6` 贡献 `0.000 pp`、`F4a/b` 贡献 `-0.010 / +0.100 pp`、`F3` 在 P4 为正 `+0.104 pp`。
+2. **数学根因**：在未旋转 OFF 极区（$\theta_F \to 0$，`covPhi = 0.1089 rad²`），CKF 输出协方差的 $(\phi_F, \theta_F)$ 块严重病态耦合（$\kappa(C) \gg 10^{10}$）。`master` 的 `100×` 对角膨胀虽然扭曲相关系数，却无意中把病态初始先验“松绑”了 `10×`，让 refit 能够从极区畸变中挣脱。改为单次整矩阵 `10×` (`F2`) 后，refit 过度信任带极区相关畸变的 CKF 初值，反而拉宽非弯曲面角分辨率 `sigma(Delta t_x)`（`0.609 → 0.761 mrad`），并把近距双径迹（P4）与硬辐射 $e^+e^-$（P3）的 refit 推入局部次优解，使 POCA 顶点失效率激增 `12.50 pp`。
+3. **ON 模式零退化且全面增益**：在赤道旋转系（$\theta_A \approx \pi/2$，`covPhi = 8.41e-6 rad²`），CKF 协方差良态无极点奇异，**`ON_FullB1` (`F2+F3+F4b+F5+F6`) 同时获得 `F2` 的 4-station 效率（`+1.151 / +1.295 pp`）与动量/电荷识别增益（`qmis_ge1TeV: 2/212 → 0/211`）、`F3` 的 P4 overlay（`+0.293 pp`, `small_dY0 +1.902 pp`）与 P3 POCA（`+0.700 pp`）增益，以及 `F4b` 的日志减噪（`0` refit 失败、`-316` ERROR、`-1,138` WARNING）**。因此 `MR B1` (`d7e13cca`) 按 `ActsGeometryRotation` 门控 `F2/F3/F4b`、双帧常开 `F5/F6`，是唯一由数据闭环锁定的最优策略。
 
 ---
 
-## 重建调优与架构选择（Reconstruction Tuning Choices：`TUNE-01`–`TUNE-05`）
+## §6 可选平滑与种子调优诊断（`MR D` `74a3e030` — 默认 OFF，非强制缺陷修复）
 
-### `TUNE-01` `[Tuning Choice]`：旋转系零调优各向同性 `2.9e-4` (`8.41e-6`) vs 各向异性调优 `1.0e-4` (`1.0e-6`)
-1. **Location**：`CKF2Config.py` & `TI12CKF2Config.py`。
-2. **Issue**：在去除极点放大（`0.1089 → 8.41e-6`）后，是否进一步将 `sigma_phi` 从 `2.9e-4` 压紧至 `1.0e-4` 属于重建调优选择而非坐标旋转必需项。
-3. **Math/Physics**：`2.9e-4` 为纯赤道对称等价（0 调参）；`1.0e-4` 利用弯曲面硅条 `2.9×` 高精度进一步压窄竖直寻迹窗。
-4. **Trigger**：`--rotateACTS` 开启时。
-5. **Exists in `master` / `!529`?**：`!529` 两者皆未做（留 `0.1089`）；`92edaf0d` 选 `1.0e-4`。
-6. **Affects**：Rotated only。
-7. **Impact**：Stage 09 Phase 3 证实 `2.9e-4` 已拿下 99% 收益（`94.304%` vs `94.358%`），`1.0e-4` 的额外边际收益为 `+0.02–0.18 pp`（且必须配合 `UseLocalTangent`）。
-8. **Evidence**：Stage 09 表 3A/3B（470,667 对角 overlay + 120k MC24）。
-9. **Test**：Phase F `B3` (`2.9e-4`) vs `B7` (`1.0e-4 + UseLocalTangent`)。
-10. **Fix**：**MR A 用零调优 `sigma_phi = sigma_theta`（`2.9e-4`）**；`1.0e-4` 随 `UseLocalTangent` 归入 **MR D**。
-11. **MR class**：**MR A (`2.9e-4`) + MR D (`1.0e-4`)**。
+> **分类声明**：`MR D`（`1f814219` + `74a3e030`）所引入的 `UseLocalTangent`、`SeedBFieldTesla`、`anisotropicRotatedCovPhi` 与 `IsolateCandidateSmoothing` 均属 **可选重建调优/诊断特性（全部默认 `False` / 保持基线）**，不属于阻断合并的程序缺陷。本节仅记录在审查该可选分支自身实现时发现并闭环的两项代码缺陷（`BUG-26`、`BUG-27`），调优属性单列于 §8。
 
-### `TUNE-02` `[Tuning Choice]`：`UseLocalTangent` + `SeedBFieldTesla = 0.473662 T`
-1. **Location**：`CircleFitTrackSeedTool.cxx`、`CircleFitTrackSeedHelpers.h`（`92edaf0d`）。
-2. **Issue**：将圆拟合名义场从 `0.55 T` 标定为 S1–S3 帐篷核积分有效场 `0.473662 T`（解析闭包 `0.473654 T`），并用解析圆切线替代 S1→S2 弦角。
-3. **Math/Physics**：`B_eff` 消除 `+16.1%` seed 动量正偏（但固定 hits 后最终 KF 动量仅偏移 `-0.0335%`）；解析切线降低弦角偏置 `18–40×`。
-4. **Trigger**：启用对应开关时。
-5. **Exists in `master` / `!529`?**：仅 `92edaf0d`（`tuned` preset）。
-6. **Affects**：`B_eff` 影响 Both；`UseLocalTangent` 主要在紧 `covPhi`（Rotated）下显著。
-7. **Impact**：紧 `covPhi=1e-6` 下挽回低动量 charge-ID `+1.01% / +1.12% / +2.08%`；对高动量主效率影响微小。
-8. **Evidence**：Stage 04-latest / Stage 10 / Stage 11。
-9. **Test**：`CircleFitTrackSeedFixes_test`（`testUseLocalTangentForwardAndBackward`、`testSeedBFieldTesla`）。
-10. **Fix**：完全剥离出 MR A，成对放入 **MR D**。
-11. **MR class**：**MR D**。
+### `BUG-26` `[Confirmed Bug in Optional Feature | Major]`：`CandidateSmoothingHelpers` RTS 重平滑回滚缺 SPD 正定性检验 (`D2-1`)
 
-### `TUNE-03` `[Tuning Choice]`：`IsolateCandidateSmoothing`（CKF2 多候选私有态 RTS 重平滑）
-1. **Location**：`CKF2.{h,cxx}`（`92edaf0d`）。
-2. **Issue**：ACTS `VectorMultiTrajectory` 同 seed 多候选共享上游 state slot，后一条候选的反向 RTS smoother 会覆写前一条候选在诊断 `states` 树中的逐层平滑态。
-3. **Math/Physics**：仅影响 CKF 诊断树中的逐层 `smoothed` 态与少量 `rMax` 元数据，**不改变经 `KalmanFitterTool` 独立重拟合后的最终径迹动量与参数**。
-4. **Trigger**：开启 `IsolateCandidateSmoothing = True` 且写出 CKF `states` 树。
-5. **Exists in `master` / `!529`?**：仅 `92edaf0d`。
-6. **Affects**：**Both**（仅诊断态）。
-7. **Impact**：零最终重建物理改动；消除九层诊断图平滑态覆写假象。
-8. **Evidence**：Stage 04 workbook + `CandidateIsolatedSmoothing_test.cxx`。
-9. **Test**：`CandidateIsolatedSmoothing_test`。
-10. **Fix**：剥离出 MR A，归入 **MR D**（或 **MR B3** 诊断增强）。
-11. **MR class**：**MR D**。
+- **源码定位**：整改前初版 D2 `CandidateSmoothingHelpers.h:52–73`；最终修复在 **MR D** (`74a3e030`) `Tracking/Acts/FaserActsKalmanFilter/src/CandidateSmoothingHelpers.h:29–53`。
+- **数学/物理机制**：RTS 反向平滑方程 $C_k^s = C_k^f + G_k(C_{k+1}^s - C_{k+1}^p)G_k^\top$ 含矩阵减法，数值精度损失可产生**有限但负对角或非正定（non-SPD）协方差**，旧版仅查 `smoothedCovariance().allFinite()` 会把损坏协方差提交回轨迹态，导致下游 `RootTrajectoryStatesWriterTool` 产出 `NaN` pull 或 `KalmanFitterTool::fit(TrackProxy)` 奇异。
+- **影响坐标系**：**Both**（仅在用户显式启用 `IsolateCandidateSmoothing = True` 时生效）。
+- **实证证据**：`selfaudit_mrb_mrd.md` `D2-1`；`CandidateIsolatedSmoothing_test` 实测覆盖 `Eigen::LDLT` 拒绝负对角/非正定平滑协方差并原子回滚。
+- **最小修复**：新增 `isPositiveDefiniteCovariance`（对称化 + 正对角检查 + `Eigen::LDLT<Acts::BoundMatrix>` 严格正定验证），校验失败时原子回滚全部共享态。
+- **验证 CTest**：`FaserActsKalmanFilter_CandidateIsolatedSmoothing_test_ctest`（`mrd_v2` 20/20 PASS）。
+- **目标 MR**：**MR D** (`74a3e030`，可选功能，默认 OFF)。
 
-### `TUNE-04` `[Tuning Choice]`：`initialVarianceInflation[4] = 1000`（拒绝历史旋转分支 `100,000`）
-1. **Location**：`CKF2Config.py`（`master 43dc6000`、`!529 da076044`、`92edaf0d` 均为 `1000`）。
-2. **Issue**：历史旋转分支（`!521` 等）曾将 `q/p` 膨胀因子放大至 `100,000`，导致 S1L2/S2L0 预测动量左尾发散。
-3. **Math/Physics**：过度放大初始 $q/p$ 方差使前向滤波在首两站对单层散射过度敏感。
-4. **Trigger**：若误将 `initialVarianceInflation[4]` 改为 `100,000`。
-5. **Exists in `master` / `!529`?**：当前三者均已安全保持 `1000`。
-6. **Affects**：**Both**。
-7. **Impact**：保持 `1000` 避免 `36%` S1L2/S2L0 左尾发散。
-8. **Evidence**：Stage 04-latest 消融实测。
-9. **Test**：配置检查断言 `initial_variance_inflation == [100, 100, 100, 100, 1000]`。
-10. **Fix**：保持现状（0 diff）。
-11. **MR class**：**MR A（保持不变）**。
+---
 
-### `TUNE-05` `[Tuning / Architectural Choice]`：默认 `--rotateACTS` OFF、去膨胀与消融归因解耦
-1. **Location**：`faser_reco.py`、`faser_ntuple_maker.py`、`FaserActsGeometryConfigFlags.py`、`CKF2Config.py`。
-2. **Issue**：(a) 默认开启旋转或引入 `TrackingPreset` / `LegacyRotatedTrackInput` / `.json.gz` 会破坏生产稳定性并加重评审负担；(b) `92edaf0d` 将 `covPhi` 绑定于 `GeometryRotation`，导致默认旋转 vs 未旋转对比混杂“坐标旋转 + 先验变化 + 材料图变化”（Round 3 Finding #3）。
-3. **Math/Physics**：软件架构与科学消融归因规范。
-4. **Trigger**：所有 MR 评审与 Phase F 物理报告。
-5. **Exists in `master` / `!529`?**：`!529` 已默认 OFF；消融混杂叙事存在于 `92edaf0d` 描述。
-6. **Affects**：**Both**。
-7. **Impact**：默认 OFF 保证 MR A 零生产风险（`B2 == B0` 零漂移门禁）；正交 8 臂验证（`B0..B7`）彻底解耦坐标旋转、先验、拟合器与调优各自的物理贡献。
-8. **Evidence**：Andrea / Pawan `!523`/`!529` 评审记录 + Round 3 Finding #3。
-9. **Test**：Phase F `B2` (`MR A` OFF) vs `B0` (`master`) 0 事例差异门禁；`B5` vs `B4`（同已修 Fitter + 同修 `covLoc0/1`）纯坐标旋转对照。
-10. **Fix**：统一采用 `--rotateACTS`（默认 `False`）与 `TrackingGeometry.ActsGeometryRotation`；删除 `TrackingPreset`、`LegacyRotatedTrackInput` 与 `.json.gz`；在 MR 描述中严格区分各项独立消融。
-11. **MR class**：**MR A 架构铁律**。
+### `BUG-27` `[Confirmed Bug in Optional Feature | Minor]`：`circleLocalTangentAtZ` 极端转折斜率误杀有效种子 (`D1-1`) + `anisotropicRotatedCovPhi` OFF 静默忽略 (`D1-2`)
+
+- **源码定位**：整改前初版 D1 `CircleFitTrackSeedHelpers.h:106–112,279–295`、`CKF2Config.py:55–62`；最终修复在 **MR D** (`1f814219`) `Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h`、`python/CKF2Config.py:52–68`。
+- **数学/物理机制**：(a) 圆弧接近转折点 `|dyCenter| ≈ 1e-9` 时 `dydz = -dz / dyCenter` 超 $10^6$，原代码导致 `hasSafeDirectionZ` 把整条有效种子判为 `isValid = false` 而非回退割线方向；(b) 关闭旋转时传入 `anisotropicRotatedCovPhi=True` 被静默忽略。
+- **影响坐标系**：**Both** / **ON**（仅在用户显式开启可选参数时触发）。
+- **实证证据**：`selfaudit_mrb_mrd.md` `D1-1`/`D1-2`；`CircleFitTrackSeedFixes_test` 覆盖 `UseLocalTangent` 极端斜率回退与 `SeedBFieldTesla` 校验。
+- **最小修复**：在 `circleLocalTangentAtZ` 内部校验 `hasSafeDirectionZ(cand)`，越界时安全回退 `fallbackDir`；在 `CKF2Config.py:68` 对 OFF 下传入 `anisotropicRotatedCovPhi=True` 打印明确警告。
+- **验证 CTest**：`FaserActsKalmanFilter_CircleFitTrackSeedFixes_test_ctest`（`mrd_v2` 20/20 PASS）。
+- **目标 MR**：**MR D** (`1f814219`，可选功能，默认 OFF)。
+
+---
+
+## §7 未触及上游独立缺陷与潜在隐患（Scope Isolation & Latent Issues）
+
+### 7.1 未触及上游包缺陷（独立 Follow-up，不混入当前 8 个 MR）
+
+| ID | 类别 / 严重度 | 源码位置 (`master 43dc6000`) | 机制与实测证据 | 规划归属 |
+| :-: | :-: | --- | --- | :-: |
+| `BUG-UP1` | Confirmed / **Critical** | `Tracker/TrackerRecAlgs/TrackerSegmentFit/src/SegmentFitAlg.h:187,188,286` | `AthReentrantAlgorithm` 内声明 3 个可写 `static`（`zCenter`/`nClusters`/`nEdgeStrips`）。Stage 18 200 事例 4 线程 AthenaMT 实测 **`46/200` 事例漂移（`max 8,412 mm`）**；固定 `Segments` 后下游 ACTS 链 `200/200` 逐位一致。 | Follow-up **MR B4** |
+| `BUG-UP2` | Confirmed / High | `Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx:100–315` | 共享 hit 漏模块 ID (`M2`)；4-st 短径迹 (`IFT+S1+S2`) 错杀 3-st 长径迹 (`S1+S2+S3`) (`M3`，Stage 16B 10k 金丝雀修复可挽救 `+86` unrot / `+56` rot 长径迹且 `0` 损失)；`SeenByBoth` 内层 `continue` 缺陷 (`M4`)；缺 `ndof <= 0` 守卫 (`M5`)。 | Follow-up **MR B5** |
+| `BUG-UP3` | Confirmed / Low-Med | `AlignmentTrackFinderAlg.cxx:105,163`（未编入默认 `package_filters.txt`） | `AthReentrantAlgorithm::execute() const` 内非原子 `nTotal++`/`nPassed++` 竞态。 | Follow-up |
+
+### 7.2 潜在隐患（`LAT-01`–`LAT-03`）
+
+| ID | 域 | 源码位置 | 说明与处置状态 |
+| :-: | :-: | --- | --- |
+| `LAT-01` | §1 | `FaserActsDetectorElement.cxx:140–160` | `getDefaultTransformMutexed` 单缓存不检验后续调用的 `geomodelToActs` 变化；常规单服务作业为 0 影响，单进程跨帧测试需避免跨服务共享同一 `FaserActsDetectorElement`。 |
+| `LAT-02` | §1 | `CuboidVolumeBuilder.cxx`、`FaserActsLayerBuilder.cxx` | `vec[beamAxis]` 隐式依赖 ACTS `binX==0, binZ==2` 与 $90^\circ$ 轴对齐旋转；已在 `FaserActsGeometryContext` 注明作用域（未来非轴对齐交叉角需一般矢量投影）。 |
+| `LAT-03` | §1 | `CurvilinearCovarianceTransforms.h` & `FaserActsExtrapolationTool.cxx:434` | (a) 若将旋转系极小 $\theta_F \to 0$ 径迹的完整 `CurvilinearUVT` 协方差序列化，受 `1e-12 rad` 正则化影响 `cov(phi_F, phi_F)` 可达 `1e18`（**Option II 保持局域块恒等已绕开该放大**）；(b) 倾斜面磁场曲率二阶项在小角度可忽略，已在头文件文档化；(c) `propagateToGeoModelPlane` 默认 `muon()` 假设 (`|q|=1`)，仅作用于电荷为 $\pm 1$ 的主流 FASER 径迹。 |
+
+---
+
+## §8 固有数值限制与调优/架构选择（非程序缺陷）
+
+### 8.1 固有数值限制（`NUM-01`–`NUM-03`）
+
+| ID | 类别 | 物理/数学机制与实证依据 | 架构指导意义 |
+| :-: | :-: | --- | --- |
+| `NUM-01` | Numerical Limitation | **未旋转系 $\theta_F \to 0$ 球面极点奇异性**：束流沿 $+z_F$ 时前向径迹 $\theta_F \sim 0.3\text{–}3\text{ mrad}$，$\delta\phi_F = \delta\alpha_\perp / \sin\theta_F$ 放大 $10^3\times$ 且 $(\phi_F, \theta_F)$ 极强耦合。如 `BUG-07`（P3 e573 `err_PHI = 56,262 rad`）与 §5.1（`OFF_onlyF2`）所示，极区病态矩阵会放大任意 $10^{-15}$ 扰动或协方差紧缩。 | **MR A** 启用 `--rotateACTS` 的根本物理动机。 |
+| `NUM-02` | Numerical Limitation | **S1→S2 弦角偏置与紧 `covPhi` 物理耦合定律**：无 `UseLocalTangent` 时原生圆拟合弦角存在确定性偏角 $\Delta\phi_{\text{chord}} = 85.59\text{ MeV}/p$（`20–30 GeV` 达 `2.85–4.28 mrad`）。单独将 `sigma_phi` 压至 `1.0e-4`（`1.0 mrad`）会令低动量种子偏离 $2.85\text{–}4.28\sigma$，损失 `1.01–2.08%` 电荷识别效率；采用零调优 `2.9e-4`（`2.9 mrad`）则天然安全（`<20 GeV` $1\sigma$ 覆盖 `98.2%` vs `93.6%`）。 | **MR A** 锁定零调优 `sigma_phi = sigma_theta = 2.9e-4`；**MR D** 强制将 `anisotropicRotatedCovPhi` 与 `UseLocalTangent=True` 成对绑定。 |
+| `NUM-03` | Numerical Limitation | **静态对角先验跨全动量/重尾边界**：旋转系实测 $\Delta\phi_A$ 宽满足 $\sqrt{(22.2\,\mu\text{rad})^2 + (6.61\text{ MeV}/p)^2}$、2-st 宽达 `493–1,051 µrad` 且呈 Student-$t$ 重尾（$\nu = 1.03\text{–}2.27$），单一常量先验总在高低动量与 2-st/3-st 间折中。 | 未来独立研究（$p$-dependent prior / GSF），不进当前 MR 链。 |
+
+### 8.2 重建调优与架构选择（`TUNE-01`–`TUNE-05`）
+
+| ID | 类别 | 内容与定量边界 | 归属 |
+| :-: | :-: | --- | :-: |
+| `TUNE-01` | Tuning Choice | 旋转系零调优各向同性 `sigma_phi = sigma_theta = 2.9e-4` (`covPhi = 8.41e-6 rad²`) 已取得 99% 旋转收益（`94.304%`）；进一步压紧至各向异性 `1.0e-4` (`1.0e-6 rad²`) 额外增益仅 `+0.02–0.18 pp` 且必须配 `UseLocalTangent`。 | **MR A (`2.9e-4`)** vs **MR D (`1.0e-4`, 默认 OFF)** |
+| `TUNE-02` | Tuning Choice | `UseLocalTangent`（解析圆切线降弦角偏置 `18–40×`）+ `SeedBFieldTesla = 0.473662 T`（消 `+16.1%` seed 动量正偏，固定 hits 后最终 KF 动量仅差 `-0.0335%`）。 | **MR D**（默认 OFF） |
+| `TUNE-03` | Tuning Choice | `IsolateCandidateSmoothing`（CKF2 私有态 RTS 重平滑）：修复诊断 `states` 树共享 slot 覆写，**零改变最终 refit 径迹参数**。 | **MR D**（默认 OFF） |
+| `TUNE-04` | Tuning Choice | `initialVarianceInflation[4] = 1000`：保持 `master`/`!529` 默认，拒绝历史分支 `100,000`（会致 S1L2/S2L0 `36%` 左尾发散）。 | **MR A**（0 diff） |
+| `TUNE-05` | Arch Choice | 默认 `--rotateACTS` OFF、零二进制文件、剔除 `TrackingPreset` / `LegacyRotatedTrackInput`、在验证与报告中把“坐标旋转 + 先验变化”与“单因素 fitter 修复”严格解耦（不再称 `B7 vs B6` 为纯坐标旋转）。 | **MR A / 全栈规范** |
+
+---
+
+## 附录 A：验证套件与单测中捕获并修复的脚本/测试缺陷（`VAL-01`–`VAL-08`）
+
+在 `independent_review.md` §2 与 `selfaudit_val_docs.md` 中，对 `geoRotation_test` 验证脚本与 Calypso 单测共定位并修复了以下 8 类关键缺陷；所有验证套件反例均已固化于 `tests/test_mr523_audit_validation.py`（实测 **`16/16 PASS`**，耗时 `61.5 s`）：
+
+| ID | 原缺陷位置 | 原缺陷表现与定量影响 | 修复措施与回归测试覆盖 |
+| :-: | --- | --- | --- |
+| `VAL-01` | `analysis/mr523_audit/aggregate_and_plot.py:213–238`、`extract_shard.py:194–213` | **Fiducial 效率非交集与 `min(100)` 截断、次级径迹误作 fake、`rmax_bins` 截断**：分子含非 fiducial 匹配并截成 `100%`（`B0` 4-st 实为 `2,563/2,842 = 90.18%`，P3 实为 `11,883/15,644 = 75.96%`）；`233` 条 P3 与 `16/28` 条 P5 高纯次级径迹被计入 fake；`rmax >= 95 mm` 静默丢弃 `23.7%` 3-st / `24.3%` 4-st $\mu$。 | 改用匹配键与 fiducial 键精确交集，删除 `100%` 截断；四分类拆分 primary/nonfid/high-purity secondary/fake；新增 `>=95 mm` 分箱（`test_archived_b0_fiducial_eff_rmax_bins_and_qmis_hi`）。 |
+| `VAL-02` | `aggregate_and_plot.py:242,248,312` | **`qmis_hi` 变量遮蔽**：`>= 1 TeV` 错号率点估计覆盖全局 `qmis` Wilson 置信上限（旧档案 36/36 条目全部受损，如 `B0` 3-st `2.99%` 上界错报 `7.41%` 而非 `3.39%`）。 | 重命名独立变量并同时输出全局与 `>= 1 TeV` 双向 Wilson 区间 + 精确双侧 McNemar $p$ 值（`test_archived_b0_fiducial_eff_rmax_bins_and_qmis_hi`）。 |
+| `VAL-03` | `scripts/mr523_audit/extract_shard.py:113,137–147` | **`Track_nMeasurements` 全局展平跨事件错位 & 过滤树伪造 `source_entry`**：`NtupleDumperAlg` 在 3-st 筛选前推入 `Track_nMeasurements`，旧脚本 `ak.flatten(a[:,:])[:n_trk]` 将前面事例的短径迹移位至后续事例（`B0 100116_s0` 101/877 条 `nmeas < nlayers`）；过滤实数据树按输出行号伪造 `source_entry`。 | 逐事例核对分支长度，不匹配时填 `-1` 并计入 `branch_length_mismatches` 永不跨事例移位；过滤树标记 `is_filtered=True` 且 `evt_source_entry = -1`（`test_mismatched_nmeasurements_branch_caught_and_not_shifted`）。 |
+| `VAL-04` | `scripts/mr523_audit/phase_f_config.py:376–409`、`worker_phase_f.sh:24,219` | **日志解析漏报 + 缺失日志静默计零 + 成功后删除全部日志**：旧正则匹配 `"KalmanFitterTool"`/`"LayerArrayCreator"` 在真实 `mra_final/LastTest.log` 漏掉全部 **35 条** refit 告警与 **47 条** `Acts::LayerA` 重叠报错；缺失日志返回 `0`；worker 销毁所有日志。 | 修正精确日志正则 + 接入 `MR B0` `CKF2` 互斥 refit 计数与闭合检验；缺失日志返 `log_missing=True` / `None` 且 `--strict-gates` 强制失败；worker 持久化全部 `reco` 与 `ntup_*` 的 `log_summary.json`（`test_log_parser_real_lasttest_and_missing_log`、`test_mrb0_ckf2_refit_format_broken_closure_and_poca_edge_cases`）。 |
+| `VAL-05` | `extract_shard.py:446–469`、`PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py` | **0-顶点 POCA 空转、`999999` 哨兵与 `NaN` 掩码盲区**：旧往返单测在 `0` 个双轨事例 / `0` 个有效 POCA 顶点上通过，`np.nanmax` 忽略 `NaN` vs 有限差异，全 `999999` 哨兵报 `0.0` 差；`TI12Data05` 下硬编码 `Preshower{1,2}` 触发 `AttributeError`。 | `extract_shard.py` 强制校验有限掩码相等、`n_compared_extrap > 0`、`n_valid_poca >= 1`（含 `chi2 == 0.0` 边界与顶点动量非全 `NaN`）；`MR A` 新增 `NtupleFrameRoundtripPOCA_test` 在真实 2-track 事例上覆盖 `reco_off` 与 `reco_on` 双向往返并动态适配 `UsePixelPreshower`（`test_roundtrip_fails_on_zero_poca_zero_extrap_and_nan_mask`）。 |
+| `VAL-06` | `PhysicsAnalysis/NtupleDumper/test/test_ntuple_frame_roundtrip.py:60–72` | **真空往返单测**：默认 `MaterialSource="COOL"` 导致 `m_useMaterialMap = False`，双帧往返完全在真空中运行，未检验材料装饰器。 | `MR A` (`a44e6faa`) 显式传入 `--material-map /cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json` 并开启 `UseMaterialMap = True`（`NtupleFrameRoundtrip_test` & `NtupleFrameRoundtripPOCA_test` PASS）。 |
+| `VAL-07` | `Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx:92–99` | **各向同性零梯度磁场单测**：旧测使用 $(d, d, d)$ 与零梯度，无法检测轴置换错误，且 `getFieldGradient()` 的 $R G R^\top$ 100% 未测。 | `MR A` (`a44e6faa`) 构造合成各向异性线性 `FaserFieldMap`（不等三轴 + 非对称非零 $3\times 3$ 梯度），实测验证 $R\mathbf{B}_F$ 与 $R G_F R^\top$（`FaserActsFrameTransforms_test` PASS）。 |
+| `VAL-08` | `aggregate_and_plot.py`、`build_*.sh`、`prepare_phase_f.py`、`run_phase_f_reco.py`、`common_env.sh` | **多处 fail-open 与硬编码缺陷**：`aggregate_and_plot.py` 失败门禁仍返回 `0`、仓库根目录执行缺导入路径、`fig06` 硬编码虚假 `"B4 vs B0 = 0/0/0"`；`build_one_baseline.sh` 末尾无条件 `exit 0`；`prepare_phase_f.py` 指向 EOS 旧脚本；`NaN` 违反 RFC 8259 JSON。 | 全面改为 fail-closed：`--strict-gates` 遇空目录/缺分片/缺日志/闭合失败/漂移即返非零；`build_*.sh` 透传失败码；`fig06` 全动态生成；`atomic_write_json` 严格遵循 RFC 8259（`NaN → null`）；`run_phase_f_reco.py` 缺属性即抛 `RuntimeError`（`test_mr523_audit_validation.py` 16/16 PASS）。 |

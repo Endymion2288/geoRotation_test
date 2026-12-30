@@ -1,0 +1,115 @@
+From 7fae79ff89d111931a5a2c17bee1ba62accd0275 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:20:33 +0100
+Subject: [PATCH 3/4] Use equatorial rotated covPhi, rotate
+ CircleFitTrackSeedTool initialSurface, and align CKF2Alignment with rotation
+ guard
+
+---
+ .../Acts/FaserActsKalmanFilter/python/CKF2Alignment.py   | 5 +++++
+ Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py | 3 ++-
+ .../Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py  | 3 ++-
+ .../FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx | 6 +++---
+ .../src/RootAlignmentDerivativesWriterTool.cxx           | 9 +++++++++
+ 5 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+index 55e1d7a9..81ee806c 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Alignment.py
+@@ -29,6 +29,11 @@ from FaserActsGeometry.ActsGeometryConfig import ActsTrackingGeometrySvcCfg
+ 
+ 
+ def CKF2AlignmentCfg(flags, **kwargs):
++    if flags.TrackingGeometry.ActsGeometryRotation:
++        raise ValueError(
++            "CKF2Alignment does not support TrackingGeometry.ActsGeometryRotation=True "
++            "(RootAlignmentDerivativesWriterTool requires the unrotated GeoModel ACTS frame)."
++        )
+     acc = FaserSCT_GeometryCfg(flags)
+     acc.merge(MagneticFieldSvcCfg(flags))
+     result, actsTrackingGeometryTool = ActsTrackingGeometryToolCfg(flags)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+index 4517024d..6faddbda 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
+@@ -45,8 +45,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     #sigma_theta = 3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+index 87101612..483a9b7a 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+@@ -41,8 +41,9 @@ def TI12CKF2Cfg(flags, **kwargs):
+     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+-    sigma_phi = 3.3e-2
+     sigma_theta = 2.9e-4
++    # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
++    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+index f5be373d..bc872de4 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
+@@ -7,6 +7,7 @@
+ #include "Identifier/Identifier.h"
+ #include "Acts/Geometry/GeometryIdentifier.hpp"
+ #include "Acts/Surfaces/PerigeeSurface.hpp"
++#include "ActsInterop/CurvilinearCovarianceTransforms.h"
+ #include "CircleFit.h"
+ #include "LinearFit.h"
+ #include "TrackingTruthUtils/TrackClassification.h"
+@@ -201,9 +202,8 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+   m_sourceLinks = std::make_shared<std::vector<IndexSourceLink>>(sourceLinks);
+   // m_idLinks = std::make_shared<IdentifierLink>(identifierLinkMap);
+   m_measurements = std::make_shared<std::vector<Measurement>>(measurements);
+-  //@todo make sure this is correct 
+-  m_initialSurface = Acts::Surface::makeShared<Acts::PlaneSurface>(
+-      Acts::Vector3 {0, 0, origin}, Acts::Vector3{0, 0, -1});
++  m_initialSurface =
++      FaserActs::makeTargetPlaneSurface(origin, fgctx.transformation());
+   m_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(clusters);
+   m_used_clusters = std::make_shared<std::vector<const Tracker::FaserSCT_Cluster*>>(used_clusters);
+   m_spacePoints = std::make_shared<std::vector<const Tracker::FaserSCT_SpacePoint*>>(spacePoints);
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+index f0544990..413c8cbf 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
++++ b/Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.cxx
+@@ -5,6 +5,7 @@
+ #include "GeoPrimitives/GeoPrimitives.h"
+ 
+ #include "RootAlignmentDerivativesWriterTool.h"
++#include "FaserActsGeometryInterfaces/IFaserActsTrackingGeometryTool.h"
+ #include "TrackerPrepRawData/FaserSCT_Cluster.h"
+ #include "Acts/EventData/MultiTrajectory.hpp"
+ #include "Acts/EventData/MultiTrajectoryHelpers.hpp"
+@@ -33,6 +34,14 @@ StatusCode RootAlignmentDerivativesWriterTool::initialize() {
+     return StatusCode::SUCCESS;
+   }
+ 
++  ATH_CHECK(m_extrapolationTool.retrieve());
++  if (const auto* tgTool = m_extrapolationTool->trackingGeometryTool();
++      tgTool != nullptr && tgTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("RootAlignmentDerivativesWriterTool does not support "
++                  "TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
++
+   std::string treeName = m_treeName;
+   m_outputTree = new TTree(treeName.c_str(), treeName.c_str());
+   if (m_outputTree == nullptr) {
+-- 
+2.52.1
+

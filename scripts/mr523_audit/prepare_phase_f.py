@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Freeze Phase F task manifest and generate minimal HTCondor submit files.
+"""Freeze Phase F / Phase F-v2 task manifest and generate minimal HTCondor submit files.
 
 - Verifies EVERY frozen EOS input file exists before writing `tasks.json`.
+- Points directly to `SCRIPT_DIR / "worker_phase_f.sh"` in the repository so edits are
+  never silently bypassed by stale EOS copies.
 - Places ONLY tiny `.sub` files (~1.5 KB each) under `~/condor/geoRotation_test/mr523_audit/`
-  to protect limited AFS quota (1.83 GiB free); ALL logs, manifests, and outputs go to
-  `/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/validation_runs/`.
+  to protect limited AFS quota; ALL logs, manifests, and outputs go to EOS `validation_runs/`.
 - NEVER submits jobs unless `--submit --schedd <schedd>` is explicitly passed.
 """
 
@@ -27,9 +28,13 @@ from phase_f_config import (  # noqa: E402
     AFS_SUBMIT_ROOT,
     ALL_ARMS,
     ARM_SPECS,
-    VAL_CODE_DIR,
+    PHASE_F_V1_ARMS,
+    PHASE_F_V2_ARMS,
+    PHASE_F_V2_PART1_ARMS,
     VAL_RUNS_ROOT,
+    VALID_GROUPS,
     atomic_write_json,
+    build_ablation_shards,
     build_pilot_shards,
 )
 
@@ -61,6 +66,7 @@ def _write_submit_file(
     meta_dir = sub_dir / "meta_logs"
     meta_dir.mkdir(parents=True, exist_ok=True)
     eos_log_dir.mkdir(parents=True, exist_ok=True)
+    home_dir = os.environ.get("HOME", str(Path.home()))
     lines = [
         "universe              = vanilla",
         f"initialdir            = {sub_dir}",
@@ -71,7 +77,7 @@ def _write_submit_file(
         f"log                   = {meta_dir}/{tag}.events.log",
         "should_transfer_files = NO",
         "getenv                = False",
-        'environment           = "CCACHE_DISABLE=1 PYTHONDONTWRITEBYTECODE=1 HOME=/afs/cern.ch/user/x/xcheng"',
+        f'environment           = "CCACHE_DISABLE=1 PYTHONDONTWRITEBYTECODE=1 HOME={home_dir}"',
         "request_cpus          = 1",
         "request_memory        = 5000MB",
         "request_disk          = 10GB",
@@ -86,9 +92,25 @@ def _write_submit_file(
     sub_path.write_text("\n".join(lines) + "\n")
 
 
+def _read_build_manifest_sha(setup_sh: str) -> str | None:
+    manifest_p = Path(setup_sh).parent / "build_manifest.json"
+    if not manifest_p.is_file():
+        return None
+    try:
+        return json.loads(manifest_p.read_text()).get("git_sha")
+    except Exception:
+        return None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Prepare Phase F HTCondor validation tasks.")
-    parser.add_argument("--run-id", default="phase_f_v1", help="Run identifier under validation_runs/")
+    parser = argparse.ArgumentParser(description="Prepare Phase F / F-v2 HTCondor validation tasks.")
+    parser.add_argument("--run-id", default="phase_f_v2", help="Run identifier under validation_runs/")
+    parser.add_argument(
+        "--suite",
+        default="v2_part2",
+        choices=("v2_part2", "v2_part1", "v1_pilot"),
+        help="Validation suite preset: v2_part2 (B0..B8, 31 shards), v2_part1 (16 B1 ablation arms, 12 shards), v1_pilot (legacy)",
+    )
     parser.add_argument(
         "--wave",
         default=None,
@@ -97,14 +119,14 @@ def main() -> int:
     parser.add_argument(
         "--arms",
         nargs="+",
-        default=list(ALL_ARMS),
-        help="Arms to include (space- or comma-separated, e.g. B0 B2 B3 or B0,B2,B3)",
+        default=None,
+        help="Arms to include (space- or comma-separated); defaults to suite preset",
     )
     parser.add_argument(
         "--groups",
         nargs="+",
-        default=["P1", "P2", "P3", "P4", "P5"],
-        help="Pilot groups to include (space- or comma-separated)",
+        default=list(VALID_GROUPS),
+        help="Pilot groups to include (space- or comma-separated from P1..P5)",
     )
     parser.add_argument("--a1-setup", default=None, help="Optional override setup.sh for arm A1")
     parser.add_argument(
@@ -124,9 +146,16 @@ def main() -> int:
     parser.add_argument("--schedd", default=None, help="Explicit HTCondor schedd name (required with --submit)")
     args = parser.parse_args()
 
-    # Accept both space-separated and comma-separated --arms / --groups
+    default_arms = (
+        PHASE_F_V2_PART1_ARMS
+        if args.suite == "v2_part1"
+        else (PHASE_F_V1_ARMS if args.suite == "v1_pilot" else PHASE_F_V2_ARMS)
+    )
+    raw_arms = args.arms if args.arms is not None else list(default_arms)
+
+    # Accept both space-separated and comma-separated --arms / --groups with strict validation
     arms: list[str] = []
-    for tok in args.arms:
+    for tok in raw_arms:
         for a in tok.split(","):
             a = a.strip()
             if not a:
@@ -135,14 +164,22 @@ def main() -> int:
                 parser.error(f"Unknown arm: {a} (choose from {', '.join(ALL_ARMS)})")
             if a not in arms:
                 arms.append(a)
+    if not arms:
+        parser.error("No valid arms selected")
     args.arms = arms
 
     groups: list[str] = []
     for tok in args.groups:
         for g in tok.split(","):
             g = g.strip()
-            if g and g not in groups:
+            if not g:
+                continue
+            if g not in VALID_GROUPS:
+                parser.error(f"Unknown group: {g} (choose from {', '.join(VALID_GROUPS)})")
+            if g not in groups:
                 groups.append(g)
+    if not groups:
+        parser.error("No valid groups selected")
     args.groups = groups
 
     if args.submit and not args.schedd:
@@ -169,7 +206,11 @@ def main() -> int:
     manifest_json = run_dir / f"manifest{wave_suffix}.json"
     sub_dir = AFS_SUBMIT_ROOT / args.run_id
 
-    all_shards = [s for s in build_pilot_shards() if s["group"] in set(args.groups)]
+    shard_builder = build_ablation_shards if args.suite == "v2_part1" else build_pilot_shards
+    all_shards = [s for s in shard_builder() if s["group"] in set(args.groups)]
+    if not all_shards:
+        print(f"ERROR: No shards matched suite={args.suite} groups={args.groups}", file=sys.stderr)
+        return 4
 
     # 1. Verify EVERY unique EOS input file exists
     unique_inputs = sorted({s["input_file"] for s in all_shards})
@@ -180,17 +221,34 @@ def main() -> int:
             print(f"  MISSING: {p}", file=sys.stderr)
         return 2
 
-    # 2. Check arm setup.sh availability (warn in dry-run if build still in progress)
+    # 2. Check arm setup.sh availability & verify expected_git_sha against build_manifest.json
     arm_setup_status: dict[str, dict[str, Any]] = {}
     for arm_id in args.arms:
         spec = dict(ARM_SPECS[arm_id])
         if arm_id in setup_overrides:
             spec["setup_sh"] = setup_overrides[arm_id]
         exists = os.path.isfile(spec["setup_sh"])
-        arm_setup_status[arm_id] = {"setup_sh": spec["setup_sh"], "exists": exists}
+        manifest_sha = _read_build_manifest_sha(spec["setup_sh"]) if exists else None
+        expected_sha = spec.get("expected_git_sha")
+        sha_match: bool | None = None
+        if expected_sha and manifest_sha:
+            sha_match = manifest_sha.startswith(expected_sha) or expected_sha.startswith(manifest_sha)
+        arm_setup_status[arm_id] = {
+            "setup_sh": spec["setup_sh"],
+            "exists": exists,
+            "expected_git_sha": expected_sha,
+            "manifest_git_sha": manifest_sha,
+            "sha_match": sha_match,
+        }
         if args.submit and not exists:
             print(f"ERROR: Arm {arm_id} setup.sh missing: {spec['setup_sh']}", file=sys.stderr)
             return 3
+        if args.submit and sha_match is False:
+            print(
+                f"ERROR: Arm {arm_id} SHA mismatch: expected {expected_sha}, got {manifest_sha} in {spec['setup_sh']}",
+                file=sys.stderr,
+            )
+            return 5
 
     # 3. Build frozen task list (1 task = 1 (arm, shard))
     tasks: list[dict[str, Any]] = []
@@ -205,7 +263,15 @@ def main() -> int:
             if args.only_missing:
                 sj = out_dir / "summary.json"
                 npz = out_dir / "shard.npz"
-                if sj.is_file() and npz.is_file():
+                lsj = out_dir / "log_summary.json"
+                if (
+                    sj.is_file()
+                    and npz.is_file()
+                    and lsj.is_file()
+                    and sj.stat().st_size > 0
+                    and npz.stat().st_size > 0
+                    and lsj.stat().st_size > 0
+                ):
                     try:
                         if json.loads(sj.read_text()).get("status") == "ok":
                             skipped_ok += 1
@@ -230,18 +296,36 @@ def main() -> int:
                 "cond": shard["cond"],
                 "flavour": shard["flavour"],
                 "setup_sh": spec["setup_sh"],
-                "reco_extra": spec["reco_extra"],
-                "ntup_extra": spec["ntup_extra"],
-                "b1_compat_ntup": spec["b1_compat_ntup"],
-                "overlay_rot_arg": spec["overlay_rot_arg"],
+                "rotated": bool(spec.get("rotated", False)),
+                "flag_style": spec.get("flag_style", "none"),
+                "reco_extra": list(spec.get("reco_extra", [])),
+                "ntup_extra": list(spec.get("ntup_extra", [])),
+                "b1_compat_ntup": bool(spec.get("b1_compat_ntup", False)),
+                "expect_merge_native": bool(spec.get("expect_merge_native", False)),
+                "overlay_rot_arg": spec.get("overlay_rot_arg", "none"),
+                "mrd_enabled": bool(spec.get("mrd_enabled", False)),
+                "ablation_switches": spec.get("ablation_switches", {}),
+                "run_bwd": bool(shard.get("run_bwd", shard["mode"] in ("mc_3st", "mc_4st"))),
+                "run_merge": bool(shard.get("run_merge", shard["mode"] == "mc_4st")),
+                "run_roundtrip": bool(shard.get("run_roundtrip", False)),
+                "expect_poca_roundtrip": bool(shard.get("expect_poca_roundtrip", False)),
+                "expect_pixelps_roundtrip": bool(shard.get("expect_pixelps_roundtrip", False)),
                 "out_dir": str(out_dir),
             }
             tasks.append(task)
             by_flavour.setdefault(shard["flavour"], []).append(idx)
 
+    if len(tasks) == 0 and skipped_ok == 0:
+        print("ERROR: Generated 0 tasks and 0 skipped_ok", file=sys.stderr)
+        return 4
+
     atomic_write_json(tasks_json, tasks)
 
-    worker_sh = VAL_CODE_DIR / "worker_phase_f.sh"
+    # Always resolve worker_sh directly from this repository directory (never stale EOS copy!)
+    worker_sh = SCRIPT_DIR / "worker_phase_f.sh"
+    if not worker_sh.is_file():
+        print(f"ERROR: Missing worker script: {worker_sh}", file=sys.stderr)
+        return 6
     dispatch_sh = sub_dir / "dispatch.sh"
     _write_dispatch_script(dispatch_sh)
     sub_files: dict[str, str] = {}
@@ -253,13 +337,16 @@ def main() -> int:
 
     manifest = {
         "run_id": args.run_id,
+        "suite": args.suite,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "dry_run": bool(args.dry_run),
         "arms": args.arms,
         "groups": args.groups,
+        "worker_sh": str(worker_sh),
         "n_unique_inputs_verified": len(unique_inputs),
         "n_shards_per_arm": len(all_shards),
         "n_total_tasks": len(tasks),
+        "skipped_ok": skipped_ok,
         "tasks_by_flavour": {k: len(v) for k, v in by_flavour.items()},
         "arm_setup_status": arm_setup_status,
         "tasks_json": str(tasks_json),
@@ -282,13 +369,19 @@ def main() -> int:
     atomic_write_json(manifest_json, manifest)
 
     print(f"Phase F manifest ready: {manifest_json}")
+    print(f"  Suite                    : {args.suite}")
+    print(f"  Worker script            : {worker_sh}")
     print(f"  Verified EOS input files : {len(unique_inputs)}/{len(unique_inputs)}")
     print(f"  Shards per arm           : {len(all_shards)} ({', '.join(args.groups)})")
-    print(f"  Total Condor tasks       : {len(tasks)} ({len(args.arms)} arms x {len(all_shards)} shards)")
+    print(
+        f"  Total Condor tasks       : {len(tasks)} "
+        f"(skipped_ok={skipped_ok}, expected={len(args.arms) * len(all_shards)})"
+    )
     print(f"  By flavour               : {manifest['tasks_by_flavour']}")
     for arm_id, st in arm_setup_status.items():
         tag = "READY" if st["exists"] else "PENDING_BUILD"
-        print(f"  Arm {arm_id:3s}: [{tag:13s}] {st['setup_sh']}")
+        sha_note = f" sha={st['manifest_git_sha'][:8]}" if st.get("manifest_git_sha") else ""
+        print(f"  Arm {arm_id:12s}: [{tag:13s}]{sha_note} {st['setup_sh']}")
     for flav, sp in sub_files.items():
         print(f"  Submit ({flav:12s}): {sp} ({os.path.getsize(sp)} bytes)")
     return 0

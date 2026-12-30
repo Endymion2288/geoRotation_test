@@ -1,0 +1,961 @@
+From 6cea44b9685186bfcc6159d3e2fdec2a75d2a058 Mon Sep 17 00:00:00 2001
+From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
+Date: Tue, 29 Dec 2026 19:16:59 +0100
+Subject: [PATCH 07/10] Register ActsGeometryRotation flag, add Option 2B-Slim
+ material coverage, bump TrackingGeometrySvc ABI, and guard unadapted tools
+
+---
+ .../python/AllConfigFlags.py                  |  30 +--
+ .../Reconstruction/scripts/faser_reco.py      |   7 +-
+ .../Acts/FaserActsGeometry/CMakeLists.txt     |   2 +-
+ .../FASERMagneticFieldWrapper.h               | 101 +++++----
+ .../TransformingJsonMaterialDecorator.h       | 208 ++++++++++++++++++
+ .../python/ActsGeometryConfig.py              |  30 ++-
+ .../python/FaserActsGeometryConfigFlags.py    |  10 +
+ .../src/FaserActsAlignmentCondAlg.cxx         |   5 +-
+ .../src/FaserActsTrackingGeometrySvc.cxx      | 112 ++++++++--
+ .../src/FaserActsTrackingGeometryTool.cxx     |   2 +
+ .../src/FaserNominalAlignmentCondAlg.cxx      |   1 -
+ .../IFaserActsTrackingGeometrySvc.h           |   4 +-
+ .../src/ActsTrackSeedTool.cxx                 |   4 +
+ .../src/ClusterTrackSeedTool.cxx              |   4 +
+ .../src/MultiTrackFinderTool.cxx              |   4 +
+ .../src/MyTrackSeedTool.cxx                   |   4 +
+ .../src/ThreeStationTrackSeedTool.cxx         |   4 +
+ .../TruthBasedInitialParameterTool.h          |   4 -
+ .../src/SegmentFitClusterTrackFinderTool.cxx  |   4 +
+ .../src/SegmentFitTrackFinderTool.cxx         |   4 +
+ .../src/TruthBasedInitialParameterTool.cxx    |   7 -
+ .../src/TruthSeededTrackFinderTool.cxx        |   4 +
+ .../TrackFinders/src/TruthTrackFinderTool.cxx |   4 +
+ 23 files changed, 458 insertions(+), 101 deletions(-)
+ create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
+ create mode 100644 Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
+
+diff --git a/Control/CalypsoConfiguration/python/AllConfigFlags.py b/Control/CalypsoConfiguration/python/AllConfigFlags.py
+index 20b6768f..b912c4c3 100644
+--- a/Control/CalypsoConfiguration/python/AllConfigFlags.py
++++ b/Control/CalypsoConfiguration/python/AllConfigFlags.py
+@@ -5,20 +5,18 @@ from AthenaConfiguration.AllConfigFlags import initConfigFlags as athenaConfigFl
+ # from AthenaConfiguration.AthConfigFlags import AthConfigFlags
+ # from AthenaCommon.SystemOfUnits import TeV
+ # from AthenaConfiguration.AutoConfigFlags import GetFileMD, GetDetDescrInfo
+-import six
+-
+-
+-def _moduleExists (modName):
+-    if six.PY34:
+-        import importlib
+-        return importlib.util.find_spec (modName) is not None
+-    else:
+-        import imp
+-        try:
+-           imp.find_module (modName)
+-        except ImportError:
++def _moduleExists(modName):
++    import importlib.util
++    if not modName:
++        return False
++    parts = modName.split(".")
++    for idx in range(1, len(parts) + 1):
++        spec = importlib.util.find_spec(".".join(parts[:idx]))
++        if spec is None:
+             return False
+-        return True
++        if idx < len(parts) and spec.submodule_search_locations is None:
++            return False
++    return True
+ 
+ 
+ def _addFlagsCategory (acf, name, generator, modName = None):
+@@ -126,6 +124,12 @@ def _createCfgFlags():
+     from CalypsoConfiguration.GeoModelConfigFlags import modifyGeoModelConfigFlags
+     fcf = modifyGeoModelConfigFlags(fcf)
+ 
++    if _moduleExists("FaserActsGeometry.FaserActsGeometryConfigFlags"):
++        from FaserActsGeometry.FaserActsGeometryConfigFlags import (
++            createFaserActsGeometryConfigFlags,
++        )
++        fcf.join(createFaserActsGeometryConfigFlags())
++
+     # acf.addFlag('GeoModel.Layout', 'atlas') # replaces global.GeoLayout
+     # acf.addFlag("GeoModel.AtlasVersion", lambda prevFlags : GetFileMD(prevFlags.Input.Files).get("GeoAtlas",None) or "ATLAS-R2-2016-01-00-01") #
+     # acf.addFlag("GeoModel.Align.Dynamic", lambda prevFlags : (not prevFlags.Detector.Simulate))
+diff --git a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+index 5ff86562..9978df95 100755
+--- a/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
++++ b/Control/CalypsoExample/Reconstruction/scripts/faser_reco.py
+@@ -215,11 +215,8 @@ if useCKF:
+     # Use alma-9 specific file
+     print(">>> Using alma9 specific ACTS material file! <<<")
+     configFlags.TrackingGeometry.MaterialSource = "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
+-    # TODO: Make dedicated FlagsConfig for ActsReco
+-    if args.rotateACTS:
+-        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)
+-    else:
+-        configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", False)
++
++configFlags.TrackingGeometry.ActsGeometryRotation = args.rotateACTS
+         
+ # Must use original input string here, as pathlib mangles double // in path names
+ configFlags.Input.Files = [ args.file_path ]
+diff --git a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+index ee339226..42c4315f 100755
+--- a/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
++++ b/Tracking/Acts/FaserActsGeometry/CMakeLists.txt
+@@ -8,7 +8,7 @@ find_package( Eigen )
+ find_package( Boost )
+ find_package( nlohmann_json )
+ 
+-find_package( Acts COMPONENTS Core )
++find_package( Acts COMPONENTS Core PluginJson )
+ 
+ atlas_add_library( FaserActsGeometryLib 
+                         src/FaserActsSurfaceMappingTool.cxx
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+index a134c96b..fc06212e 100644
+--- a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FASERMagneticFieldWrapper.h
+@@ -13,25 +13,39 @@
+ #include "Acts/MagneticField/MagneticFieldContext.hpp"
+ #include "Acts/MagneticField/MagneticFieldProvider.hpp"
+ 
++#include <stdexcept>
++#include <system_error>
++
+ class FASERMagneticFieldWrapper final : public Acts::MagneticFieldProvider {
+ 
+ public:
+ 
+   struct Cache {
+ 
+-    Cache(const Acts::MagneticFieldContext mctx)
+-    : m_faserField{mctx.get<const FaserFieldCacheCondObj*>()} {
++    Cache(const Acts::MagneticFieldContext& mctx)
++    : m_faserField{mctx.hasValue() ? mctx.get<const FaserFieldCacheCondObj*>() : nullptr} {
++      if (m_faserField == nullptr) {
++        throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++      }
+       m_faserField->getInitializedCache(fieldCache);
+     }
+ 
+     Cache(const Cache& other) : m_faserField{other.m_faserField} {
++      if (m_faserField == nullptr) {
++        throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++      }
+       m_faserField->getInitializedCache(fieldCache);
+     }
+ 
+     Cache& operator=(const Cache& other) {
+-      m_faserField = other.m_faserField;
+-      fieldCache = {};
+-      m_faserField->getInitializedCache(fieldCache);
++      if (this != &other) {
++        if (other.m_faserField == nullptr) {
++          throw std::invalid_argument("FASERMagneticFieldWrapper: null FaserFieldCacheCondObj");
++        }
++        m_faserField = other.m_faserField;
++        fieldCache = {};
++        m_faserField->getInitializedCache(fieldCache);
++      }
+       return *this;
+     }
+ 
+@@ -41,11 +55,11 @@ public:
+       const FaserFieldCacheCondObj* m_faserField;
+   };
+ 
+-  //FASERMagneticFieldWrapper() = default;
++  explicit FASERMagneticFieldWrapper(const Acts::Transform3& geomodelToActsTransform)
++  : m_geomodelToActsTransform(geomodelToActsTransform) {}
++
+   FASERMagneticFieldWrapper(const FaserActsGeometryContext& fgctx)
+   : m_geomodelToActsTransform(fgctx.transformation()) {}
+-  // Why keep only the transformation why not keep a pointer to the context?
+-
+ 
+   MagneticFieldProvider::Cache 
+   makeCache(const Acts::MagneticFieldContext& mctx) const override {
+@@ -54,22 +68,26 @@ public:
+ 
+   Acts::Result<Acts::Vector3>
+   getField(const Acts::Vector3& actsPosition, Acts::MagneticFieldProvider::Cache& gcache) const override {
++    if (!actsPosition.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::invalid_argument));
++    }
+     Cache& cache = gcache.as<Cache>();
+-    
+-    // These values are in geomodel coordinates.
+-    // Maybe we delegate this to a function?
+-    Acts::Vector3 geomodelPositionVector =  m_geomodelToActsTransform.inverse() * actsPosition;
+-    double geomodelBField[3];
+-    double geomodelPosition[3];
+-    geomodelPosition[0] = geomodelPositionVector.x();
+-    geomodelPosition[1] = geomodelPositionVector.y();
+-    geomodelPosition[2] = geomodelPositionVector.z();
+-    cache.fieldCache.getField(geomodelPosition, geomodelBField);
+-    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
+ 
+-    // Convert back to ACTS field
+-    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
+-    actsBField *= m_bFieldUnit; // kT -> T;
++    const Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
++    double geomodelBField[3]{0.0, 0.0, 0.0};
++    const double geomodelPosition[3]{
++        geomodelPositionVector.x(), geomodelPositionVector.y(), geomodelPositionVector.z()};
++    cache.fieldCache.getField(geomodelPosition, geomodelBField);
++    const Acts::Vector3 geomodelBFieldVector{geomodelBField[0], geomodelBField[1], geomodelBField[2]};
++
++    // Rotate B as a free vector (linear part only) and convert kT -> ACTS T.
++    Acts::Vector3 actsBField = m_geomodelToActsTransform.linear() * geomodelBFieldVector;
++    actsBField *= m_bFieldUnit;
++    if (!actsBField.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::result_out_of_range));
++    }
+ 
+     return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+@@ -79,29 +97,32 @@ public:
+                    Acts::ActsMatrix<3, 3>& gradient,
+                    Acts::MagneticFieldProvider::Cache& gcache) const override
+   {
++    if (!actsPosition.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::invalid_argument));
++    }
+     Cache& cache = gcache.as<Cache>();
+ 
+-    // Geomodel Calulations
+-    Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
+-    double geomodelPosition[3];
+-    geomodelPosition[0] = geomodelPositionVector.x();
+-    geomodelPosition[1] = geomodelPositionVector.y();
+-    geomodelPosition[2] = geomodelPositionVector.z();
+-    double geomodelBField[3];
+-    double grad[9];
++    const Acts::Vector3 geomodelPositionVector = m_geomodelToActsTransform.inverse() * actsPosition;
++    const double geomodelPosition[3]{
++        geomodelPositionVector.x(), geomodelPositionVector.y(), geomodelPositionVector.z()};
++    double geomodelBField[3]{0.0, 0.0, 0.0};
++    double grad[9]{0.0};
+     cache.fieldCache.getField(geomodelPosition, geomodelBField, grad);
+-    Acts::Vector3 geomodelBFieldVector{geomodelBField[0],geomodelBField[1],geomodelBField[2]};
++    const Acts::Vector3 geomodelBFieldVector{geomodelBField[0], geomodelBField[1], geomodelBField[2]};
+     Acts::ActsMatrix<3, 3> geomodelGradient;
+-    geomodelGradient << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8]; 
+-
++    geomodelGradient << grad[0], grad[1], grad[2], grad[3], grad[4], grad[5], grad[6], grad[7], grad[8];
++
++    const Acts::RotationMatrix3 linear = m_geomodelToActsTransform.linear();
++    Acts::Vector3 actsBField = linear * geomodelBFieldVector;
++    actsBField *= m_bFieldUnit;  // kT -> T
++    const Acts::ActsMatrix<3, 3> actsGradient =
++        (linear * geomodelGradient * linear.transpose()) * m_bFieldUnit;
++    if (!actsBField.allFinite() || !actsGradient.allFinite()) {
++      return Acts::Result<Acts::Vector3>::failure(
++          std::make_error_code(std::errc::result_out_of_range));
++    }
+ 
+-    // Convert back to ACTS field
+-    Acts::Vector3 actsBField = m_geomodelToActsTransform * geomodelBFieldVector;
+-    Acts::ActsMatrix<3, 3>  actsGradient =  m_geomodelToActsTransform.linear() * geomodelGradient * m_geomodelToActsTransform.linear().inverse();
+-    actsBField = actsBField *= m_bFieldUnit; // kT -> T;
+-    actsGradient *= m_bFieldUnit;
+-    
+-    // Copy gradient to input argument
+     gradient = actsGradient;
+     return Acts::Result<Acts::Vector3>::success(actsBField);
+   }
+diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
+new file mode 100644
+index 00000000..98e19cb6
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
+@@ -0,0 +1,208 @@
++/*
++  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++*/
++
++#ifndef FASERACTSGEOMETRY_TRANSFORMINGJSONMATERIALDECORATOR_H
++#define FASERACTSGEOMETRY_TRANSFORMINGJSONMATERIALDECORATOR_H
++
++#include "Acts/Definitions/Algebra.hpp"
++#include "Acts/Definitions/Common.hpp"
++#include "Acts/Definitions/Direction.hpp"
++#include "Acts/Definitions/Units.hpp"
++#include "Acts/Geometry/GeometryContext.hpp"
++#include "Acts/Geometry/GeometryIdentifier.hpp"
++#include "Acts/Geometry/TrackingVolume.hpp"
++#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/IMaterialDecorator.hpp"
++#include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
++#include "Acts/Surfaces/Surface.hpp"
++#include "Acts/Utilities/BinUtility.hpp"
++#include "Acts/Utilities/Logger.hpp"
++
++#include <nlohmann/json.hpp>
++
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <tuple>
++#include <vector>
++
++class TransformingJsonMaterialDecorator final : public Acts::IMaterialDecorator {
++ public:
++  static constexpr double kMaxApproach1ZMatchMm = 5.0;
++  static constexpr double kMaxTransverseOffsetMm = 1.0;
++
++  TransformingJsonMaterialDecorator(
++      const Acts::MaterialMapJsonConverter::Config& rConfig,
++      const std::string& jsonFileName,
++      const Acts::Transform3& geomodelToActs,
++      Acts::Logging::Level level)
++      : m_invGeomodelToActs(geomodelToActs.inverse()) {
++    if (jsonFileName.empty()) {
++      throw std::runtime_error("ACTS material map path is empty");
++    }
++    std::ifstream ifj(jsonFileName, std::ios::binary);
++    if (!ifj.is_open()) {
++      throw std::runtime_error("Cannot open ACTS material map: " + jsonFileName);
++    }
++    unsigned char magic[2] = {0, 0};
++    ifj.read(reinterpret_cast<char*>(magic), 2);
++    if (ifj.gcount() >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
++      throw std::runtime_error(
++          "Compressed .json.gz ACTS material map is not supported; "
++          "decompress to plain .json first: " + jsonFileName);
++    }
++    ifj.clear();
++    ifj.seekg(0, std::ios::beg);
++
++    nlohmann::json j;
++    ifj >> j;
++    Acts::MaterialMapJsonConverter converter(rConfig, level);
++    std::tie(m_surfaceMaterialMap, m_volumeMaterialMap) =
++        converter.jsonToMaterialMaps(j);
++
++    const bool isRotated = !geomodelToActs.isApprox(Acts::Transform3::Identity(), 1e-6);
++    const Acts::RotationMatrix3 targetLin = geomodelToActs.linear();
++    if (isRotated && !m_volumeMaterialMap.empty()) {
++      throw std::runtime_error(
++          "Cannot transform non-empty volume material map in memory; "
++          "regenerate volume material in rotated frame: " + jsonFileName);
++    }
++    for (auto& [gid, matPtr] : m_surfaceMaterialMap) {
++      const auto* bsm =
++          dynamic_cast<const Acts::BinnedSurfaceMaterial*>(matPtr.get());
++      if (!bsm) {
++        continue;  // HomogeneousSurfaceMaterial / ProtoSurfaceMaterial is rotation-invariant here
++      }
++      const Acts::RotationMatrix3 mapLin = bsm->binUtility().transform().linear();
++      if (!mapLin.isApprox(targetLin, 1e-4)) {
++        if (isRotated && mapLin.isApprox(Acts::RotationMatrix3::Identity(), 1e-4)) {
++          Acts::BinUtility rotatedBu(geomodelToActs);
++          rotatedBu += bsm->binUtility();  // T_A = T_{F->A} * T_F, preserves all BinningData
++          matPtr = std::make_shared<const Acts::BinnedSurfaceMaterial>(
++              rotatedBu, bsm->fullMaterial(),
++              bsm->factor(Acts::Direction::Positive,
++                          Acts::MaterialUpdateStage::PostUpdate),
++              bsm->mappingType());
++          bsm = static_cast<const Acts::BinnedSurfaceMaterial*>(matPtr.get());
++        } else {
++          // Rejects rotated JSON in unrotated mode and invalid/transposed rotation matrices.
++          throw std::runtime_error(
++              "Material map rotation mismatch or invalid rotation matrix in: " + jsonFileName);
++        }
++      }
++      // Index centered approach==1 silicon BinnedSurfaceMaterial entries by unrotated GeoModel z.
++      if (gid.approach() == 1) {
++        const Acts::Vector3 mapPosFaser =
++            m_invGeomodelToActs * bsm->binUtility().transform().translation();
++        if (mapPosFaser.allFinite()) {
++          const double xMm = mapPosFaser.x() / Acts::UnitConstants::mm;
++          const double yMm = mapPosFaser.y() / Acts::UnitConstants::mm;
++          const double zMm = mapPosFaser.z() / Acts::UnitConstants::mm;
++          m_approach1ZByGid.emplace(gid, zMm);
++          if (std::abs(xMm) <= kMaxTransverseOffsetMm &&
++              std::abs(yMm) <= kMaxTransverseOffsetMm) {
++            m_approach1Entries.push_back(Approach1Entry{gid, zMm, matPtr});
++          }
++        }
++      }
++    }
++  }
++
++  void decorate(Acts::Surface& surface) const override {
++    surface.assignSurfaceMaterial(nullptr);
++    const Acts::GeometryIdentifier gid = surface.geometryId();
++    const bool isApproach1Plane =
++        (gid.approach() == 1) && (surface.associatedDetectorElement() == nullptr);
++
++    if (isApproach1Plane) {
++      const Acts::Vector3 posFaser =
++          m_invGeomodelToActs * surface.center(Acts::GeometryContext{});
++      const double xMm = posFaser.x() / Acts::UnitConstants::mm;
++      const double yMm = posFaser.y() / Acts::UnitConstants::mm;
++      const double zMm = posFaser.z() / Acts::UnitConstants::mm;
++      const bool isCenteredSiliconPlane =
++          posFaser.allFinite() &&
++          std::abs(xMm) <= kMaxTransverseOffsetMm &&
++          std::abs(yMm) <= kMaxTransverseOffsetMm;
++
++      if (auto it = m_surfaceMaterialMap.find(gid); it != m_surfaceMaterialMap.end()) {
++        const auto zIt = m_approach1ZByGid.find(gid);
++        if (zIt == m_approach1ZByGid.end() || !isCenteredSiliconPlane ||
++            std::abs(zIt->second - zMm) <= kMaxApproach1ZMatchMm) {
++          surface.assignSurfaceMaterial(it->second);
++          m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
++          return;
++        }
++        // Reject wrong-station exact GID collisions (e.g. FASER-01 vol=25/27 shifted by -1200 mm).
++        m_zRejectedExactCount.fetch_add(1, std::memory_order_relaxed);
++      }
++
++      if (isCenteredSiliconPlane) {
++        const Approach1Entry* match = nullptr;
++        std::size_t nMatches = 0;
++        for (const auto& entry : m_approach1Entries) {
++          if (std::abs(entry.zFaserMm - zMm) <= kMaxApproach1ZMatchMm) {
++            match = &entry;
++            ++nMatches;
++          }
++        }
++        if (nMatches == 1 && match != nullptr) {
++          surface.assignSurfaceMaterial(match->material);
++          m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
++          m_zFallbackDecoratedCount.fetch_add(1, std::memory_order_relaxed);
++          return;
++        }
++      }
++      return;
++    }
++
++    if (auto it = m_surfaceMaterialMap.find(gid); it != m_surfaceMaterialMap.end()) {
++      surface.assignSurfaceMaterial(it->second);
++      m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++
++  std::size_t decoratedSurfaceCount() const {
++    return m_decoratedSurfaceCount.load(std::memory_order_relaxed);
++  }
++
++  std::size_t zFallbackDecoratedCount() const {
++    return m_zFallbackDecoratedCount.load(std::memory_order_relaxed);
++  }
++
++  std::size_t zRejectedExactCount() const {
++    return m_zRejectedExactCount.load(std::memory_order_relaxed);
++  }
++
++  void decorate(Acts::TrackingVolume& volume) const override {
++    volume.assignVolumeMaterial(nullptr);
++    if (auto it = m_volumeMaterialMap.find(volume.geometryId());
++        it != m_volumeMaterialMap.end()) {
++      volume.assignVolumeMaterial(it->second);
++    }
++  }
++
++ private:
++  struct Approach1Entry {
++    Acts::GeometryIdentifier gid;
++    double zFaserMm{0.0};
++    std::shared_ptr<const Acts::ISurfaceMaterial> material;
++  };
++
++  Acts::Transform3 m_invGeomodelToActs{Acts::Transform3::Identity()};
++  Acts::MaterialMapJsonConverter::SurfaceMaterialMap m_surfaceMaterialMap;
++  Acts::MaterialMapJsonConverter::VolumeMaterialMap m_volumeMaterialMap;
++  std::map<Acts::GeometryIdentifier, double> m_approach1ZByGid;
++  std::vector<Approach1Entry> m_approach1Entries;
++  mutable std::atomic<std::size_t> m_decoratedSurfaceCount{0};
++  mutable std::atomic<std::size_t> m_zFallbackDecoratedCount{0};
++  mutable std::atomic<std::size_t> m_zRejectedExactCount{0};
++};
++
++#endif
+diff --git a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+index 99ee440d..d34f711a 100644
+--- a/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
++++ b/Tracking/Acts/FaserActsGeometry/python/ActsGeometryConfig.py
+@@ -1,26 +1,38 @@
+ # Copyright (C) 2002-2020 CERN for the benefit of the ATLAS collaboration
++from AthenaCommon.Logging import logging
+ from AthenaConfiguration.ComponentAccumulator import ComponentAccumulator 
+ from AthenaConfiguration.ComponentFactory import CompFactory
+ FaserActsExtrapolationTool,FaserActsMaterialTrackWriterSvc,FaserActsMaterialJsonWriterTool,FaserActsWriteTrackingGeometry,FaserActsTrackingGeometrySvc,FaserActsTrackingGeometryTool,FaserActsSurfaceMappingTool,FaserActsVolumeMappingTool,FaserActsObjWriterTool,FaserActsAlignmentCondAlg = CompFactory.getComps("FaserActsExtrapolationTool","FaserActsMaterialTrackWriterSvc","FaserActsMaterialJsonWriterTool","FaserActsWriteTrackingGeometry","FaserActsTrackingGeometrySvc","FaserActsTrackingGeometryTool","FaserActsSurfaceMappingTool","FaserActsVolumeMappingTool","FaserActsObjWriterTool","FaserActsAlignmentCondAlg")
+ 
++_log = logging.getLogger("ActsGeometryConfig")
+ 
+ 
+ def ActsTrackingGeometrySvcCfg(configFlags, name = "ActsTrackingGeometrySvc" , **kwargs) :
+   result = ComponentAccumulator()
++  kwargs.setdefault(
++      "GeometryRotation",
++      configFlags.TrackingGeometry.ActsGeometryRotation,
++  )
+   actsTrackingGeometrySvc = FaserActsTrackingGeometrySvc(name = "FaserActsTrackingGeometrySvc", **kwargs)
+ 
+-  if configFlags.TrackingGeometry.MaterialSource == "Input":
++  mat_source = configFlags.TrackingGeometry.MaterialSource
++  if mat_source == "Input":
+     actsTrackingGeometrySvc.UseMaterialMap = True
+     actsTrackingGeometrySvc.MaterialMapInputFile = "material-maps.json"
+-  if configFlags.TrackingGeometry.MaterialSource.find(".json") != -1:  
++  elif mat_source.find(".json") != -1:
+     actsTrackingGeometrySvc.UseMaterialMap = True
+-    actsTrackingGeometrySvc.MaterialMapInputFile = configFlags.TrackingGeometry.MaterialSource
+-  # the flag is only defined by jobs that support the rotated geometry
+-  if configFlags.hasFlag("TrackingGeometry.ActsGeometryRotation"):
+-    actsTrackingGeometrySvc.GeometryRotation = configFlags.TrackingGeometry.ActsGeometryRotation
+-  # For now crash if the flag does not exist (testing for weird configs not from faser_reco)
+-  else:
+-    raise RuntimeError("configFlag:TrackingGeometry.ActsGeometryRotation not set.")
++    actsTrackingGeometrySvc.MaterialMapInputFile = mat_source
++  elif mat_source == "COOL":
++    _log.warning(
++        "TrackingGeometry.MaterialSource='COOL' is not implemented; "
++        "ACTS tracking geometry will run with UseMaterialMap=False (vacuum)."
++    )
++  elif mat_source and mat_source != "None":
++    _log.warning(
++        "Unsupported TrackingGeometry.MaterialSource='%s'; "
++        "ACTS tracking geometry will run with UseMaterialMap=False (vacuum).",
++        mat_source,
++    )
+   result.addService(actsTrackingGeometrySvc)
+   return result
+ 
+diff --git a/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py b/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
+new file mode 100644
+index 00000000..65ecb914
+--- /dev/null
++++ b/Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
+@@ -0,0 +1,10 @@
++# Copyright (C) 2026 CERN for the benefit of the FASER collaboration
++
++from AthenaConfiguration.AthConfigFlags import AthConfigFlags
++
++
++def createFaserActsGeometryConfigFlags():
++    fgf = AthConfigFlags()
++    # Rotate ACTS internal global frame by Ry(+pi/2): (x_A, y_A, z_A) = (z_F, y_F, -x_F).
++    fgf.addFlag("TrackingGeometry.ActsGeometryRotation", False)
++    return fgf
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
+index c0cf96a8..94b58afb 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsAlignmentCondAlg.cxx
+@@ -127,9 +127,10 @@ StatusCode FaserActsAlignmentCondAlg::execute() {
+         std::move(actsAlignStore); // GCTX owns the alignment store
+     gctx->alignmentStore = gctx->ownedAlignmentStore.get();
+ 
+-    if (wch.record(sctRange, gctx.release()).isFailure()) {
++    const FaserActsGeometryContext* gctxPtr = gctx.get();
++    if (wch.record(sctRange, std::move(gctx)).isFailure()) {
+       ATH_MSG_ERROR("could not record alignment store "
+-                    << wch.key() << " = " << gctx.get() << " with EventRange "
++                    << wch.key() << " = " << gctxPtr << " with EventRange "
+                     << sctRange);
+       return StatusCode::FAILURE;
+     }
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+index f28b5892..88b9db49 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometrySvc.cxx
+@@ -15,8 +15,11 @@
+ #include "GeoModelFaserUtilities/GeoModelExperiment.h"
+ 
+ // ACTS
++#include "Acts/Geometry/ApproachDescriptor.hpp"
+ #include "Acts/Geometry/GeometryContext.hpp"
++#include "Acts/Geometry/Layer.hpp"
+ #include "Acts/Geometry/TrackingGeometry.hpp"
++#include "Acts/Geometry/TrackingVolume.hpp"
+ #include "Acts/Geometry/ITrackingVolumeBuilder.hpp"
+ #include "Acts/Geometry/LayerArrayCreator.hpp"
+ #include "Acts/Geometry/SurfaceArrayCreator.hpp"
+@@ -29,7 +32,6 @@
+ #include "FaserActsGeometry/CuboidVolumeBuilder.h"
+ #include "Acts/ActsVersion.hpp"
+ #include "Acts/Definitions/Units.hpp"
+-#include <Acts/Plugins/Json/JsonMaterialDecorator.hpp>
+ #include <Acts/Plugins/Json/MaterialMapJsonConverter.hpp>
+ 
+ // PACKAGE
+@@ -37,6 +39,7 @@
+ #include "FaserActsGeometry/FaserActsDetectorElement.h"
+ #include "FaserActsGeometry/FaserActsAlignmentStore.h"
+ #include "FaserActsGeometry/FaserActsGeometryContext.h"
++#include "FaserActsGeometry/TransformingJsonMaterialDecorator.h"
+ #include "ActsInterop/IdentityHelper.h"
+ #include "ActsInterop/Logger.h"
+ 
+@@ -87,18 +90,30 @@ FaserActsTrackingGeometrySvc::initialize()
+ 
+   Acts::TrackingGeometryBuilder::Config tgbConfig;
+ 
++  // Default geometry context, this is nominal
++  FaserActsGeometryContext constructionContext;
++  constructionContext.construction = true;
++  constructionContext.geometryRotation = m_geometryRotation;
++
++  std::shared_ptr<const TransformingJsonMaterialDecorator> jsonMatDeco;
+   if (m_useMaterialMap) {
+-    std::shared_ptr<const Acts::IMaterialDecorator> matDeco = nullptr;
+-    std::string matFile = m_materialMapInputFile;
++    const std::string& matFile = m_materialMapInputFile;
+     ATH_MSG_INFO("Configured to use material input: " << matFile);
+-    if (matFile.find(".json") != std::string::npos) {
+-      // Set up the converter first
+-      Acts::MaterialMapJsonConverter::Config jsonGeoConvConfig;
+-      // Set up the json-based decorator
+-      matDeco = std::make_shared<const Acts::JsonMaterialDecorator>(
+-          jsonGeoConvConfig, m_materialMapInputFile, Acts::Logging::INFO);
++    if (matFile.empty() || matFile.find(".json") == std::string::npos) {
++      ATH_MSG_FATAL("UseMaterialMap=True requires a .json MaterialMapInputFile, got '"
++                    << matFile << "'");
++      return StatusCode::FAILURE;
++    }
++    Acts::MaterialMapJsonConverter::Config jsonGeoConvConfig;
++    try {
++      jsonMatDeco = std::make_shared<const TransformingJsonMaterialDecorator>(
++          jsonGeoConvConfig, matFile, constructionContext.transformation(),
++          Acts::Logging::INFO);
++    } catch (const std::exception& e) {
++      ATH_MSG_ERROR(e.what());
++      return StatusCode::FAILURE;
+     }
+-    tgbConfig.materialDecorator = matDeco;
++    tgbConfig.materialDecorator = jsonMatDeco;
+   }
+ 
+   try {
+@@ -119,12 +134,6 @@ FaserActsTrackingGeometrySvc::initialize()
+     = std::make_shared<const Acts::TrackingGeometryBuilder>(tgbConfig,
+ 	makeActsAthenaLogger(this, std::string("TrkGeomBldr"), std::string("ActsTGSvc")));
+ 
+-
+-  // default geometry context, this is nominal
+-  FaserActsGeometryContext constructionContext;
+-  constructionContext.construction = true;
+-  constructionContext.geometryRotation = m_geometryRotation;
+-
+   m_trackingGeometry = trackingGeometryBuilder
+     ->trackingGeometry(constructionContext.context());
+ 
+@@ -134,7 +143,76 @@ FaserActsTrackingGeometrySvc::initialize()
+       auto rotation = surface->transform(constructionContext.context()).rotation();
+       ATH_MSG_VERBOSE("ACTS surface " <<  surface->geometryId() << " has center " << center.transpose() << ", local X axis at " << rotation.col(0).transpose() <<", local Z axis at " << rotation.col(2).transpose());
+     } 
+-  ); 
++  );
++
++  if (m_useMaterialMap && jsonMatDeco != nullptr) {
++    const int numStations = p_SCTManager->numerology().numStations();
++    const std::size_t expectedSiliconPlanes =
++        (numStations > 0) ? static_cast<std::size_t>(numStations) * 3 : 0;
++    std::size_t foundSiliconPlanes = 0;
++    std::size_t decoratedSiliconPlanes = 0;
++
++    const Acts::TrackingVolume* worldVol = m_trackingGeometry->highestTrackingVolume();
++    if (worldVol != nullptr && worldVol->confinedVolumes() != nullptr) {
++      for (const auto& vol : worldVol->confinedVolumes()->arrayObjects()) {
++        if (vol == nullptr || vol->volumeName().rfind("Station_", 0) != 0) {
++          continue;
++        }
++        const Acts::TrackingVolume* resolvedVol =
++            m_trackingGeometry->findVolume(vol->geometryId());
++        if (resolvedVol == nullptr || resolvedVol->confinedLayers() == nullptr) {
++          continue;
++        }
++        for (const auto& layer : resolvedVol->confinedLayers()->arrayObjects()) {
++          if (layer == nullptr || layer->layerType() != Acts::LayerType::active ||
++              layer->approachDescriptor() == nullptr) {
++            continue;
++          }
++          for (const Acts::Surface* appSrf :
++               layer->approachDescriptor()->containedSurfaces()) {
++            if (appSrf == nullptr || appSrf->geometryId().approach() != 1) {
++              continue;
++            }
++            ++foundSiliconPlanes;
++            if (appSrf->surfaceMaterial() != nullptr) {
++              ++decoratedSiliconPlanes;
++            } else {
++              ATH_MSG_ERROR("Active silicon approach==1 surface in "
++                            << resolvedVol->volumeName() << " ("
++                            << appSrf->geometryId()
++                            << ") is undecorated after material loading.");
++            }
++          }
++        }
++      }
++    }
++
++    if (expectedSiliconPlanes == 0 ||
++        foundSiliconPlanes < expectedSiliconPlanes ||
++        decoratedSiliconPlanes < expectedSiliconPlanes) {
++      ATH_MSG_FATAL("Active silicon material coverage audit failed: decorated "
++                    << decoratedSiliconPlanes << "/" << foundSiliconPlanes
++                    << " approach==1 planes (expected " << expectedSiliconPlanes
++                    << " for " << numStations << " stations; total decorated="
++                    << jsonMatDeco->decoratedSurfaceCount() << ").");
++      return StatusCode::FAILURE;
++    }
++
++    const std::size_t nFallback = jsonMatDeco->zFallbackDecoratedCount();
++    if (nFallback > 0) {
++      ATH_MSG_WARNING("TransformingJsonMaterialDecorator applied unique unrotated-z fallback to "
++                      << nFallback << "/" << expectedSiliconPlanes
++                      << " active silicon approach==1 plane(s) ("
++                      << jsonMatDeco->zRejectedExactCount()
++                      << " wrong-station exact GID hit(s) rejected); "
++                         "regenerate a native epoch material map to eliminate fallback.");
++    } else {
++      ATH_MSG_INFO("Active silicon material coverage audit passed: "
++                   << decoratedSiliconPlanes << "/" << expectedSiliconPlanes
++                   << " approach==1 planes decorated directly (total decorated="
++                   << jsonMatDeco->decoratedSurfaceCount() << ").");
++    }
++  }
+ 
+   ATH_MSG_VERBOSE("Building nominal alignment store");
+   FaserActsAlignmentStore* nominalAlignmentStore = new FaserActsAlignmentStore();
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+index 98f4760c..1303dcfb 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserActsTrackingGeometryTool.cxx
+@@ -14,6 +14,7 @@
+ // STL
+ #include <iostream>
+ #include <memory>
++#include <stdexcept>
+ 
+ FaserActsTrackingGeometryTool::FaserActsTrackingGeometryTool(const std::string& type, const std::string& name,
+     const IInterface* parent) 
+@@ -48,6 +49,7 @@ FaserActsTrackingGeometryTool::getGeometryContext(const EventContext& ctx) const
+ 
+   if(!rch.isValid()) {
+     ATH_MSG_ERROR("Creating alignment context failed: read cond handle invalid!");
++    throw std::runtime_error("Invalid FaserActsGeometryContext ReadCondHandle");
+   }
+ 
+   return **rch;
+diff --git a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+index 62578e56..2068df0e 100644
+--- a/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
++++ b/Tracking/Acts/FaserActsGeometry/src/FaserNominalAlignmentCondAlg.cxx
+@@ -88,7 +88,6 @@ StatusCode FaserNominalAlignmentCondAlg::execute() {
+     // get a nominal alignment store from the tracking geometry service
+     // and plug it into a geometry context
+     auto gctx = std::make_unique<FaserActsGeometryContext>();
+-    gctx->geometryRotation = m_trackingGeometrySvc->geometryRotation();
+     gctx->alignmentStore = m_trackingGeometrySvc->getNominalAlignmentStore();
+ 
+     // and write it to the conditions store
+diff --git a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
+index 1ee7e7db..4973413c 100644
+--- a/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
++++ b/Tracking/Acts/FaserActsGeometryInterfaces/FaserActsGeometryInterfaces/IFaserActsTrackingGeometrySvc.h
+@@ -22,7 +22,7 @@ using IdentifierMap = std::map<Identifier, Acts::GeometryIdentifier>;
+ class IFaserActsTrackingGeometrySvc : virtual public IInterface {
+   public:
+ 
+-  DeclareInterfaceID(IFaserActsTrackingGeometrySvc, 1, 0);
++  DeclareInterfaceID(IFaserActsTrackingGeometrySvc, 1, 1);
+ 
+   virtual
+   std::shared_ptr<const Acts::TrackingGeometry>
+@@ -47,7 +47,7 @@ class IFaserActsTrackingGeometrySvc : virtual public IInterface {
+   /// True if the ACTS geometry is rotated with respect to the GeoModel geometry
+   virtual
+   bool
+-  geometryRotation() const = 0;
++  geometryRotation() const { return false; }
+ };
+ 
+ #endif
+diff --git a/Tracking/Acts/FaserActsPatternRecognition/src/ActsTrackSeedTool.cxx b/Tracking/Acts/FaserActsPatternRecognition/src/ActsTrackSeedTool.cxx
+index 21ebdbb9..72540fcd 100644
+--- a/Tracking/Acts/FaserActsPatternRecognition/src/ActsTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsPatternRecognition/src/ActsTrackSeedTool.cxx
+@@ -21,6 +21,10 @@ StatusCode ActsTrackSeedTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("ActsTrackSeedTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   ATH_CHECK(m_clusterContainerKey.initialize());
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/FaserActsPatternRecognition/src/ClusterTrackSeedTool.cxx b/Tracking/Acts/FaserActsPatternRecognition/src/ClusterTrackSeedTool.cxx
+index bfa3a80a..8d31ffba 100644
+--- a/Tracking/Acts/FaserActsPatternRecognition/src/ClusterTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsPatternRecognition/src/ClusterTrackSeedTool.cxx
+@@ -31,6 +31,10 @@ StatusCode ClusterTrackSeedTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("ClusterTrackSeedTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   ATH_CHECK(m_clusterContainerKey.initialize());
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/FaserActsPatternRecognition/src/MultiTrackFinderTool.cxx b/Tracking/Acts/FaserActsPatternRecognition/src/MultiTrackFinderTool.cxx
+index b7c50b4b..a34b36b6 100644
+--- a/Tracking/Acts/FaserActsPatternRecognition/src/MultiTrackFinderTool.cxx
++++ b/Tracking/Acts/FaserActsPatternRecognition/src/MultiTrackFinderTool.cxx
+@@ -27,6 +27,10 @@ StatusCode MultiTrackFinderTool::initialize() {
+       ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+       ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+       ATH_CHECK(m_trackingGeometryTool.retrieve());
++      if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++        ATH_MSG_FATAL("MultiTrackFinderTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++        return StatusCode::FAILURE;
++      }
+       ATH_CHECK(m_trackCollection.initialize());
+   return StatusCode::SUCCESS;
+ }
+diff --git a/Tracking/Acts/FaserActsPatternRecognition/src/MyTrackSeedTool.cxx b/Tracking/Acts/FaserActsPatternRecognition/src/MyTrackSeedTool.cxx
+index e55fc5e4..a98891f7 100644
+--- a/Tracking/Acts/FaserActsPatternRecognition/src/MyTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsPatternRecognition/src/MyTrackSeedTool.cxx
+@@ -19,6 +19,10 @@ StatusCode MyTrackSeedTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("MyTrackSeedTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   ATH_CHECK(m_clusterContainerKey.initialize());
+   ATH_CHECK(m_spacePointContainerKey.initialize());
+diff --git a/Tracking/Acts/FaserActsPatternRecognition/src/ThreeStationTrackSeedTool.cxx b/Tracking/Acts/FaserActsPatternRecognition/src/ThreeStationTrackSeedTool.cxx
+index bd02dfe4..dada000a 100644
+--- a/Tracking/Acts/FaserActsPatternRecognition/src/ThreeStationTrackSeedTool.cxx
++++ b/Tracking/Acts/FaserActsPatternRecognition/src/ThreeStationTrackSeedTool.cxx
+@@ -17,6 +17,10 @@ StatusCode ThreeStationTrackSeedTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("ThreeStationTrackSeedTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   ATH_CHECK(m_clusterContainerKey.initialize());
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+index a83dda28..51c3df7f 100644
+--- a/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
++++ b/Tracking/Acts/TrackFinders/TrackFinders/TruthBasedInitialParameterTool.h
+@@ -7,10 +7,6 @@
+ 
+ #include "Acts/EventData/TrackParameters.hpp"
+ 
+-#include "HepMC3/GenParticle.h"
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-
+-
+ 
+ class TruthBasedInitialParameterTool : public AthAlgTool {
+  public:
+diff --git a/Tracking/Acts/TrackFinders/src/SegmentFitClusterTrackFinderTool.cxx b/Tracking/Acts/TrackFinders/src/SegmentFitClusterTrackFinderTool.cxx
+index c8f99f25..9ed8e784 100644
+--- a/Tracking/Acts/TrackFinders/src/SegmentFitClusterTrackFinderTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/SegmentFitClusterTrackFinderTool.cxx
+@@ -26,6 +26,10 @@ StatusCode SegmentFitClusterTrackFinderTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("SegmentFitClusterTrackFinderTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   return StatusCode::SUCCESS;
+ }
+diff --git a/Tracking/Acts/TrackFinders/src/SegmentFitTrackFinderTool.cxx b/Tracking/Acts/TrackFinders/src/SegmentFitTrackFinderTool.cxx
+index 07f36b1e..f0fe0127 100644
+--- a/Tracking/Acts/TrackFinders/src/SegmentFitTrackFinderTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/SegmentFitTrackFinderTool.cxx
+@@ -27,6 +27,10 @@ StatusCode SegmentFitTrackFinderTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_idHelper, "FaserSCT_ID"));
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("SegmentFitTrackFinderTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   ATH_CHECK(m_trackCollection.initialize());
+   ATH_CHECK(m_spacePointContainerKey.initialize());
+   return StatusCode::SUCCESS;
+diff --git a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+index b7203171..08fe9c32 100644
+--- a/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/TruthBasedInitialParameterTool.cxx
+@@ -7,12 +7,6 @@
+ #include <random>
+ #include <cmath>
+ 
+-#include "Acts/EventData/detail/TransformationBoundToFree.hpp"
+-#include "Acts/Utilities/Helpers.hpp"
+-
+-#include "HepMC3/GenParticle.h"
+-#include "HepMC3/GenVertex.h"
+-
+ 
+ using namespace Acts::UnitLiterals;
+ 
+@@ -122,4 +116,3 @@ Acts::BoundTrackParameters TruthBasedInitialParameterTool::getInitialParameters(
+  
+   return Acts::BoundTrackParameters(perigee, params, cov, particleHypothesis); 
+ }
+-
+diff --git a/Tracking/Acts/TrackFinders/src/TruthSeededTrackFinderTool.cxx b/Tracking/Acts/TrackFinders/src/TruthSeededTrackFinderTool.cxx
+index ed097b48..bd7bcb5c 100644
+--- a/Tracking/Acts/TrackFinders/src/TruthSeededTrackFinderTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/TruthSeededTrackFinderTool.cxx
+@@ -31,6 +31,10 @@ StatusCode TruthSeededTrackFinderTool::initialize() {
+   ATH_CHECK(m_spacePointCollectionKey.initialize());
+   ATH_CHECK(m_mcEventCollectionKey.initialize());
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("TruthSeededTrackFinderTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   return StatusCode::SUCCESS;
+ }
+ 
+diff --git a/Tracking/Acts/TrackFinders/src/TruthTrackFinderTool.cxx b/Tracking/Acts/TrackFinders/src/TruthTrackFinderTool.cxx
+index a89f7a33..2586b7a3 100644
+--- a/Tracking/Acts/TrackFinders/src/TruthTrackFinderTool.cxx
++++ b/Tracking/Acts/TrackFinders/src/TruthTrackFinderTool.cxx
+@@ -25,6 +25,10 @@ StatusCode TruthTrackFinderTool::initialize() {
+   ATH_CHECK(detStore()->retrieve(m_detManager, "SCT"));
+   ATH_CHECK(m_siHitCollectionKey.initialize());
+   ATH_CHECK(m_trackingGeometryTool.retrieve());
++  if (m_trackingGeometryTool->getNominalGeometryContext().geometryRotation) {
++    ATH_MSG_FATAL("TruthTrackFinderTool does not support TrackingGeometry.ActsGeometryRotation=True.");
++    return StatusCode::FAILURE;
++  }
+   return StatusCode::SUCCESS;
+ }
+ 
+-- 
+2.52.1
+

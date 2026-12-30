@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **历史记录声明（已由 Stage 20 整改与复验取代）**：本报告保留作为 Stage 19（提交 `3f8abb3`）的原始历史记录，正文未作改写。后续独立审核 [independent_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/stage19_mr523_review/20261229_3f8abb3/independent_review.md) 与深度自审指出本阶段存在 OFF 模式 `B4 == B0` 漂移（后向/P3/POCA）、`FASERNU-05` `3/12` 材料覆盖缺口、未消融的 MR B1 OFF 回归、验证脚本缺陷（fiducial 分母、`qmis_hi` 遮蔽、`trk_nmeas` 错位、日志正则漏报、空 POCA/真空 roundtrip 测试）及跨 MR 合并冲突。
+> 上述全部问题及 40+ 项自审新发现已在 **[Stage 20 整改与复验报告](file:///eos/home-x/xcheng/FASER/geoRotation_test/workbook/2026-12-29_stage20_mr523_remediation_and_revalidation.md)** 中完成代码根治、零冲突 8-MR 重组与 `440/440` 分片 Phase F-v2 全量复验。请以 Stage 20 报告及同步更新后的 [mr523_audit/](file:///eos/home-x/xcheng/FASER/geoRotation_test/mr523_audit) 交付物作为最新权威结论与 SHA 索引。
+
 # Stage 19：Calypso ACTS Geometry Rotation MR !523 全面审计、最小化拆分重构与 Phase F/G 全量验证报告
 
 - **日期**：2026-12-29

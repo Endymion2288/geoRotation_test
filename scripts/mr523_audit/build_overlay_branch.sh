@@ -13,6 +13,13 @@ EOS_INSTALL="${OUT_DIR}/install"
 BUILD_LOG="${OUT_DIR}/build.log"
 CTEST_LOG="${OUT_DIR}/ctest.log"
 VERIFY_LOG="${OUT_DIR}/verify_install.log"
+SUMMARY_JSON="${OUT_DIR}/summary.json"
+MANIFEST_JSON="${EOS_INSTALL}/build_manifest.json"
+rm -f "${CTEST_LOG}" "${OUT_DIR}/LastTest.log" "${VERIFY_LOG}" "${SUMMARY_JSON}"
+
+GIT_SHA="$(git -C "${SRC}" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_BRANCH="$(git -C "${SRC}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+BASE_SHA="$(python3 -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1])/"build_manifest.json"; print(json.loads(p.read_text()).get("git_sha","unknown") if p.is_file() else "unknown")' "${BASE_INSTALL}" 2>/dev/null || echo unknown)"
 
 BLD="/tmp/xcheng_mr523_build/${NAME}"
 BASE_PROXY="/tmp/xcheng_mr523_build/${NAME}_base_proxy"
@@ -60,7 +67,15 @@ for name in ("CalypsoConfig-targets.cmake", "CalypsoConfig-targets-release.cmake
 PYEOF
 
 # Exact closed 15-package reverse-dependency set verified against
-# b0_master_43dc6000/install/cmake/CalypsoConfig-targets.cmake and all repo CMakeLists.txt
+# b0_master_43dc6000/install/cmake/CalypsoConfig-targets.cmake and all repo CMakeLists.txt.
+# NOTE on PhysicsAnalysis/NeutrinoSearch:
+#   Verified incompatible with Athena 24.0.41 / ACTS v32.0.2 and intentionally excluded in
+#   official CI/package_filters_CI.txt (-PhysicsAnalysis/.*). NeutrinoSearchAlg.cxx:636-638
+#   calls removed pre-v32 ACTS APIs:
+#     - Acts::BoundTrackParameters(surface, params, charge, cov) (removed in ACTS v32)
+#     - Acts::backward (renamed to Acts::Direction::Backward in ACTS v32)
+#   ABI compatibility for NeutrinoSearch (if ported later) is guaranteed by MR A Option 4C
+#   keeping IFaserActsExtrapolationTool v1.0 vtable byte-identical to official/master.
 cat > "${FILTER}" <<'EOF'
 +Control/CalypsoConfiguration
 +Control/CalypsoExample/Reconstruction
@@ -265,17 +280,20 @@ env -i \
 VERIFY_RC=$?
 rm -rf "${_VDIR}"
 
-# Run full overlay CTest (-j4) with base + overlay build env chained
+# Run full overlay CTest (-j4) against the INSTALLED chained EOS prefix
+# (catches missing install() rules while finding build-tree *_test.exe at tail of PATH).
 T_CT_START=$(date +%s)
 (
     set +eu
     set --
     source "${ATLAS_LOCAL_ROOT_BASE}/user/atlasLocalSetup.sh" --quiet </dev/null >/dev/null || exit 41
     cd "${AS_WORK}" || exit 41
-    source "${AtlasSetup}/scripts/asetup.sh" --input="${SRC}/asetup.faser" Athena,24.0.41 </dev/null >/dev/null || exit 42
-    source "${BASE_INSTALL}/setup.sh" </dev/null >/dev/null || exit 43
-    _bld_setup="$(find "${BLD}" -maxdepth 2 -name setup.sh -print -quit)"
-    source "${_bld_setup}" </dev/null >/dev/null || exit 44
+    source "${AtlasSetup}/scripts/asetup.sh" --input="${EOS_INSTALL}/asetup.faser" Athena,24.0.41 </dev/null >/dev/null || exit 42
+    source "${EOS_INSTALL}/setup.sh" </dev/null >/dev/null || exit 43
+    _bld_bin="$(find "${BLD}" -maxdepth 2 -type d -name bin -print -quit)"
+    if [[ -n "${_bld_bin}" ]]; then
+        export PATH="${PATH}:${_bld_bin}"
+    fi
     set -u
     cd "${BLD}" || exit 45
     ctest -j4 --output-on-failure
@@ -287,6 +305,31 @@ echo "[TIMING] ctest_s=${CTEST_S} rc=${CTEST_RC}" >> "${CTEST_LOG}"
 if [[ -f "${BLD}/Testing/Temporary/LastTest.log" ]]; then
     cp -f "${BLD}/Testing/Temporary/LastTest.log" "${OUT_DIR}/LastTest.log"
 fi
+
+python3 - "${MANIFEST_JSON}" "${SUMMARY_JSON}" "${NAME}" "${SRC}" "${GIT_SHA}" "${GIT_BRANCH}" "${BASE_INSTALL}" "${BASE_SHA}" "${EOS_INSTALL}" "${VERIFY_RC}" "${CTEST_RC}" "${CTEST_S}" <<'PYEOF'
+import datetime, json, pathlib, socket, sys
+manifest_p, summary_p, name, src, sha, br, base_inst, base_sha, install_dir, vrc, crc, cs = sys.argv[1:]
+payload = {
+    "build_type": "overlay",
+    "build_name": name,
+    "source_dir": src,
+    "git_sha": sha,
+    "branch": br,
+    "base_install": base_inst,
+    "base_sha": base_sha,
+    "install_dir": install_dir,
+    "verify_rc": int(vrc),
+    "ctest_rc": int(crc),
+    "ctest_s": int(cs),
+    "status": "ok" if int(vrc) == 0 and int(crc) == 0 else "failed",
+    "host": socket.getfqdn(),
+    "utc_timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+for out_p in (manifest_p, summary_p):
+    p = pathlib.Path(out_p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2) + "\n")
+PYEOF
 
 echo "=== DONE OVERLAY ${NAME}: verify_rc=${VERIFY_RC} ctest_rc=${CTEST_RC} ctest_s=${CTEST_S} ==="
 tail -n 15 "${BUILD_LOG}"

@@ -1,226 +1,203 @@
-# Independent Tracking Bugfix Merge Request Descriptions
+# Independent Bugfix, Material, and Optional-Feature Merge Request Descriptions
 
-This document provides self-contained GitLab Merge Request descriptions for the three independent tracking bugfix branches split out of the ACTS geometry rotation effort (MR `!523`), plus two concise follow-up proposals for pre-existing upstream issues found during auditing that were intentionally kept out of `!523` scope.
+This document contains standalone GitLab Merge Request descriptions for the seven non-core branches split out of the MR `!523` audit. Together with **`MR A`** (`review/geometry-rotation-core`, `a44e6faa`, described in `07_GEOMETRY_ROTATION_MR_DESCRIPTION.md`), these eight branches form a verified **0-conflict DAG** (`11/11` pairwise + `1/1` full-stack `git merge-tree --write-tree` checks PASS, `0` conflicts, `0` binary files):
 
-All three bugfix branches (`review/tracking-bugfix-fitter`, `review/tracking-bugfix-seeding`, and `review/tracking-bugfix-writers`) are branched directly off `master` (`43dc6000bddc02c05a5526e468edddfbd5855d93`) with zero dependency on ACTS geometry rotation (`!529` / `review/geometry-rotation-core`) and zero cross-dependency on each other. They can be reviewed and merged independently in any order, or stacked linearly as `review/tracking-bugfixes` (`2835ca6f3b957d4fcb28cc7ba7fe67ac9e7dc4a2`, `39 files, +3,991 / -1,144`, `0` binaries).
+- **Layer 1 (base `master` `43dc6000`)**: `MR B0` (`5420395e`) and `MR A` (`a44e6faa`) merge cleanly with 0 conflicts into **`BASE_A`** (`0f6000ac`).
+- **Layer 2a — Linear tracking bugfix & optional stack (base `BASE_A` `0f6000ac`)**: `MR B3` (`5e9777c8`) -> `MR B2` (`6127061e`) -> `MR B1` (`d7e13cca`) -> `MR D` (`74a3e030`).
+- **Layer 2b — Orthogonal material-map MRs (base `BASE_A` `0f6000ac`)**: `MR C1` (`cf4cf105`) and `MR C2` (`f7b2d67e`), each verified 0-conflict against each other and against every branch in Layer 2a.
 
 ---
 
-## MR B1: `review/tracking-bugfix-fitter`
+## 1. MR B0: `review/prereq-cli-safety`
 
 ### Title
-`Fix KalmanFitter double diagonal inflation, 4-station IFT outlier rejection, and swapped seed covLoc0/1`
+`Fix real-data ntuple CLI, 4-station merge wiring, faser_reco args.cond, CKF2 refit counters, and null/lifetime guards`
 
 ### Metadata
-- **Source branch**: `review/tracking-bugfix-fitter` (commit `c4526ccf2e3e805490c251d5845471bef77f2970`)
-- **Target branch**: `master` (base `43dc6000bddc02c05a5526e468edddfbd5855d93`)
-- **Diffstat**: `14 files changed, 1534 insertions(+), 309 deletions(-)` (0 binary files)
+- **Source branch**: `review/prereq-cli-safety` (`5420395eda416a479b501732b580c88f1b5e9292`)
+- **Target branch**: `master` (`43dc6000bddc02c05a5526e468edddfbd5855d93`)
+- **Diffstat**: `11 files changed, +348 / -75` (net `+273`, `0` binary files)
+- **CTests**: `7/7` PASS (`NtupleDumper_FaserNtupleMakerCLI_test_ctest`, `FaserActsGeometry_FaserActsGeometryBoundary_test_ctest`, and 5 `Reconstruction` tests)
+- **Merge conflicts with `!529` / `MR A`**: `0` (`5420395e x da076044` -> `79e831fce3be`; `5420395e x a44e6faa` -> `dd277dd6e8f9`)
 
-### Motivation / Problem Statement
-Several independent defects in the ACTS Kalman refit and outlier-rejection path affect unrotated `master` as well as rotated geometries:
+### Problem Statement & Changes
+1. **Real-data `faser_ntuple_maker.py` crash (`DoOverflowFilter`)**: Line 408 passed removed `DoOverflowFilter` to `NtupleDumperAlg`, raising an immediate `AttributeError` on real-data runs (`3/3` real-data failures on `master`). Replaced with a deprecation warning while preserving CLI argument acceptance; also fixed the missing `f` prefix at line 225.
+2. **Broken 4-station `merge` CLI wiring (`faser_ntuple_maker.py:372-383`)**: `--useIFT --CKFTrackType merge` passed wrong kwargs to `MergeTrackCfg` and pointed `NtupleDumperAlg` at `CKFTrackCollectionMergeWithoutIFT` instead of `CKFTrackCollectionMerge`. Fixed `TrackCollectionForward` / `TrackCollectionBackward` / `MergeTrackCollection` kwargs and `merged_collection = "CKFTrackCollectionMerge"`, plus regression coverage in `test_faser_ntuple_maker_cli.py`.
+3. **`faser_reco.py` `args.config` crash**: Fixed `{args.config}` -> `{args.cond}` (`27/27` raw CLI failures on `master` when printing configuration).
+4. **CKF2 mutually exclusive refit counters & seed/sort safety (`CKF2.{h,cxx}`)**: Added mutually exclusive refit counters (`not_attempted`, `succeeded`, `failed`, `fallback_ckf`, `no_output`) with closure logging in `finalize()`; fixed `seedNumber(track)` using `iseed` instead of unincremented `nSeed - 1` (`UINT_MAX`); guarded `allTracks.sort` against non-finite `chi2`.
+5. **Lifetime & null-pointer guards**: Stored `MeasurementCalibrator` by value in `ActsInterop/Measurement.h` (fixing temporary-reference UB); added null guards before dereference in `KalmanFitterTool.cxx`, `OverlayRDOAlg.cxx`, `SelectRDOAlg.cxx`, and `FaserActsLayerBuilder.cxx` (`siDetMng == nullptr` and `nStations != 3 && nStations != 4`).
 
-1. **Double diagonal covariance inflation in `KalmanFitterTool`**: `getParametersFromTrack()` scales only the diagonal entries of the input covariance by `SeedCovarianceScale` (default `10`), and `fit()` then scales the full matrix by `10` a second time. This applies a net `100x` scaling to diagonal elements versus `10x` to off-diagonals, artificially compressing the near-pole $(\phi, \theta)$ correlation by a factor of `10` and causing momentum/charge degradation in 4-station unrotated fits.
-2. **Broken 4-station IFT exclusion and inactive outlier finder (`TrackFitterFunction`)**:
-   - After `!530`, `FaserActsOutlierFinder::operator()` checks `z < -2000 mm` when `removeIFTClusters=true`, whereas the physical IFT layers sit around `z_F = -1860.15 mm`. As a result, `removeIFTClusters=true` (used e.g. for unbiased IFT residuals) fails to exclude IFT clusters.
-   - `FaserActsOutlierFinder::operator()` reads `state.chi2()` before `GainMatrixUpdater` runs, when `state.chi2()` is still `0.0`, so the $\chi^2$ outlier cut is never triggered.
-3. **Untransported target-plane shift and out-of-bounds IFT refit**: `KalmanFitterTool` shifts the target reference plane by `-10 mm` without transporting the seed state/covariance to that plane, and does not clamp the target coordinate to the confined tracking geometry (affecting 4-station tracks starting at Station 0). In addition, `CKF2` round-trips candidates through `Trk::Track` before refitting instead of refitting directly from the native ACTS `TrackProxy`.
-4. **Dangling reference UB in `MeasurementCalibratorAdapter` (`ActsInterop/Measurement.h`)**: `m_calibrator` is stored as `const MeasurementCalibrator&`, while callers pass temporary `MeasurementCalibrator()` objects.
-5. **Swapped seed local covariance defaults (`CKF2Config.py`, `TI12CKF2Config.py`, `CKF2Alignment.py`)**: `sigma_loc0` and `sigma_loc1` are inverted relative to the strip precision (`loc0`, `19 um` -> `sigma = 0.19 mm`) and coarse (`loc1`, `sigma = 9.0 mm`) axes on the seed target plane (`covLoc0/covLoc1 = 81.0 / 0.0361 mm^2` instead of `0.0361 / 81.0 mm^2`).
-
-### Implementation Summary
-- **`Tracking/Acts/ActsInterop/ActsInterop/Measurement.h`**: Store `MeasurementCalibrator m_calibrator` by value in `MeasurementCalibratorAdapter`, eliminating the dangling reference UB.
-- **`Tracking/Acts/FaserActsGeometry/FaserActsGeometry/FaserActsTrackTransport.h`** *(new, 256 lines)*: Add straight-line 6x6 bound-to-bound state and covariance transport (`transportBoundStateStraightLine`, `transportBoundCovarianceStraightLine`) and `Transform3`-parameterized `clampBeamCoordToConfinedGeometry` (no `bool rotated` coupling).
-- **`Tracking/Acts/FaserActsKalmanFilter/src/TrackFinderFunction.h`**: Load Athena Eigen plugin headers (`EventPrimitives.h`, `GeoPrimitives.h`) before Eigen/ACTS headers to prevent include-order compilation issues.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/TrackFitterFunction.{h,cxx}`**: Inline `FaserActsOutlierFinder::operator()` in the header, remove the old 23-line `.cxx` definition, identify IFT hits via `FaserSCT_ID::station(id) == 0` (with a `z < -100 mm` fallback when `idHelper` is absent), decouple `excludeClusterByZ` from `excludedCluster`, and compute the pre-update innovation $\chi^2 = r^\top (V + H P H^\top)^{-1} r$ using `Acts::detail::radian_sym` for angular coordinates and `Eigen::LDLT` with singularity guards.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/KalmanFitterHelpers.h`** *(new, 47 lines)* & **`src/KalmanFitterTool.{h,cxx}`**: Replace the double diagonal inflation with a single full-matrix `cov *= scale` after target-plane transport and geometry clamping; add a native `TrackProxy` `fit()` overload and `minMeasurements()` accessor; wire `FaserSCT_ID` into all `FaserActsOutlierFinder` instances; guard against null cluster pointers.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx`**: Update the post-CKF refit loop to call the native `TrackProxy` `fit()` overload with a `minMeasurements()` guard and unified fallback handling.
-- **`Tracking/Acts/FaserActsKalmanFilter/python/{CKF2Config.py,TI12CKF2Config.py,CKF2Alignment.py}`**: Fix the swapped `sigma_loc0` / `sigma_loc1` defaults (`0.19` and `9.0` mm, i.e. `covLoc0 = 0.0361`, `covLoc1 = 81.0`).
-- **`Tracking/Acts/FaserActsKalmanFilter/{CMakeLists.txt,test/KalmanFitterCovarianceInflation_test.cxx}`**: Add unit tests covering ATLAS-to-ACTS covariance conversion, full-matrix vs diagonal inflation correlation preservation, 6x6 straight-line transport, confined-subvolume and rotated/translated clamping, 4-station `station == 0` IFT exclusion, 120-sigma innovation $\chi^2$ outlier rejection, and `MeasurementCalibratorAdapter` value lifetime.
-
-### Scope, Dependencies & Reviewer-Friendly Split Option
-- **Dependencies**: None beyond `master` (`43dc6000`). Contains zero ACTS geometry rotation symbols or config flags.
-- **Touches**: 14 files across `ActsInterop`, `FaserActsGeometry`, and `FaserActsKalmanFilter`.
-- **Optional split for faster review**: If maintainers prefer smaller diffs, this branch splits cleanly into:
-  - **MR B1a (~150 lines core bugfix)**: single full-matrix `cov *= scale`, swapped `covLoc0/1` fix, `!530` IFT `station == 0` + innovation $\chi^2$ outlier finder, and `Measurement.h` by-value calibrator.
-  - **MR B1b**: target-plane transport + native `TrackProxy` refit (optionally replacing the standalone straight-line transport helper with direct calls to `m_transportPropagator`).
-- **Expected merge points**: `Measurement.h` is an identical 1-line fix alongside MR A; `KalmanFitterTool.cxx` and `CKF2Config.py`/`TI12CKF2Config.py`/`CKF2Alignment.py` merge cleanly with MR A; zero overlap with MR B2 or MR B3.
-
-### Validation
-- **Pre-compilation independent code review**: Passed (`0 BLOCKER / 0 MAJOR / 0 MINOR`).
-- **Live overlay build & CTest (`builds/mrb_fitter`, `c4526ccf`)**: **PASS** — `total_build_install_s = 355s`, `VERIFY_OK=true` (`0` `/tmp` leaks), **`7/7` CTests PASS** (`223s`, including `KalmanFitterCovarianceInflation_test` and `ProdRecoPilotTracks`).
-- **Measured physics impact** (on `mc24` single-muon & 4-station validation samples):
-  - Replacing double diagonal inflation eliminated the unrotated `10–40 GeV` `4ST > 3ST` momentum resolution inversion (`U4/U3`: `1.094–1.235` -> `0.801–0.944`), reduced `>= 1 TeV` charge mis-ID by `7.64x` (`8.029%` -> `1.050%`), and reduced `[50, 100) GeV` 4-station unrotated charge mis-ID from `28/16,665` to `0/17,805`.
-  - Native `TrackProxy` refit with target-plane transport achieved `0/37,469` refit fallbacks.
-  - `MeasurementCalibratorAdapter` value ownership verified clean under ASan/UBSan (`-fsanitize-address-use-after-scope`).
-- **Live Phase F HTCondor ablation (`279/279` shards `status='ok'`, `0` refit fallbacks)**:
-  - **`A1` (MR B1 OFF) vs `B0` (`master` OFF)**: MR B1 alone captures virtually 100% of the OFF-mode tracking gains (`+46` 4-st muons; 3-st $\sigma$: `0.0823 -> 0.0666`, `left<0.5`: `5.21% -> 2.66%`, `qmis >= 1 TeV`: `7.41% -> 3.13%`; 4-st $\sigma$: `0.0627 -> 0.0481`, `qmis >= 1 TeV`: `2.32% -> 1.39%`; dark-photon `left<0.5`: `39.56% -> 30.18%`, `qmis >= 1 TeV`: `17.75% -> 15.41%`).
-  - **`B7` (MR A+B ON) vs `B5` (MR A ON)**: adding MR B in the rotated frame yields `+15` 3-st muons (`left<0.5`: `1.93% -> 1.35%`, `qmis >= 1 TeV`: `1.99% -> 1.69%`), `+39` 4-st muons (`left<0.5`: `0.87% -> 0.61%`, **`qmis >= 1 TeV`: `0.93% -> 0.35%`**, 2.66x lower), dark-photon $\sigma$ `0.1634 -> 0.1595` (`left<0.5`: `11.97% -> 11.42%`, `qmis`: `3.12% -> 3.01%`), and 2-track overlay `+0.33 pp` (`92.53% -> 92.86%`, 16 mm crater `93.55% -> 93.75%`).
-
-### Backward Compatibility
-- No POOL/xAOD EDM or ntuple schema changes.
-- Because this MR fixes active tracking bugs (double diagonal covariance inflation, broken IFT exclusion, inactive outlier rejection, and swapped `covLoc0/1`), reconstructed track parameters and momentum/charge performance intentionally improve relative to `master` on both 3-station and 4-station jobs.
-
-### Remaining Limitations
-- `KalmanFitterTool::fit(const Trk::Track*)` continues to assume GeoModel-frame `Trk::Track` inputs on unrotated `master`; rotated-frame input adaptation is handled in `review/geometry-rotation-core`.
-- Default outlier threshold (`chi2Cut = 10000`) is intentionally left conservative so normal measurements are unaffected while gross outliers are rejected.
+### Validation (`B0_prereq` vs `B0` in Phase F-v2 Part 2)
+- **Zero-drift gate**: Exact `0.0` bit-identical (`0` gained, `0` lost, `max|dp/p| = 0.0`, `max|dx| = 0.0 mm`) on `mc_3st_muons` (`8,018` fwd / `8,132` bwd), `mc_4st_muons` (`3,109` fwd / `3,219` bwd), `mc_3st_dark_photon` (`11,941` fwd / `11,148` bwd), `mc_3st_hadronic_p5` (`2` fwd / `6` bwd), P4 overlay (`110,875`), `real_data_fasernu04_fwd` (`69`), and `real_data_fasernu05` (`97`).
+- **4-station `merge` CLI fix impact (`mc_4st_muons_merge`, `3,257` common)**: Restoring the true 4-station merged container improves momentum resolution `sigma` `0.0921 -> 0.0661`, reduces `left<0.5` `4.72% -> 1.87%`, and improves charge-ID **`+81` vs `25` degraded (exact McNemar `p = 4.48e-8`)**; for `p >= 1 TeV`, charge mis-ID drops `6.42% -> 1.15%` (`+54` vs `7`, `p = 4.32e-10`). On Run `015849` real data, merged tracks change from `82` to `77`.
+- **CLI & refit closure**: `raw_reco_fail`: `27 -> 0`; `raw_ntup_fail`: `3 -> 0`; CKF2 refit counters close with `0` closure failures (`not_attempted=4,656`, `succeeded=279,600`, `failed=1`, `fallback_ckf=1`, `no_output=0`).
 
 ---
 
-## MR B2: `review/tracking-bugfix-seeding`
+## 2. MR B3: `review/tracking-bugfix-writers`
 
 ### Title
-`Fix CircleFitTrackSeedTool MT static crash, collinear NaN/loop bugs, CKF2 MinNumberMeasurements, and OverlayRDO null deref`
+`Harden ACTS diagnostic writers, unify TruthPDGHelpers via TruthUtils/ACTS, and fix alignment derivative bounds`
 
 ### Metadata
-- **Source branch**: `review/tracking-bugfix-seeding` (commit `c18c6a53bfd3d63f0d97dda57e8e3f65d9290a74`)
-- **Target branch**: `master` (base `43dc6000bddc02c05a5526e468edddfbd5855d93`)
-- **Diffstat**: `11 files changed, 1076 insertions(+), 374 deletions(-)` (0 binary files)
+- **Source branch**: `review/tracking-bugfix-writers` (`5e9777c8d5a67e46bb847dbd6bfe12d9c047a5f7`)
+- **Target branch**: `BASE_A` (`0f6000ac9d7decde29997e96379c8ebba39de212`)
+- **Diffstat**: `21 files changed, +3,441 / -1,792` (net `+1,649`, `0` binary files)
+- **CTests**: `17/17` PASS (adds `RootTrajectoryStatesWriter_test`, `RootSummaryAndSeedWriter_test`, `RootAlignmentDerivatives_test`, `TruthPDGHelpers_test`)
+- **Merge conflicts with `MR C1` / `MR C2`**: `0` (`a55b85486351` / `beabb929209c`)
 
-### Motivation / Problem Statement
-Several stability, thread-safety, and numerical defects exist in `CircleFitTrackSeedTool`, `CKF2`, and `OverlayRDO` on `master`:
-
-1. **AthenaMT data races / crashes**:
-   - `CircleFitTrackSeedTool` stores per-event `s_indexMap` and `s_spacePointMap` as mutable `static` members, causing cross-event state corruption and `SIGSEGV` under 4-thread AthenaMT.
-   - `CKF2::TrackInfo` stores `nClusters` as a mutable `static size_t`, introducing another MT race inside `CKF2`.
-2. **Numerical `NaN`s and strict-weak-ordering UB in seeding**:
-   - Single-pass `CircleFit` loses precision and produces `NaN` radii/centers/`chi2` on near-collinear / multi-TeV tracks (750 `NaN`-`chi2` seeds observed in `mc24` `110051` dark-photon sample), violating strict weak ordering in `std::list::sort`.
-   - `LinearFit` lacks zero-variance and near-vertical line guards.
-   - `Seed::getY()` can evaluate `sqrt` of a negative discriminant when out of circle range, producing `NaN`.
-   - Seed covariance properties (`covLoc0..covTime`, `std_cluster`) are not validated to be finite and strictly positive at `initialize()`, and `m_std_cluster` had a C++ default (`0.04`) inconsistent with the hardcoded `0.0231` variance used in `run()`.
-3. **Greedy seed-deduplication infinite loop and sparse cluster indexing**:
-   - When a seed has `>= 10` clusters with `<= 6` bits set, the greedy overlap removal loop can fail to pop the front element and spin indefinitely.
-   - Unmapped or duplicate clusters can leave `indexMap` indices out of sync with dense measurement/cluster vectors.
-4. **`CKF2` dead code, ignored `MinNumberMeasurements` property, and `NaN` `chi2` sorting**:
-   - `CKF2` constructs an unused `m_fitter` member (`CKF2.{h,cxx}`).
-   - `m_minNumberMeasurements` (default `12`) is declared as a property in `CKF2.h` but ignored in `CKF2.cxx`, where secondary-track pruning hardcodes `<= 12`.
-   - `allTracks.sort` does not guard against `NaN`/`Inf` `chi2`.
-5. **Unchecked `dynamic_cast` null dereference in `OverlayRDOAlg` and `SelectRDOAlg`**:
-   - Both algorithms dereference `dynamic_cast<const Trk::CurvilinearParameters*>(oldState->trackParameters())` without checking for `nullptr`.
-
-### Implementation Summary
-- **`Tracking/Acts/FaserActsKalmanFilter/src/CircleFit.cxx`**: Add null/finite guards, two-pass centered `Cov_xy` variance calculation, `DET`/Newton iteration stability checks, and explicit `r == 0` return for collinear/degenerate triplets without `NaN`.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/LinearFit.h`**: Include `<Eigen/Eigenvalues>`, use `Eigen::Matrix2d`, mark helpers `inline`, and reject degenerate/zero-z-span/near-vertical inputs in `fitLineVsZ`.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h`** *(new, 277 lines)*: Extract stateless helpers for covariance validation (`validateSeedCovariances`), out-of-range circle evaluation (`evaluateCircleY` / `circleOutOfRangePenalty`), strict-weak-ordering seed comparison (`seedRankLess`), dense index registration (`registerDenseMeasurementIndex`), unconditional-pop deduplication (`selectNonOverlappingSeeds`), and `fitSeedKinematics` with a unified `20 TeV` straight-line fallback preserving bend charge sign and an `isValid` gate. Contains no physics-tuning options (`UseLocalTangent` / `SeedBFieldTesla` remain out of this MR).
-- **`Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.{h,cxx}`**: Remove mutable `static` maps in favor of event-local maps passed by reference; validate positive/finite seed covariances and `m_std_cluster` (aligned to default `0.0231` and used directly in `run()`) in `initialize()`; push `used_clusters` strictly after `DenseIndexOutcome::Inserted` to keep `used_clusters`, `measurements`, `sourceLinks`, and `clusterSet` synchronized; gate invalid seeds before sorting; guard unsigned `ndof` subtraction; `std::move` local event vectors into shared outputs; preserve the exact `43dc6000` 3-argument `Seed::get_params` signature for `RootSeedWriteTool` compatibility.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/CKF2.{h,cxx}`**: Remove unused `m_fitter` and mutable `static size_t TrackInfo::nClusters` (passing `nClusters` into `TrackInfo` with bounds checks); wire `m_minNumberMeasurements` into secondary-track pruning (`(p.nMeasurements <= minMeasurements) || ((p.clusterSet & selected.clusterSet).count() > 6)`) — preserving leading 2-station / 2021 Pilot Data primary tracks, while `<5`-hit unsigned `ndof` underflow protection is handled in `CreateTrkTrackTool`; guard `allTracks.sort` against non-finite `chi2`.
-- **`Tracker/TrackerRecAlgs/OverlayRDO/src/{OverlayRDOAlg.cxx,SelectRDOAlg.cxx}`**: Replace unchecked `dynamic_cast` dereferences with null-safe `oldState->trackParameters() ? oldState->trackParameters()->clone() : nullptr`.
-- **`Tracking/Acts/FaserActsKalmanFilter/{CMakeLists.txt,test/CircleFitTrackSeedFixes_test.cxx}`**: Add unit tests covering `FixGetYNaN`, strict-weak-ordering axioms, positive/negative curved seeds, collinear and `> 20 TeV` straight-line fallback sign/slope preservation, 1-station/degenerate rejections, dense indexing, overlap-deduplication termination, and positive covariance validation.
-
-### Scope, Dependencies & Reviewer-Friendly Split Option
-- **Dependencies**: None beyond `master` (`43dc6000`). Zero geometry-rotation coupling.
-- **Touches**: 11 files across `FaserActsKalmanFilter` and `OverlayRDO`.
-- **Optional split**: The 2-file `OverlayRDO` (`OverlayRDOAlg.cxx`, `SelectRDOAlg.cxx`) null-dereference guard is completely independent and can be split into a tiny standalone MR if reviewers prefer strict single-package scope.
-- **Expected merge points**: Zero conflict with MR B1 or MR B3; contextual merge point with MR A at `Seed::get_params(fgctx, ...)`.
+### Problem Statement & Changes
+1. **`RootTrajectoryStatesWriterTool` memory safety, units, and branch sync (`RootWriterTools`)**: Fixed `rMax_fit[3]` stack OOB write (indexed up to `eSize == 4`), duplicate `new TTree` leak, duplicate `"chi2"` branch, null cluster pointer guards before `cluster->identify()`, integer sentinels (`-9`/`-1` instead of `quiet_NaN()` -> `0`), multi-hit `SiHit` averaging (`hitIt->second.size()`), `q/p` (`MeV^-1 -> GeV^-1`) and `time` (`ns -> c*t [mm]`) residual/pull unit conversions (preserving legacy `t_eQOP` and `t_eT` branch units), real-data (`!isMC`) branch-length alignment, and `Eigen::LDLT` SPD validation on the `eUnbiased` Kalman downdate.
+2. **`RootTrajectorySummaryWriterTool` and `RootSeedWriteTool` crash & vector-sync fixes**: Wired `isMC` in `CKF2Config.py` / `TI12CKF2Config.py`; fixed uninitialized tree/file pointers, missing `m_extrapolationTool.retrieve()`, null `*simData` / invalid `siHitCollection` dereferences on real data, `!truthParameters` vector desynchronization, missing `m_t_p.clear()` / `m_t_pT.clear()`, and `counts > 1` cluster exceptions; extracted shared `WriterDiagnosticHelpers.h` and `TruthExtrapolationHelpers.h`.
+3. **`TruthPDGHelpers.h` (`TrackingTruthUtils`)**: Replaced ad-hoc charge sign guesses (`pdg > 0 ? -1 : 1`) with `MC::charge3(pdgId) / 3.0` from Athena `TruthUtils/HepMCHelpers.h` and `Acts::findMass` — fixing CVMFS `Acts::findParticleData == std::nullopt` gaps and handling neutral FASER dark photons (`PDG=32`), mesons/baryons, and 10-digit nuclear codes (`+/-10LZZZAAAI`) cleanly.
+4. **`RootAlignmentDerivativesWriterTool` 180-deg flip & sentinel guards**: Replaced the asymmetric `|deri_x_x - 1.0| <= 2.0` cut (which dropped 180-degree-flipped modules at `deri_x_x ~ -1.0`) with symmetric `|deri_x_x| <= 3.0`; fixed `save = true` overwrite inside the state loop (`hasValidState && allStatesValid`), null cluster/detectorElement guards, division-by-zero in `case 4`, and propagation sentinel (`-9999.` / `-99999.`) checks; retained `MR A`'s rotated-mode `ATH_MSG_FATAL` guard (rotated-frame GeoModel `pT`/`eta` support is in the other 3 diagnostic writers).
 
 ### Validation
-- **Pre-compilation independent code review**: Passed Round 2 fresh review (`0 BLOCKER / 0 MAJOR / 0 MINOR`).
-- **Live overlay build & CTest (`builds/mrb_seeding`, `c18c6a53`)**: **PASS** — `total_build_install_s = 655s`, `VERIFY_OK=true` (`0` `/tmp` leaks), **`7/7` CTests PASS** (`218s`, including `CircleFitTrackSeedFixes_test` and `ProdRecoPilotTracks`).
-- **Measured stability impact**: Removing `CircleFitTrackSeedTool` mutable `static` maps eliminated the 4-thread AthenaMT `SIGSEGV` crash observed on `master`, and centered `CircleFit` + collinear fallback eliminated the 750 `NaN`-`chi2` seeds seen in `mc24` `110051`.
-- **Live Phase F HTCondor validation (`B6`, `B7` on `mra_plus_mrb` `dd7f9ae8`, `15/15` CTest PASS, `279/279` shards `status='ok'`)**:
-  - Zero crashes and `0/0/0` upstream CLI failures across all 31 shards in both `B6` (OFF) and `B7` (ON); combined with MR B1/B3 on top of MR A (`B7 vs B5`), achieves `+39` 4-st muons (`qmis >= 1 TeV`: `0.93% -> 0.35%`), `+0.33 pp` 2-track overlay efficiency (`92.53% -> 92.86%`, 16 mm crater `93.75%`, `<2 mm` `86.92% -> 88.87%`), and best overall angular resolution (`3-st 0.517/0.744 mrad`, `4-st 0.326/0.396 mrad`).
-
-### Backward Compatibility
-- No EDM or ntuple schema changes.
-- Well-conditioned curved seeds retain identical physics behavior; degenerate/collinear seeds cleanly fall back to a finite straight-line estimate instead of producing `NaN` or invalid sort orderings, and `m_minNumberMeasurements` defaults to `12` (matching the prior hardcoded secondary-pruning threshold so 2-station / 2021 Pilot Data primary tracks are preserved).
-
-### Remaining Limitations
-- Optional physics-tuning enhancements (`UseLocalTangent`, effective dipole field `SeedBFieldTesla`) and `IsolateCandidateSmoothing` are intentionally excluded from this bugfix MR.
-- A separate pre-existing AthenaMT `static` race in `TrackerSegmentFit/SegmentFitAlg` is tracked independently in Follow-up Proposal F1 below.
+- `17/17` CTests PASS (`RootTrajectoryStatesWriter_test`, `RootSummaryAndSeedWriter_test`, `RootAlignmentDerivatives_test`, `TruthPDGHelpers_test`), including real-data (`!isMC`), non-SPD `eUnbiased`, 180-deg flipped module (`deri_x_x = -1.0, -1.005`), dark photon `PDG=32`, and heavy-nucleus tests.
+- Diagnostic-writer branch-length synchronization and safety are validated by the `17/17` CTests (`RootSummaryAndSeedWriter_test`, `RootTrajectoryStatesWriter_test`). With `noDiagnostics = True`, default reconstruction tracks are unchanged and Phase F-v2 `B6`/`B7`/`B8` confirms `0` writer/runtime crashes (note that Phase F-v2's `Track_nMeasurements` branch-length mismatches originate from untouched upstream `NtupleDumperAlg.cxx:1752-1762` while diagnostic writers are off in standard Phase F-v2).
 
 ---
 
-## MR B3: `review/tracking-bugfix-writers`
+## 3. MR B2: `review/tracking-bugfix-seeding`
 
 ### Title
-`Fix ACTS diagnostic writer crashes/units, alignment derivatives guard, and 4-station ntuple merge CLI`
+`Fix CircleFitTrackSeedTool MT safety, numerical guards, O(N) extraction, station fallback, and CKF2 secondary pruning`
 
 ### Metadata
-- **Source branch**: `review/tracking-bugfix-writers` (commit `dd6557953c4341d2403d95cc74c5f5cee2118cc1`)
-- **Target branch**: `master` (base `43dc6000bddc02c05a5526e468edddfbd5855d93`)
-- **Diffstat**: `16 files changed, 1381 insertions(+), 461 deletions(-)` (0 binary files)
+- **Source branch**: `review/tracking-bugfix-seeding` (`6127061e7732337803a6911e8d7bc60ef9bda242`)
+- **Target branch**: `MR B3` (`5e9777c8d5a67e46bb847dbd6bfe12d9c047a5f7`)
+- **Diffstat**: `10 files changed, +1,493 / -445` (net `+1,048`, `0` binary files)
+- **CTests**: `18/18` PASS (adds `CircleFitTrackSeedFixes_test`)
+- **Merge conflicts with `MR C1` / `MR C2`**: `0` (`4f0be56639f0` / `68583f7183c2`)
 
-### Motivation / Problem Statement
-Several memory-safety, real-data crash, unit-mismatch, and CLI bugs affect the ACTS diagnostic writers and `faser_ntuple_maker.py` on `master`:
-
-1. **`RootTrajectoryStatesWriterTool` stack buffer overflow, unit mismatches, and `eUnbiased` algebra**:
-   - `std::array<double, 3> rMax_fit` is indexed by `ipar` up to `eSize == 4` (`eUnbiased == 3`), causing a deterministic stack out-of-bounds write on every track state with unbiased parameters.
-   - `initialize()` allocates `new TTree(...)` twice (leaking the first tree and ignoring `m_treeName`), and registers `Branch("chi2", &m_chi2)` twice.
-   - `res_eQOP` / `pull_eQOP` subtract legacy `t_eQOP` in `MeV^-1` directly from ACTS `eBoundQOverP` in `GeV^-1` (off by `10^3`), and `res_eT` / `pull_eT` subtract `FaserSiHit::meanTime()` in `ns` directly from ACTS `eBoundTime` in `c*t [mm]` (off by `299.79 mm/ns`).
-   - The `eUnbiased` Kalman downdate calls `.inverse()` on `H * C_smt * H^T - V` without checking symmetry or positive-definiteness of the smoothed residual covariance $R_s = V - H C_{\text{smt}} H^\top \succ 0$.
-   - Multi-hit truth averaging uses `siHitMap.count(...)` (always `0` or `1` for `std::map`), dividing multi-hit sums by `1`, uses an incomplete PDG charge list, and leaves zero-length `SiHit` steps with bogus `phi = 0, theta = 0`.
-   - Real-data runs (`!isMC`) skip pushing `m_err_*` / `m_res_*` / `m_pull_*` when parameters exist, desynchronizing vector branch lengths; `std::numeric_limits<int>::quiet_NaN()` evaluates to `0`, risking spurious `trackNumber == 0` matches in `siHitMap`.
-2. **`RootTrajectorySummaryWriterTool` and `RootSeedWriteTool` real-data crashes and vector corruption**:
-   - Both tools leave `m_outputFile` / `m_outputTree` uninitialized, omit `m_extrapolationTool.retrieve()`, dereference `*simData` unconditionally on real data (`!isMC`), and throw `std::runtime_error` when `counts > 1` hits from a particle contribute to a cluster.
-   - `RootTrajectorySummaryWriterTool` leaks a duplicate `new TTree("tree", "tree")`, skips pushing truth/fit branches via `if (!truthParameters) continue;` (desynchronizing per-track vectors), lacks periodic `phi` wrapping, and uses unguarded `1 / sqrt(var)`.
-   - `RootSeedWriteTool` dereferences `*siHitCollection` even when `!siHitCollection.isValid()`, fails to fill reconstructed `track_*` seed parameters on data or when truth extrapolation fails, never calls `m_t_p.clear()` / `m_t_pT.clear()` (accumulating across events), and writes warnings to `std::cerr`.
-   - Both duplicate truth extrapolation with hardcoded `pdg_id > 0 ? -1 : 1` charge signs (wrong for pions/kaons/protons/hyperons) and fixed particle hypotheses.
-3. **`RootAlignmentDerivativesWriterTool` invalid-state filtering and zero-momentum guards**:
-   - `m_outputTree` is uninitialized and `m_extrapolationTool`/`m_thistSvc` are not explicitly retrieved in `initialize()`.
-   - Inside the state loop, every valid smoothed state resets `save = true`, overwriting `save = false` set by an earlier state with out-of-range derivatives.
-   - Non-finite (`NaN`) parameter derivatives bypass `fabs(...) > ...`, and the 12 alignment derivatives are never checked for propagation-failure sentinels (`-9999.` / `-99999.`).
-   - `case 4` in `getDerivationOnParam` does not guard against zero `q/p` or `tmp_momentum +/- delta[4] == 0`, and the `par_qop` branch convention (differentiating w.r.t. signed momentum $p/q$ in GeV rather than $q/p$) is undocumented.
-4. **`faser_ntuple_maker.py` 4-station merge and CLI bugs**:
-   - `--useIFT --CKFTrackType merge` sets wrong kwarg names (`CKFTrackCollection*` instead of `MergeTracksAlg`'s `TrackCollectionForward`/`TrackCollectionBackward`/`MergeTrackCollection`), does not unpack `**merge_kwargs` into `MergeTrackCfg`, and points `NtupleDumperAlg` at `CKFTrackCollectionMergeWithoutIFT` instead of `CKFTrackCollectionMerge`.
-   - `--overflowFilt` passes `DoOverflowFilter`, which was removed upstream in `NtupleDumperAlg` (causing an immediate `AttributeError` on real-data runs).
-   - Line 225 prints a literal `"{args.path}"` due to a missing `f` prefix.
-
-### Implementation Summary
-- **`Tracking/Acts/TrackingTruthUtils/{TrackingTruthUtils/TruthPDGHelpers.h,CMakeLists.txt,test/TruthPDGHelpers_test.cxx}`**: Add shared `FaserActsKalman` helpers (`pdgToCharge`, `actsParticleHypothesis` with exact $K^\pm$/$\tau^\pm$ masses, `periodicPhiDiff`, `safeFloat`, `safeError`, `safePull`, `truthQopMeVToGeV`) and unit test (`146` lines).
-- **`Tracking/Acts/FaserActsKalmanFilter/src/TruthExtrapolationHelpers.h`** *(new, 127 lines)*: Unify truth extrapolation for `RootTrajectorySummaryWriterTool` and `RootSeedWriteTool` using `TruthPDGHelpers.h`, `globalToLocal`, and `signedPlaneNavigationDirection`.
-- **`Tracking/Acts/RootWriterTools/{RootWriterTools/TrajectoryStateHelpers.h,RootWriterTools/RootTrajectoryStatesWriterTool.h,src/RootTrajectoryStatesWriterTool.cxx,CMakeLists.txt,test/RootTrajectoryStatesWriter_test.cxx}`**: Fix `rMax_fit[eSize]`, duplicate `new TTree`, duplicate `"chi2"` branch, null guards, `-9`/`-1` integer sentinels, multi-hit `hitIt->second.size()` & zero-length `SiHit` step handling, `q/p` (`MeV^-1 -> GeV^-1`) & `time` (`ns -> c*t [mm]`) residual/pull conversions (preserving legacy `t_eQOP` and `t_eT` branch units for backward compatibility), real-data branch sync, and `Eigen::LDLT` SPD-enforced `eUnbiased` downdate; share structs/declarations in `RootWriterTools/TrajectoryStateHelpers.h` and add `RootTrajectoryStatesWriter_test.cxx` (`273` lines, including non-SPD, singular, zero-variance, periodic-$\phi$, and data-mode tests).
-- **`Tracking/Acts/FaserActsKalmanFilter/src/RootTrajectorySummaryWriterTool.{h,cxx}` & `RootSeedWriteTool.{h,cxx}`**: Fix null-init and guards, `m_extrapolationTool.retrieve()`, `isMC && simData != nullptr`, `siHitCollection.isValid()` with `ctx`, downgrade `counts > 1` throw to `ATH_MSG_WARNING`, fix `!truthParameters` vector desync, always fill `track_*` in `RootSeedWriteTool`, add missing `m_t_p.clear()`/`m_t_pT.clear()`, replace `std::cerr` with `ATH_MSG_WARNING`, use `safeFloat`/`safeError`/`safePull`/`periodicPhiDiff`, and delegate extrapolation to `TruthExtrapolationHelpers.h`.
-- **`Tracking/Acts/FaserActsKalmanFilter/src/RootAlignmentDerivativesWriterTool.{h,cxx}`**: Fix Eigen plugin include order and `m_outputTree{nullptr}`; retrieve `m_extrapolationTool`/`m_thistSvc`; replace resetting `save = true` with `hasValidState && allStatesValid`; guard null `cluster`/`detectorElement`/`otherSide`, zero/non-finite `qOverP`/`pz`, finite + range checks on all 5 parameter derivatives, and finite + `< 9000.0` sentinel checks on all 12 alignment derivatives; guard `case 4` against division by zero with an explicit comment noting that `par_qop` differentiates w.r.t. $u = p/q$ (`mm/GeV`, matching Millepede); return `-99999.` in `default:` cases.
-- **`PhysicsAnalysis/NtupleDumper/scripts/faser_ntuple_maker.py`**: Fix L225 `f""`, wire 4-station `merge_kwargs` (`TrackCollectionForward`, `TrackCollectionBackward`, `MergeTrackCollection`) + `merged_collection = "CKFTrackCollectionMerge"` into `MergeTrackCfg`, and log a deprecation warning for `--overflowFilt` without passing removed `DoOverflowFilter`.
-
-### Scope, Dependencies & Optional Simplifications
-- **Dependencies**: None beyond `master` (`43dc6000`). Contains zero ACTS geometry rotation symbols.
-- **Touches**: 16 files across `TrackingTruthUtils`, `RootWriterTools`, `FaserActsKalmanFilter`, and `NtupleDumper`.
-- **Optional reviewer-friendly cleanup notes**:
-  - `faser_ntuple_maker.py` can be split into a small standalone CLI hotfix MR if reviewers prefer strict writer-only scope.
-  - `TruthPDGHelpers.h` can optionally be slimmed by delegating PDG charge/mass lookups to upstream Athena `TruthUtils/AtlasPID.h` (`MC::charge`) and ACTS `Acts/Definitions/ParticleData.hpp` (`Acts::findCharge`/`findMass`).
-  - Adding an explicit `cluster == nullptr` guard before `cluster->identify()` at `RootTrajectoryStatesWriterTool.cxx:479` is a clean 1-line hardening follow-up.
-- **Expected merge points**: Zero overlap with MR B1 and MR B2; preserves 3-arg `Seed::get_params` matching both `43dc6000` and MR B2; clean contextual merge points with MR A in `RootTrajectoryStatesWriterTool.cxx`, `RootTrajectorySummaryWriterTool.cxx`, `RootAlignmentDerivativesWriterTool.cxx`, and `faser_ntuple_maker.py`.
+### Problem Statement & Changes
+1. **AthenaMT data races (`CircleFitTrackSeedTool.{h,cxx}`, `CKF2.{h,cxx}`)**: Removed mutable `static` maps `s_indexMap` / `s_spacePointMap` in `CircleFitTrackSeedTool` (root cause of 4-thread AthenaMT `SIGSEGV`) and mutable `static size_t TrackInfo::nClusters` in `CKF2`, replacing them with event-local state and bounds-checked bitsets.
+2. **`CircleFit` / `LinearFit` numerical hardening & `CircleFitTrackSeedHelpers.h`**: Added two-pass centered `Cov_xy` variance calculation and finite/collinear guards returning `r == 0` for a clean `20 TeV` straight-track fallback (eliminating `NaN` `chi2` seeds and strict-weak-ordering UB); made `getY()` negative-discriminant clamping unconditional; validated strictly positive finite seed covariances and `m_std_cluster` (`0.0231`) in `initialize()`.
+3. **Dense indexing, $O(N)$ segment extraction, and post-validation station fallback**: Kept `used_clusters` / `sourceLinks` / `measurements` strictly 1-to-1 synchronized after null-cluster and masked-layer checks; hoisted segment `trackParameters` extraction out of the inner TSOS loop to $O(N)$; fixed greedy overlap-deduplication termination (`selectNonOverlappingSeeds`); filtered invalid seeds (`isValid`) **before** checking `validSeeds.size() < 2` so invalid high-station combinations fall back to lower-station seeding.
+4. **Wiring `CKF2` `MinNumberMeasurements` with `<=` (causal proof of `6+6=12` chimeric-ghost rejection)**:
+   - On `master`, `m_minNumberMeasurements` (default `12`) was declared but unused while `CKF2.cxx:262` and `CombinatorialKalmanFilterAlg.cxx:160` pruned secondary candidates with `nMeasurements <= 12 || overlap > 6`.
+   - Changing `<=` to strict `<` in an earlier draft caused a `5.9x` jump in `lt >= 3` ghost tracks (`260 -> 1,534` on P4 overlay), degraded `<2 mm` close-pair efficiency from `85.67%` to `73.04%`, and raised P3 fake rate by `+2.45 pp`, because 2-station `6+6=12` chimeric ghosts stealing one 6-hit station each from two real tracks share `<= 6` hits with either track and evade the `overlap > 6` cut. A live Athena causal check (`MinNumberMeasurements=13` on 1,500 `10004X_b00` events) restored `lt==2` (`1,349 -> 1,384`) and `lt>=3` (`50 -> 6`) exactly to `B4`.
+   - `CKF2.cxx` therefore wires `MinNumberMeasurements` into `selectNonOverlappingTracks` using **`<=`** (default `12`, clamping `<= 0` to `0UL`), preserving `master`'s `6+6=12` chimeric-ghost rejection while unconditionally keeping `allTracks.front()` for 2-station / Pilot Data primary compatibility.
 
 ### Validation
-- **Pre-compilation independent code review**: Passed Round 2 fresh review (`0 BLOCKER / 0 MAJOR / 0 MINOR`).
-- **Live overlay build & CTest (`builds/mrb_writers`, `dd655795`)**: **PASS** — `total_build_install_s = 502s`, `VERIFY_OK=true` (`0` `/tmp` leaks), **`8/8` CTests PASS** (`229s`, including `RootTrajectoryStatesWriter_test` and `TruthPDGHelpers_test`).
-- **Real-data smoke verification (`mra_plus_mrb`, `dd7f9ae8`)**: Confirmed `faser_ntuple_maker.py` runs natively on 2024 real data (`015849`, 4-station) with zero `DoOverflowFilter` `AttributeError`.
-- **Combined stack & Phase F HTCondor validation**:
-  - `mrb_combined` (`2835ca6f`, `B1+B2+B3` on `master`): **`10/10` CTests PASS** (`366s`, `VERIFY_OK=true`, `0` `/tmp` leaks).
-  - `mra_plus_mrb` (`dd7f9ae8`): **`15/15` CTests PASS** (`457s`), and across all `62` `B6`+`B7` Condor shards recorded **`0/0/0` upstream CLI crashes** (`raw_reco_cond=0`, `raw_ntup_overflow=0`, `b1_raw_ntup=0`, compared with `3/3` real-data `DoOverflowFilter` crashes on `B0`/`B4`/`B5`/`A1`).
-
-### Backward Compatibility
-- No reconstruction algorithm behavior is changed; only diagnostic ROOT trees and the `--useIFT --CKFTrackType merge` / `--overflowFilt` CLI options in `faser_ntuple_maker.py` are affected.
-- Legacy branch units on `t_eQOP` (`MeV^-1`) and `t_eT` (`ns`) in `RootTrajectoryStatesWriterTool` are preserved so existing analysis scripts reading truth branches continue to work unchanged, while `res_eQOP`/`pull_eQOP` and `res_eT`/`pull_eT` now use consistent ACTS native units (`GeV^-1` and `c*t [mm]`).
-- `--overflowFilt` remains accepted on the command line (with a deprecation warning) rather than failing argument parsing.
-
-### Remaining Limitations
-- `RootAlignmentDerivativesWriterTool` remains in the unrotated GeoModel frame on `master`; fail-fast gating under `--rotateACTS` is provided in `review/geometry-rotation-core` and `validation/mra-plus-mrb`.
+- `18/18` CTests PASS (`CircleFitTrackSeedFixes_test` covers collinear/20 TeV fallback, greedy termination, dense indexing, post-validation station fallback, $O(N)$ extraction, `6+6=12` chimeric-ghost pruning vs 13-hit secondary & Pilot Data primary preservation, and 4-thread concurrent execution).
+- Verified in Phase F-v2 Part 2 `B6` (OFF) and `B7` (ON) with `0` crashes and full restoration of P4 `<2 mm` close-pair efficiency (`B6` `85.68%` vs `B0` `85.67%`).
 
 ---
 
-## Follow-up Independent Bugfix Proposals (Out of `!523` Scope)
+## 4. MR B1: `review/tracking-bugfix-fitter`
 
-The following two pre-existing `master` defects were identified during the MR `!523` audit and validation campaign. Because neither file was modified in `!523`, both are intentionally kept out of MR A and MR B1-B3 and proposed as separate, self-contained future MRs directly on `master`:
+### Title
+`Fix 4-station IFT and pre-update innovation outlier cuts, and gate rotated refit transport and seed prior on ActsGeometryRotation`
 
-### Proposal MR F1: `fix/segment-fit-mt-statics`
-- **Title**: `Remove mutable static members in SegmentFitAlg to fix AthenaMT data races`
-- **Motivation / Problem Statement**: `Tracker/TrackerRecAlgs/TrackerSegmentFit/src/SegmentFitAlg.{h,cxx}` (an `AthReentrantAlgorithm`) declares three mutable `static` members (`fitInfo::zCenter` at `.h:286`, `clusterInfo::nClusters` at `.h:188`, and `clusterInfo::nEdgeStrips` at `.h:187`). Under 4-thread AthenaMT execution, concurrent events overwrite these statics, causing non-deterministic segment-fit output in `46/200` events with position shifts up to `8,412 mm`.
-- **Implementation Summary**: Convert all three `static` fields into ordinary non-static instance members (~15 lines across `SegmentFitAlg.{h,cxx}`).
-- **Scope & Dependencies**: 2 files in `TrackerSegmentFit`; zero dependency on ACTS or geometry rotation.
-- **Validation**: Single-thread vs 4-thread AthenaMT event-by-event bit/numerical equivalence check (`[to be executed in standalone MR F1]`).
-- **Backward Compatibility**: Single-thread output is bit-for-bit identical; multi-thread output becomes deterministic.
-- **Remaining Limitations**: None known.
+### Metadata
+- **Source branch**: `review/tracking-bugfix-fitter` (`d7e13ccae6e0cef3eb55f1f1e95a97f146fbe3af`)
+- **Target branch**: `MR B2` (`6127061e7732337803a6911e8d7bc60ef9bda242`)
+- **Diffstat**: `14 files changed, +1,893 / -189` (net `+1,704`, `0` binary files)
+- **CTests**: `19/19` PASS (adds `KalmanFitterCovarianceInflation_test`)
+- **Merge conflicts with `MR C1` / `MR C2`**: `0` (`f17f0dce995e` / `ffb5cbe898af`)
 
-### Proposal MR F2: `fix/merge-tracks-4st-bugs`
-- **Title**: `Fix 4-station shared-hit matching, short-track dominance, SeenByBoth flow, and ndof guards in MergeTracksAlg`
-- **Motivation / Problem Statement**: Four defects in `Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx` (present on `master` `43dc6000` after `!530`) degrade 4-station track merging:
-  - Shared-hit matching (L157–175) omits `phi_module` and `eta_module`, causing false shared-hit collisions across modules in the same layer.
-  - Candidate ranking (L116–232) allows a short 4-station candidate (`IFT+S1+S2`) to eliminate a longer 3-station spectrometer track (`S1+S2+S3`).
-  - Inner-loop `continue` misuse in `mergeMethodSeenByBothForwardAndBackward` (L275–286) and missing `TrackFitter::Unknown` tagging.
-  - Unguarded `chi2 / ndof` division (L100–106, L310–315) when `ndof <= 0` or `NaN`.
-- **Implementation Summary**: Fix all four defects (~100 lines in `MergeTracksAlg.cxx`) and add a focused unit/regression test.
-- **Scope & Dependencies**: 1 production file (`Tracking/TrkAlgorithms/src/MergeTracksAlg.cxx`); zero dependency on ACTS geometry rotation.
-- **Validation**: Prior 10k-event canary check showed fixing short-track dominance recovered `+86` (unrotated) / `+56` (rotated) valid long spectrometer tracks with `0` losses (`[full CI validation to be executed in standalone MR F2]`).
-- **Backward Compatibility**: No EDM/schema changes; intentionally improves merged 4-station track retention and prevents invalid `chi2/ndof` divisions.
-- **Remaining Limitations**: Requires coordination with 4-station merge analysis consumers before changing default `MergeTracksAlg` selection behavior.
+### Problem Statement & Changes
+1. **4-station IFT exclusion & pre-update innovation $\chi^2$ (`TrackFitterFunction.{h,cxx}`, active in both OFF and ON)**:
+   - `UseStationIdForIFT` (default `true`): replaces `!530`'s dead `z < -2000 mm` check (real IFT layers sit near `z_F = -1860.15 mm`) with `FaserSCT_ID::station(id) == 0` (`z_F < -100 mm` fallback).
+   - `UsePreUpdateInnovationChi2` (default `true`): evaluates pre-update innovation $\chi^2 = r^\top (V + H P H^\top)^{-1} r$ (since `state.chi2()` is `0.0` before `GainMatrixUpdater`) with periodic `eBoundPhi` wrap guard and unbiased-residual non-pollution guard.
+2. **Rotation-gated refit transport, full-matrix seed inflation, and precision/stereo seed prior (`KalmanFitterTool.{h,cxx}`, `KalmanFitterHelpers.h`, `CKF2.{h,cxx}`, `CKF2Config.py`, `TI12CKF2Config.py`)**:
+   - Reuses `KalmanFitterTool::m_transportPropagator` (no separate 256-line straight-line transport header), clamps target-plane origin shifts without crossing hit 0, uses Option II local-preserving covariance, and adds a native `TrackProxy` refit path (`RefitTransportMode=2`) alongside `FullMatrixSeedInflation` (fixing double diagonal `10x` scaling) and precision/stereo `covLoc0/1 = (0.0361, 81.0) mm^2`.
+   - **Evidence-frozen gating**: `FullMatrixSeedInflation=True`, `RefitTransportMode=2`, and `covLoc0/1 = (0.0361, 81.0)` are enabled **only when `TrackingGeometry.ActsGeometryRotation = True`**, while OFF mode retains `master` defaults (`FullMatrixSeedInflation=False`, `RefitTransportMode=0`, `covLoc0/1 = (81.0, 0.0361)`).
+3. **Header & hygiene fixes**: Fixed Athena Eigen plugin include order in `TrackFinderFunction.h` and documented unrotated-only scope retaining `master` OFF-mode `covLoc0/1` in `CKF2Alignment.py` (1-line comment) and legacy `FaserActsKalmanFilterConfig.py` (2-line comment).
+
+### Benefits and Trade-Offs (Phase F-v2 Part 1 `192/192` Single-Factor Ablation & Part 2 `B6`/`B7`)
+
+Phase F-v2 Part 1 (`16` arms x `12` high-power shards = `192/192` shards `status='ok'`) isolated each factor (`F2 = FullMatrixSeedInflation`, `F3 = SwapSeedCovLoc01`, `F4a/b = RefitTransportMode=1/2`, `F6 = PreUpdateInnovationChi2`) in both OFF and ON modes:
+
+| Single-Factor Pair (Part 1, `12` shards) | P4 Overlay (`110,875` ev) net / `p` | `<2 mm` c2R | P3 POCA (`2k` ev) | 3-st $\sigma$ / `dtx` / `qm>=1T` | 4-st eff / $\sigma$ |
+| --- | --- | :-: | :-: | --- | --- |
+| `OFF_onlyF2` vs `OFF_Base` | **`-2,528`** (`59/2,587`, `p = 0.0`) | `85.67% -> 81.94%` | `1,424 -> 1,174` (`-250`) | `0.0959 -> 0.0722` / `0.609 -> 0.761 mrad` / `6.38% -> 2.66%` | `89.35% -> 89.78%` / `0.0641 -> 0.0511` |
+| `OFF_onlyF3` vs `OFF_Base` | `+115` (`1,593/1,478`, `p = 0.040`) | `85.67% -> 86.76%` | `1,424 -> 1,409` (`-15`) | `0.0959 -> 0.0938` / `0.609 -> 0.638 mrad` / **`6.38% -> 8.99%`** | `89.35% -> 89.78%` / `0.0641 -> 0.0649` |
+| `OFF_onlyF4b` vs `OFF_Base` | `-11` (`29/40`, `p = 0.228`) | `85.67% -> 85.62%` | `1,424 -> 1,426` | `0.0959 -> 0.0971` / `0.609 -> 0.620 mrad` / `6.38% -> 6.38%` | `89.35% -> 89.35%` / `0.0641 -> 0.0644` |
+| `OFF_onlyF6` vs `OFF_Base` | `0` (`0/0`, `p = 1.0`) | `85.67% -> 85.67%` | `1,424 -> 1,424` | identical | identical |
+| **`ON_onlyF2` vs `ON_Base`** | `+3` (`6/3`, `p = 0.508`) | `86.92% -> 86.91%` | `1,516 -> 1,518` (`+2`) | `0.0691 -> 0.0698` / `0.600 -> 0.617 mrad` / `0.53% -> 0.53%` | **`93.53% -> 94.82%` (`+12/0`)** / `0.0482 -> 0.0458` |
+| **`ON_onlyF3` vs `ON_Base`** | **`+322`** (`1,092/770`, `p = 8.83e-14`) | **`86.92% -> 88.83%`** | `1,516 -> 1,529` (`+13`) | `0.0691 -> 0.0683` / `0.600 -> 0.612 mrad` / `0.53% -> 0.53%` | `93.53% -> 93.38%` / `0.0482 -> 0.0478` |
+| **`ON_FullB1` vs `ON_Base`** | **`+325`** (`1,094/769`, `p = 5.26e-14`) | **`86.92% -> 88.83%`** | `1,516 -> 1,530` (`+14`) | `0.0691 -> 0.0684` / `0.600 -> 0.618 mrad` / `0.53% -> 0.53%` | **`93.53% -> 94.68%` (`+11/1`)** / `0.0482 -> 0.0457` |
+
+- **Why ON-only gating is required**: In OFF mode, `F2` improves single-muon momentum resolution but causes a severe trade-off on multi-track and low-p vertexing (`-2,528` P4 overlay, `-250` P3 POCA, `+0.15 mrad` 3-st `dtx`), and `F3` degrades 3-st `>= 1 TeV` `qmis` (`6.38% -> 8.99%`). In ON mode, `F2` has **0** P4/POCA regression while driving the 4-station efficiency/resolution gain, and `F3` drives the `+322` P4 close-pair gain and `-316` ERROR reduction.
+- **Full Phase F-v2 Part 2 result**:
+  - **OFF mode (`B6` vs `B0`)**: `100%` of the earlier OFF-mode P4/POCA/angular regressions are eliminated (`B6` P4 `91.651%`, `+42` net `p = 3.09e-8`; P3 POCA `5,712` vs `5,717`; 3-st `dtx/dty = 0.736/0.982 mrad` vs `0.739/0.986 mrad`).
+  - **ON mode (`B7` vs `B5`)**: P4 overlay **`+368` (`1,129/761`, `p = 2.49e-17`)**, `<2 mm` `86.92% -> 88.87%`, 4-st fiducial efficiency **`+0.74 pp`** (`94.65% -> 95.39%`), P3 POCA **`+62`** (`6,067 -> 6,129`), `0` refit failures (`refit_failed = 0`, `refit_fallback_ckf = 0`), **`-13,533` WARNINGs** (`87,988 -> 74,455`), and **`-1,374` ERRORs** (`7,342 -> 5,968`). On 4-st `>= 1 TeV` charge mis-ID, raw rate moves `7/863 (0.81%) -> 3/864 (0.35%)` with paired common `4` improved vs `0` degraded (exact McNemar `p = 0.125`) — reported as a suggestive trend, not a statistically established factor.
+
+---
+
+## 5. MR C1: `review/material-map-mapping`
+
+### Title
+`Fix ACTS v32 material-map JSON normalization, rotated mapping/writers, and material-mapping configs`
+
+### Metadata
+- **Source branch**: `review/material-map-mapping` (`cf4cf105c1de4fa01d136859df8249663af8d561`)
+- **Target branch**: `BASE_A` (`0f6000ac9d7decde29997e96379c8ebba39de212`)
+- **Diffstat**: `21 files changed, +1,796 / -350` (net `+1,446`, `0` binary files)
+- **CTests**: `16/16` PASS (adds `MaterialMapMapping_test`, `MaterialMappingConfigs_test`, `MaterialMapValidator_test`)
+- **Merge conflicts with `MR C2` / `MR B3..B1` / `MR D`**: `0` across all pairs (`e55fe6a82130`, `a55b85486351`, `4f0be56639f0`, `f17f0dce995e`, `2cd0f498e622`)
+
+### Problem Statement & Changes
+1. **ACTS `v32.0.2` JSON serialization bug (`MaterialMapJsonNormalization.h`, `FaserActsMaterialJsonWriterTool.{h,cxx}`)**: ACTS `v32.0.2` serializes `Transform3` rotation blocks transposed relative to its own reader for `Surfaces` and `Volumes`. Added explicit row-major JSON normalization during map writing and atomic file-output handling.
+2. **Wired material-mapping workflow & rotated geometry support (`FaserActsMaterialMapping.{h,cxx}`, `FaserActsSurfaceMappingTool.{h,cxx}`, `FaserActsVolumeMappingTool.{h,cxx}`, `FaserActsMaterialMapping_jobOptions.py`, `FaserActsWriteTrackingGeometryConfig*.py`, `ActsGeometryConfig.py`)**: Wired geometry rotation through material mapping and tracking-geometry export configs, added `validate_or_rotate_material_map.py` CLI and `doc/material_map_regeneration.md`.
+3. **Thread-safe material track writer (`FaserActsMaterialTrackWriterSvc.{h,cxx}`)**: Hardened ROOT I/O and thread safety for multi-threaded material-track recording.
+
+### Validation
+- `16/16` CTests PASS, including `MaterialMapMapping_test` (JSON row-major normalization roundtrip), `MaterialMappingConfigs_test`, and `MaterialMapValidator_test`. No binary maps are added to Git; regenerated epoch-specific maps are intended for publication to CVMFS DBRelease.
+
+---
+
+## 6. MR C2: `review/material-map-geometry`
+
+### Title
+`Eliminate passive scintillator overlaps with 4-approach-surface IFT envelope preserving Station 0 material planes`
+
+### Metadata
+- **Source branch**: `review/material-map-geometry` (`f7b2d67e0936f1ed934047764471ba8fee0d4a7a`)
+- **Target branch**: `BASE_A` (`0f6000ac9d7decde29997e96379c8ebba39de212`)
+- **Diffstat**: `8 files changed, +425 / -78` (net `+347`, `0` binary files)
+- **CTests**: `13/13` PASS
+- **Merge conflicts with `MR C1` / `MR B3..B1` / `MR D`**: `0` across all pairs (`e55fe6a82130`, `beabb929209c`, `68583f7183c2`, `ffb5cbe898af`, `0e3a548af2ec`)
+
+### Problem Statement & Changes
+1. **Passive scintillator overlaps & Veto geometry (`FaserActsLayerBuilder.{h,cxx}`, `CuboidVolumeBuilder.{h,cxx}`, `FaserActsTrackingGeometrySvc.{h,cxx}`)**: Eliminated passive layer overlap warnings in `mrc2_geometry` CTests (`0` overlaps vs `92` in `mra_v2/LastTest.log` and `155` across Phase F baseline shards; Phase F ran `base_a`/`mra_plus_mrb_v2`/`mrd_v2`, not `mrc2_geometry`) and fixed Veto Y half-length and volume-boundary inset handling.
+2. **4-approach-surface `GenericApproachDescriptor` for Station 0 (`FaserActsLayerBuilder.cxx`)**: Encloses +/-7 mm multi-epoch IFT alignment shifts (`envZInner` as passive `approach==4` and `envZOuter` as `approach==3`) while keeping the material-bearing Station 0 `approach==1` planes at exact nominal GeoModel z positions **`-1883.11 / -1851.61 / -1820.11 mm`**.
+3. **Approach-surface ownership**: Switched `CuboidVolumeBuilder.h` approach-surface storage to explicit `std::vector<std::shared_ptr<const Acts::Surface>> approachSurfaces` ownership, eliminating lifetime fragility.
+
+### Validation
+- `13/13` CTests PASS (`FaserActsGeometryBoundary_test`, `FaserActsGeometryBoundaryRotated_test`, `FaserActsFrameTransforms_test`, `FaserActsGeometryMultiEpochMaterial_test`, `NtupleFrameRoundtrip{_test,POCA_test}`, `FaserNtupleMakerCLI_test`, and 6 `Reconstruction` tests).
+- Verified directly in `material_v2.csv` (`mrc2_geometry`): `FASERNU-04` `12/12`, `FASERNU-05` `12/12`, `FASER-01` `9/9`, exact Station 0 `approach==1` z positions `-1883.11 / -1851.61 / -1820.11 mm`, `OFF == ON` bit-identical `raw_X0 == lookup_X0` (`0.00608566`, `0.00608566`, `17.9823` on St0; `0.0261599` on St1 layer 2 at bin `(34, 54)`).
+
+---
+
+## 7. MR D: `review/optional-features`
+
+### Title
+`Add opt-in CircleFit kinematic options (UseLocalTangent, SeedBFieldTesla, anisotropic covPhi) and CKF2 IsolateCandidateSmoothing`
+
+### Metadata
+- **Source branch**: `review/optional-features` (`74a3e0300c9f463c00809af5cfb705f16e9e7780`; `D1` `1f814219`, `D2` `74a3e030`)
+- **Target branch**: `MR B1` (`d7e13ccae6e0cef3eb55f1f1e95a97f146fbe3af`)
+- **Diffstat**: `11 files changed, +771 / -10` (net `+761`, `0` binary files)
+  - `D1` (`1f814219`): `6 files, +213 / -10` (`UseLocalTangent`, `SeedBFieldTesla`, `anisotropicRotatedCovPhi`)
+  - `D2` (`74a3e030`): `7 files, +558 / -0` (`IsolateCandidateSmoothing` + `Eigen::LDLT` SPD rollback)
+- **CTests**: `20/20` PASS (adds `CandidateIsolatedSmoothing_test` and extends `CircleFitTrackSeedFixes_test`)
+- **Merge conflicts with `MR C1` / `MR C2`**: `0` (`2cd0f498e622` / `0e3a548af2ec`; full-stack `(B0+A+B3+B2+B1+D) x (C1+C2)` -> `b97ed863f6a5`, `0` conflicts)
+
+### Problem Statement & Changes
+All features in this MR are strictly **OFF by default** (`0.0` drift vs `MR B1` when not explicitly enabled):
+1. **`D1` (`1f814219`) — Optional seeding kinematics (`CircleFitTrackSeedTool.{h,cxx}`, `CircleFitTrackSeedHelpers.h`, `CKF2Config.py`, `TI12CKF2Config.py`)**:
+   - `UseLocalTangent` (default `false`): analytical circle tangent at the anchor station with `hasSafeDirectionZ()` guard falling back to chord direction near extreme turnaround slopes.
+   - `SeedBFieldTesla` (default `0.55 T`): validated positive-finite dipole field property.
+   - `anisotropicRotatedCovPhi` (default `false`): tighter rotated `sigma_phi = 1e-4 rad`, requiring `useLocalTangent=True` when `ActsGeometryRotation=True` and logging an explicit warning if requested with `ActsGeometryRotation=False`.
+2. **`D2` (`74a3e030`) — Optional `IsolateCandidateSmoothing` (`CandidateSmoothingHelpers.h`, `CKF2.{h,cxx}`, `CKF2Config.py`, `TI12CKF2Config.py`)**:
+   - `IsolateCandidateSmoothing` (default `false`): runs candidate-isolated RTS smoothing with `isPositiveDefiniteCovariance()` (`Eigen::LDLT`: `ldlt.info() == Success`, `ldlt.isPositive()`, `vectorD().minCoeff() > 0`) and atomic rollback restoring all pre-smoothing states bit-for-bit on any RTS error, non-finite value, or non-SPD covariance.
+
+### Validation (`B8` MR D ON vs `B7` MR A+B ON in Phase F-v2 Part 2)
+- `20/20` CTests PASS, including `CandidateIsolatedSmoothing_test` (negative-diagonal and positive-diagonal negative-eigenvalue SPD rollback) and `CircleFitTrackSeedFixes_test` (local tangent, turnaround fallback, custom `SeedBFieldTesla`).
+- **`B8 vs B7` (with MR D options enabled in ON mode)**:
+  - P4 2-track overlay: **`+133` net (`327` improved / `194` degraded, `p = 6.11e-9`)**, global `92.860% -> 92.979%`, `<2 mm` `88.87% -> 89.86%` (`+0.99 pp`).
+  - Muon fiducial efficiency: 3-st fwd `94.19% -> 94.32%`, 4-st fwd `95.39% -> 95.64%`; P3 POCA `6,129 -> 6,137`.
+  - Neutral on 4-st `>= 1 TeV` charge mis-ID (paired common `0` improved / `1` degraded, `p = 1.0`; overall `3/864` vs `5/865`) and dark-photon charge mis-ID (`10/16`, `p = 0.327`), confirming that MR D is appropriate as an opt-in branch rather than a mandatory default change.

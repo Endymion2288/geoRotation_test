@@ -1,8 +1,8 @@
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
-index 2d238cbf..90647b8a 100755
+index 016e1a74..833af639 100755
 --- a/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
 +++ b/Tracking/Acts/FaserActsKalmanFilter/CMakeLists.txt
-@@ -106,6 +106,13 @@ atlas_add_test( CircleFitTrackSeedFixes_test
+@@ -107,6 +107,13 @@ atlas_add_test( CircleFitTrackSeedFixes_test
      POST_EXEC_SCRIPT nopost.sh
  )
  
@@ -17,13 +17,21 @@ index 2d238cbf..90647b8a 100755
  atlas_install_python_modules( python/*.py )
  atlas_install_scripts( test/*.py )
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
-index 1bd889ce..1e0b8fd4 100644
+index 55030770..79664599 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
 +++ b/Tracking/Acts/FaserActsKalmanFilter/python/CKF2Config.py
-@@ -43,15 +43,29 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
-     # track_seed_tool = CompFactory.MyTrackSeedTool()
-     # track_seed_tool = CompFactory.ThreeStationTrackSeedTool()
-     track_seed_tool = CompFactory.CircleFitTrackSeedTool()
+@@ -2,6 +2,7 @@
+     Copyright (C) 2002-2022 CERN for the benefit of the ATLAS collaboration
+ """
+ 
++from AthenaCommon.Logging import logging
+ from FaserSCT_GeoModel.FaserSCT_GeoModelConfig import FaserSCT_GeometryCfg
+ from AthenaConfiguration.ComponentAccumulator import ComponentAccumulator
+ from AthenaConfiguration.ComponentFactory import CompFactory
+@@ -46,15 +47,34 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+     rotate_acts = bool(flags.TrackingGeometry.ActsGeometryRotation)
+     refit_transport_mode = kwargs.pop("RefitTransportMode", 2 if rotate_acts else 0)
+     full_matrix_seed_inflation = kwargs.pop("FullMatrixSeedInflation", rotate_acts)
 +    use_local_tangent = kwargs.pop("useLocalTangent", False)
 +    seed_b_field_tesla = kwargs.pop("seedBFieldTesla", None)
 +    anisotropic_rotated_cov_phi = kwargs.pop("anisotropicRotatedCovPhi", False)
@@ -32,15 +40,20 @@ index 1bd889ce..1e0b8fd4 100644
      sigma_loc1 = 9e-1
      sigma_theta = 2.9e-4
      # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
--    sigma_phi = sigma_theta if flags.TrackingGeometry.ActsGeometryRotation else 3.3e-2
+-    sigma_phi = sigma_theta if rotate_acts else 3.3e-2
 +    # Opt-in tighter rotated sigma_phi (1.0e-4 rad) requires useLocalTangent=True to keep low-p chord bias within prior.
-+    if flags.TrackingGeometry.ActsGeometryRotation:
++    if rotate_acts:
 +        if anisotropic_rotated_cov_phi and not use_local_tangent:
 +            raise ValueError(
 +                "anisotropicRotatedCovPhi=True requires useLocalTangent=True when ActsGeometryRotation is enabled"
 +            )
 +        sigma_phi = 1.0e-4 if anisotropic_rotated_cov_phi else sigma_theta
 +    else:
++        if anisotropic_rotated_cov_phi:
++            logging.getLogger("CKF2Config").warning(
++                "anisotropicRotatedCovPhi=True is only active when TrackingGeometry.ActsGeometryRotation=True; "
++                "retaining unrotated sigma_phi=3.3e-2."
++            )
 +        sigma_phi = 3.3e-2
      #sigma_theta = 3e-2
      p = 1000
@@ -51,7 +64,7 @@ index 1bd889ce..1e0b8fd4 100644
      initial_variance_inflation = kwargs.pop(
          "initialVarianceInflation",
          [100, 100, 100, 100, 1000]
-@@ -63,6 +77,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+@@ -77,6 +97,9 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
      track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
      track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
      track_seed_tool.std_cluster = 0.0231
@@ -61,7 +74,7 @@ index 1bd889ce..1e0b8fd4 100644
      track_seed_tool.TrackCollection = "Segments"
      
      
-@@ -131,6 +148,7 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
+@@ -154,6 +177,7 @@ def CKF2Cfg(flags, actsOutputTag, **kwargs):
      ckf.seedWriter = kwargs.get("seedWriter",False)
      ckf.SummaryWriter = kwargs.get("SummaryWriter", False)
      ckf.StatesWriter = kwargs.get("StatesWriter", False)
@@ -69,8 +82,68 @@ index 1bd889ce..1e0b8fd4 100644
      ckf.alignmentWriter = kwargs.get("alignmentWriter", False)
      ckf.PerformanceWriter = False
  
+diff --git a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+index 8f1cfc9c..5a066666 100644
+--- a/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
++++ b/Tracking/Acts/FaserActsKalmanFilter/python/TI12CKF2Config.py
+@@ -1,5 +1,6 @@
+ # Copyright (C) 2002-2021 CERN for the benefit of the ATLAS and FASER collaborations
+ 
++from AthenaCommon.Logging import logging
+ from FaserSCT_GeoModel.FaserSCT_GeoModelConfig import FaserSCT_GeometryCfg
+ from AthenaConfiguration.ComponentAccumulator import ComponentAccumulator
+ from AthenaConfiguration.ComponentFactory import CompFactory
+@@ -42,11 +43,29 @@ def TI12CKF2Cfg(flags, **kwargs):
+     rotate_acts = bool(flags.TrackingGeometry.ActsGeometryRotation)
+     refit_transport_mode = kwargs.pop("RefitTransportMode", 2 if rotate_acts else 0)
+     full_matrix_seed_inflation = kwargs.pop("FullMatrixSeedInflation", rotate_acts)
++    use_local_tangent = kwargs.pop("useLocalTangent", False)
++    seed_b_field_tesla = kwargs.pop("seedBFieldTesla", None)
++    anisotropic_rotated_cov_phi = kwargs.pop("anisotropicRotatedCovPhi", False)
++    isolate_candidate_smoothing = kwargs.pop("IsolateCandidateSmoothing", False)
++
+     sigma_loc0 = 1.9e-2
+     sigma_loc1 = 9e-1
+     sigma_theta = 2.9e-4
+     # Unrotated beam-along-z requires polar 1/sin(theta) blowup; rotated equatorial frame uses physical sigma_theta.
+-    sigma_phi = sigma_theta if rotate_acts else 3.3e-2
++    # Opt-in tighter rotated sigma_phi (1.0e-4 rad) requires useLocalTangent=True to keep low-p chord bias within prior.
++    if rotate_acts:
++        if anisotropic_rotated_cov_phi and not use_local_tangent:
++            raise ValueError(
++                "anisotropicRotatedCovPhi=True requires useLocalTangent=True when ActsGeometryRotation is enabled"
++            )
++        sigma_phi = 1.0e-4 if anisotropic_rotated_cov_phi else sigma_theta
++    else:
++        if anisotropic_rotated_cov_phi:
++            logging.getLogger("TI12CKF2Config").warning(
++                "anisotropicRotatedCovPhi=True is only active when TrackingGeometry.ActsGeometryRotation=True; "
++                "retaining unrotated sigma_phi=3.3e-2."
++            )
++        sigma_phi = 3.3e-2
+     p = 1000
+     sigma_p = 0.1 * p
+     sigma_qop = sigma_p / (p * p)
+@@ -62,6 +81,9 @@ def TI12CKF2Cfg(flags, **kwargs):
+     track_seed_tool.covTheta = initial_variance_inflation[3] * sigma_theta * sigma_theta
+     track_seed_tool.covQOverP = initial_variance_inflation[4] * sigma_qop * sigma_qop
+     track_seed_tool.std_cluster = 0.0231
++    track_seed_tool.UseLocalTangent = use_local_tangent
++    if seed_b_field_tesla is not None:
++        track_seed_tool.SeedBFieldTesla = seed_b_field_tesla
+     track_seed_tool.TrackCollection = "Segments"
+ 
+     trajectory_states_writer_tool = CompFactory.RootTrajectoryStatesWriterTool()
+@@ -121,6 +143,7 @@ def TI12CKF2Cfg(flags, **kwargs):
+     ckf.RootTrajectorySummaryWriterTool = trajectory_summary_writer_tool
+     ckf.SummaryWriter = True
+     ckf.StatesWriter = True
++    ckf.IsolateCandidateSmoothing = isolate_candidate_smoothing
+     ckf.PerformanceWriter = False
+     # ckf.PerformanceWriterTool = trajectory_performance_writer_tool
+ 
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
-index cc928104..acd16e04 100644
+index 24326c91..0fdc3700 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.cxx
 @@ -34,6 +34,7 @@
@@ -78,13 +151,13 @@ index cc928104..acd16e04 100644
  #include "Acts/TrackFinding/CombinatorialKalmanFilterError.hpp"
  #include "Acts/EventData/ProxyAccessor.hpp"
 +#include "CandidateSmoothingHelpers.h"
+ #include "CircleFitTrackSeedHelpers.h"
  #include "CircleFitTrackSeedTool.h"
  
- 
-@@ -291,6 +292,16 @@ StatusCode CKF2::execute() {
+@@ -313,6 +314,15 @@ StatusCode CKF2::execute() {
+   for (const TrackInfo& selected : selectedTrackInfos) {
      auto destProxy = selectedTracks.getTrack(selectedTracks.addTrack());
      destProxy.copyFrom(tracks.getTrack(selected.index), true);  // make sure we copy track states!
- 
 +    if (m_isolateCandidateSmoothing) {
 +      const auto smoothRes = FaserActsKalman::isolateCandidateSmoothing(
 +          gctx, destProxy, selectedTracks.trackStateContainer(), *m_logger);
@@ -94,30 +167,29 @@ index cc928104..acd16e04 100644
 +                        << "); restored pre-smoothing CKF states.");
 +      }
 +    }
-+
-     if (not allTracks.empty()) {
-       allTracks.remove_if([&](const TrackInfo& p) {
-         return (p.nMeasurements <= minMeasurements) ||
+   }
+   ATH_MSG_DEBUG("There are " << selectedTracks.size() << " selected tracks for this event.");
+ 
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
-index 4c9861ab..a381c753 100644
+index c47c2e40..fd911ced 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CKF2.h
-@@ -99,6 +99,9 @@ private:
+@@ -114,6 +114,9 @@ private:
    Gaudi::Property<bool> m_resolveMaterial {this, "resolveMaterial", true};
    Gaudi::Property<bool> m_resolveSensitive {this, "resolveSensitive", true};
    Gaudi::Property<bool> m_addFittedParamsToTrack {this, "addFittedParamsToTrack", true};
 +  Gaudi::Property<bool> m_isolateCandidateSmoothing {
 +      this, "IsolateCandidateSmoothing", false,
-+      "Re-run GainMatrixSmoother on each selected candidate's private copied states with atomic rollback on failure"};
++      "Re-run GainMatrixSmoother on each selected candidate's private copied states with atomic SPD/finite rollback on failure"};
    Gaudi::Property<double> m_maxSteps {this, "maxSteps", 10000};
    Gaudi::Property<double> m_chi2Max {this, "chi2Max", 15};
    Gaudi::Property<unsigned long> m_nMax {this, "nMax", 10};
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CandidateSmoothingHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/CandidateSmoothingHelpers.h
 new file mode 100644
-index 00000000..737d3629
+index 00000000..3a6fe7cd
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CandidateSmoothingHelpers.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,112 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +#ifndef FASERACTSKALMANFILTER_CANDIDATESMOOTHINGHELPERS_H
 +#define FASERACTSKALMANFILTER_CANDIDATESMOOTHINGHELPERS_H
@@ -128,8 +200,11 @@ index 00000000..737d3629
 +#include "Acts/TrackFitting/GainMatrixSmoother.hpp"
 +#include "Acts/Utilities/Logger.hpp"
 +
++#include <Eigen/Cholesky>
++
 +#include <cstddef>
 +#include <string>
++#include <utility>
 +#include <vector>
 +
 +namespace FaserActsKalman {
@@ -139,10 +214,33 @@ index 00000000..737d3629
 +  std::string errorMessage;
 +};
 +
++/// Verify that a bound covariance matrix is finite, has strictly positive
++/// diagonal variances, and is symmetric positive definite (SPD) via Eigen::LDLT.
++/// Guards against RTS subtraction producing negative diagonal variances or
++/// indefinite/non-SPD matrices that pass an allFinite()-only check (D2-1).
++inline bool isPositiveDefiniteCovariance(
++    const Acts::BoundMatrix& cov) noexcept {
++  if (!cov.allFinite()) {
++    return false;
++  }
++  if (!(cov.diagonal().array() > 0.0).all()) {
++    return false;
++  }
++  const Acts::BoundMatrix sym = 0.5 * (cov + cov.transpose());
++  if (!sym.allFinite()) {
++    return false;
++  }
++  Eigen::LDLT<Acts::BoundMatrix> ldlt(sym);
++  return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
++         ldlt.vectorD().allFinite() && (ldlt.vectorD().minCoeff() > 0.0);
++}
++
 +/// Re-run GainMatrixSmoother on a selected track's private copied states so
 +/// shared-ancestor CKF branches do not overwrite earlier candidates' smoothed
-+/// states. Validates required RTS state components up front and atomically
-+/// restores all pre-smoothing states on error or non-finite output.
++/// states. Note: updates per-layer state.smoothed()/smoothedCovariance() only
++/// (track.parameters() at targetSurface is already isolated by CKF).
++/// Validates required RTS state components up front and atomically restores
++/// all pre-smoothing states on error, non-finite output, or non-SPD covariance.
 +template <typename TrackProxyT, typename MultiTrajectoryT>
 +inline IsolatedSmoothingResult isolateCandidateSmoothing(
 +    const Acts::GeometryContext& gctx,
@@ -170,18 +268,24 @@ index 00000000..737d3629
 +  const auto status = Acts::GainMatrixSmoother()(
 +      gctx, trackStates, trackProxy.tipIndex(), logger);
 +
-+  bool smoothedFinite = status.ok();
-+  if (smoothedFinite) {
++  std::string failureReason;
++  if (!status.ok()) {
++    failureReason = status.error().message();
++  } else {
 +    for (const auto state : trackProxy.trackStatesReversed()) {
 +      if (!state.smoothed().allFinite() ||
 +          !state.smoothedCovariance().allFinite()) {
-+        smoothedFinite = false;
++        failureReason = "non-finite smoothed states";
++        break;
++      }
++      if (!isPositiveDefiniteCovariance(state.smoothedCovariance())) {
++        failureReason = "non-SPD smoothed covariance";
 +        break;
 +      }
 +    }
 +  }
 +
-+  if (!smoothedFinite) {
++  if (!failureReason.empty()) {
 +    std::size_t idx = 0;
 +    for (auto state : trackProxy.trackStatesReversed()) {
 +      if (idx < backup.size()) {
@@ -190,8 +294,7 @@ index 00000000..737d3629
 +      }
 +      ++idx;
 +    }
-+    return {false,
-+            !status.ok() ? status.error().message() : "non-finite smoothed states"};
++    return {false, std::move(failureReason)};
 +  }
 +  return {};
 +}
@@ -200,26 +303,18 @@ index 00000000..737d3629
 +
 +#endif  // FASERACTSKALMANFILTER_CANDIDATESMOOTHINGHELPERS_H
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
-index f1ca7756..5019b62b 100644
+index 25f48d65..225e555e 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedHelpers.h
-@@ -16,6 +16,9 @@
- namespace FaserActsKalman {
- 
- inline constexpr double kOfficialSeedBFieldTesla = 0.55;
-+// Effective 3-station sagitta-equivalent dipole field (Tesla) for p = r * 0.3 * B * 1e-3
-+// (0.568 T Halbach core x 83.33% magnet fill + fringe integral + c/0.3 absorption).
-+inline constexpr double kEffectiveSeedBFieldTesla = 0.473662;
- inline constexpr double kStraightLineFallbackMomentumGeV = 20000.0;
- inline constexpr double kMaxValidSeedChi2 = 1e29;
- inline constexpr std::size_t kMinSeedClusterCount = 10;
-@@ -85,6 +88,33 @@ inline bool seedRankLess(std::size_t leftStations, double leftScore,
+@@ -95,6 +95,38 @@ inline bool seedRankLess(std::size_t leftStations, double leftScore,
    return leftScore < rightScore;
  }
  
 +/// Analytical circle tangent (dx/dz, dy/dz, +1) in GeoModel coordinates evaluated
 +/// at zEval on the branch closest to refY, avoiding 2-station chord bias.
-+/// Falls back cleanly to fallbackDir if |zEval - cx| >= r or |yEval - cy| <= 1e-9.
++/// Falls back cleanly to fallbackDir if |zEval - cx| >= r, |yEval - cy| <= 1e-9,
++/// slope is non-finite, or the resulting tangent fails hasSafeDirectionZ()
++/// (near-singularity / extreme-slope turnaround, D1-1).
 +inline Acts::Vector3 circleLocalTangentAtZ(double zEval, double refY,
 +                                           double cx, double cy, double r,
 +                                           double c1,
@@ -236,7 +331,10 @@ index f1ca7756..5019b62b 100644
 +      if (std::abs(dyCenter) > 1e-9) {
 +        const double dydz = -dz / dyCenter;
 +        if (std::isfinite(dydz)) {
-+          return Acts::Vector3(c1, dydz, 1.0);
++          const Acts::Vector3 cand(c1, dydz, 1.0);
++          if (hasSafeDirectionZ(cand)) {
++            return cand;
++          }
 +        }
 +      }
 +    }
@@ -244,11 +342,11 @@ index f1ca7756..5019b62b 100644
 +  return fallbackDir;
 +}
 +
- enum class DenseIndexOutcome {
-   Inserted,
-   DuplicateReused,
-@@ -164,7 +194,9 @@ inline SeedKinematics fitSeedKinematics(
-     bool fixGetYNaN = true,
+ /// Assign dense [0, indexMap.size()) indices only for unmasked, mapped,
+ /// non-duplicate clusters. Returns true iff a new index was inserted so the
+ /// caller keeps used_clusters, sourceLinks, and measurements strictly 1-to-1.
+@@ -253,7 +285,9 @@ inline SeedKinematics fitSeedKinematics(
+     std::size_t nStations,
      double bFieldTesla = kOfficialSeedBFieldTesla,
      double sigmaX = 0.8,
 -    double sigmaY = 0.016) {
@@ -258,7 +356,7 @@ index f1ca7756..5019b62b 100644
    SeedKinematics out;
    out.direction = initialDirection;
  
-@@ -244,6 +276,11 @@ inline SeedKinematics fitSeedKinematics(
+@@ -336,6 +370,11 @@ inline SeedKinematics fitSeedKinematics(
        out.momentum = fittedMomentum;
        out.charge = (circle.cy < 0.0) ? 1.0 : -1.0;
        out.constraints = 5UL;
@@ -271,7 +369,7 @@ index f1ca7756..5019b62b 100644
        double chi2Val = 0.0;
        for (const Acts::Vector3& pos : fakePositions) {
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
-index 2f999489..a065d10b 100644
+index cf98777c..2c5cef07 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.cxx
 @@ -30,15 +30,17 @@ StatusCode CircleFitTrackSeedTool::initialize() {
@@ -295,55 +393,55 @@ index 2f999489..a065d10b 100644
      return StatusCode::FAILURE;
    }
  
-@@ -230,7 +232,8 @@ void CircleFitTrackSeedTool::go(const std::array<std::vector<Segment>, 4>& v,
-                                 int k,
-                                 bool backward) const {
-   if (k == 0) {
--    seeds.emplace_back(combination, clusterSetSize, backward, m_fixGetYNaN);
-+    seeds.emplace_back(combination, clusterSetSize, backward, m_fixGetYNaN,
-+                       m_seedBFieldTesla, m_useLocalTangent);
-     return;
-   }
-   for (std::size_t i = offset; i < v.size() + 1 - k; ++i) {
-@@ -311,7 +314,9 @@ CircleFitTrackSeedTool::Segment::Segment(const Trk::Track* track,
+@@ -133,7 +135,8 @@ StatusCode CircleFitTrackSeedTool::run(std::vector<int> maskedLayers, bool backw
+       FaserActsKalman::buildValidSeedsWithStationFallback<Segment, Seed>(
+           segments,
+           [&](const std::vector<Segment>& combination) {
+-            return Seed(combination, clusterSetSize, backward);
++            return Seed(combination, clusterSetSize, backward,
++                        m_seedBFieldTesla, m_useLocalTangent);
+           });
+ 
+   std::list<Seed> allSeeds;
+@@ -274,7 +277,9 @@ CircleFitTrackSeedTool::Segment::Segment(const Trk::Track* track,
+ 
  CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
                                     size_t clusterSetSize,
-                                    bool backward,
--                                   bool fixGetYNaN) :
-+                                   bool fixGetYNaN,
+-                                   bool backward) :
++                                   bool backward,
 +                                   double bFieldTesla,
 +                                   bool useLocalTangent) :
      clusterSet(clusterSetSize) {
    for (const Segment& seg : segments) {
      segs.push_back(seg);
-@@ -356,7 +361,7 @@ CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
+@@ -319,7 +324,7 @@ CircleFitTrackSeedTool::Seed::Seed(const std::vector<Segment>& segments,
  
    const FaserActsKalman::SeedKinematics kin = FaserActsKalman::fitSeedKinematics(
        positions, fakePositions, initialDirection, segments.size(),
--      fixGetYNaN, FaserActsKalman::kOfficialSeedBFieldTesla, m_sigma_x, m_sigma_y);
-+      fixGetYNaN, bFieldTesla, m_sigma_x, m_sigma_y, backward, useLocalTangent);
+-      FaserActsKalman::kOfficialSeedBFieldTesla, m_sigma_x, m_sigma_y);
++      bFieldTesla, m_sigma_x, m_sigma_y, backward, useLocalTangent);
    c0 = kin.c0;
    c1 = kin.c1;
    cx = kin.cx;
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
-index 3a008204..33edceeb 100644
+index 31571d6b..db1d3edd 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
 +++ b/Tracking/Acts/FaserActsKalmanFilter/src/CircleFitTrackSeedTool.h
-@@ -81,7 +81,9 @@ public:
+@@ -79,7 +79,9 @@ public:
+   public:
      Seed(const std::vector<Segment>& segments,
           size_t clusterSetSize,
-          bool backward = false,
--         bool fixGetYNaN = true);
-+         bool fixGetYNaN = true,
+-         bool backward = false);
++         bool backward = false,
 +         double bFieldTesla = FaserActsKalman::kOfficialSeedBFieldTesla,
 +         bool useLocalTangent = false);
  
      ClusterSet clusterSet;
      std::vector<const Tracker::FaserSCT_Cluster*> clusters;
-@@ -152,6 +154,12 @@ private:
+@@ -140,6 +142,12 @@ private:
+   Gaudi::Property<double> m_covQOverP {this, "covQOverP", 1};
    Gaudi::Property<double> m_covTime {this, "covTime", 1};
    Gaudi::Property<bool> m_removeIFT{this, "removeIFT", false};
-   Gaudi::Property<bool> m_fixGetYNaN{this, "FixGetYNaN", true};
 +  Gaudi::Property<bool> m_useLocalTangent{
 +      this, "UseLocalTangent", false,
 +      "Use analytical circle tangent at start station instead of 2-station chord direction"};
@@ -355,13 +453,15 @@ index 3a008204..33edceeb 100644
  
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/CandidateIsolatedSmoothing_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/CandidateIsolatedSmoothing_test.cxx
 new file mode 100644
-index 00000000..ce7ac5f2
+index 00000000..7609de9b
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsKalmanFilter/test/CandidateIsolatedSmoothing_test.cxx
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,423 @@
 +// Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +// Focused unit tests for FaserActsKalman::isolateCandidateSmoothing:
-+// shared-ancestor RTS recovery and atomic rollback on failure / NaN states.
++// shared-ancestor RTS recovery, atomic rollback on failure / NaN / non-SPD
++// (negative diagonal and positive-diagonal negative-eigenvalue) covariances,
++// and precondition guards.
 +
 +#include "../src/CandidateSmoothingHelpers.h"
 +
@@ -584,6 +684,123 @@ index 00000000..ce7ac5f2
 +  }
 +}
 +
++void testAtomicRollbackOnNonSpdSmoothedCovarianceD21() {
++  const Acts::GeometryContext gctx;
++  const auto logger = Acts::getDefaultLogger("CandidateSmoothingTest", Acts::Logging::WARNING);
++  const auto surf = Acts::Surface::makeShared<Acts::PlaneSurface>(Acts::Transform3::Identity());
++  const auto mask = Acts::TrackStatePropMask::Predicted |
++                    Acts::TrackStatePropMask::Filtered |
++                    Acts::TrackStatePropMask::Smoothed |
++                    Acts::TrackStatePropMask::Jacobian;
++
++  // Direct unit checks of isPositiveDefiniteCovariance().
++  const Acts::BoundMatrix spd = Acts::BoundMatrix::Identity();
++  require(FaserActsKalman::isPositiveDefiniteCovariance(spd),
++          "Identity matrix must pass SPD check");
++  Acts::BoundMatrix negDiag = spd;
++  negDiag(0, 0) = -0.25;
++  require(!FaserActsKalman::isPositiveDefiniteCovariance(negDiag),
++          "Negative diagonal matrix must fail SPD check");
++  Acts::BoundMatrix posDiagIndef = spd;
++  posDiagIndef(0, 0) = 0.6;
++  posDiagIndef(1, 1) = 0.6;
++  posDiagIndef(0, 1) = 1.4;
++  posDiagIndef(1, 0) = 1.4;  // eigenvalues +2.0 and -0.8
++  require(!FaserActsKalman::isPositiveDefiniteCovariance(posDiagIndef),
++          "D2-1: positive-diagonal matrix with negative eigenvalue must fail Eigen::LDLT SPD check");
++  Acts::BoundMatrix semiDef = spd;
++  semiDef(0, 0) = 1.0;
++  semiDef(1, 1) = 1.0;
++  semiDef(0, 1) = 1.0;
++  semiDef(1, 0) = 1.0;  // zero eigenvalue
++  require(!FaserActsKalman::isPositiveDefiniteCovariance(semiDef),
++          "D2-1: rank-deficient (zero-eigenvalue) covariance must fail SPD check");
++
++  Acts::VectorTrackContainer tracksBackend;
++  Acts::VectorMultiTrajectory statesBackend;
++  Tracks tracks(tracksBackend, statesBackend);
++
++  Acts::BoundVector v0 = Acts::BoundVector::Zero();
++  v0 << 0.4, -0.2, 0.01, 1.56, 0.002, 0.0;
++  const Acts::BoundMatrix jac = Acts::BoundMatrix::Identity();
++
++  // Case A (D2-1): RTS subtraction yields finite negative diagonal variance.
++  // C0_f = 2*I, C1_p = I (SPD, invertible), C1_f = 0.25*I (SPD)
++  // => G0 = 2*I, C0_s = 2*I + 4*(0.25 - 1)*I = -1.0*I (finite, non-SPD).
++  {
++    const auto s0Idx = tracks.trackStateContainer().addTrackState(mask);
++    populateState(tracks.trackStateContainer().getTrackState(s0Idx),
++                  surf, v0, v0, 4.0 * spd, 2.0 * spd, jac);
++    const auto s1Idx = tracks.trackStateContainer().addTrackState(mask, s0Idx);
++    populateState(tracks.trackStateContainer().getTrackState(s1Idx),
++                  surf, v0, v0, spd, 0.25 * spd, jac);
++    auto trk = tracks.getTrack(tracks.addTrack());
++    trk.tipIndex() = s1Idx;
++
++    for (auto st : trk.trackStatesReversed()) {
++      st.smoothed() = v0 + Acts::BoundVector::Constant(0.15);
++      st.smoothedCovariance() = 3.0 * spd;
++    }
++    const auto before = snapshotTrack(trk);
++
++    const auto res = FaserActsKalman::isolateCandidateSmoothing(
++        gctx, trk, tracks.trackStateContainer(), *logger);
++    require(!res.ok && res.errorMessage.find("non-SPD") != std::string::npos,
++            "D2-1: RTS negative-diagonal covariance must trigger atomic rollback");
++    const auto after = snapshotTrack(trk);
++    for (std::size_t i = 0; i < before.size(); ++i) {
++      require(after[i].smoothed == before[i].smoothed &&
++                  after[i].smoothedCovariance == before[i].smoothedCovariance,
++              "D2-1: atomic rollback must restore pre-smoothing states bit-for-bit (negative diagonal)");
++    }
++  }
++
++  // Case B (D2-1): RTS subtraction yields ALL-FINITE, STRICTLY POSITIVE DIAGONAL,
++  // yet NEGATIVE-EIGENVALUE (indefinite) covariance — only Eigen::LDLT catches it!
++  // C0_f = I, C1_p = diag(0.5, 0.5, 1, 1, 1, 1) (SPD),
++  // C1_f(0:2,0:2) = [[0.4, 0.35], [0.35, 0.4]] (eigenvalues 0.75, 0.05 > 0, SPD)
++  // => G0(0:2,0:2) = 2*I, C0_s(0:2,0:2) = [[0.6, 1.4], [1.4, 0.6]] (eigvals +2.0, -0.8!).
++  {
++    Acts::BoundMatrix c1Pred = spd;
++    c1Pred(0, 0) = 0.5;
++    c1Pred(1, 1) = 0.5;
++    Acts::BoundMatrix c1Filt = spd;
++    c1Filt(0, 0) = 0.4;
++    c1Filt(1, 1) = 0.4;
++    c1Filt(0, 1) = 0.35;
++    c1Filt(1, 0) = 0.35;
++    require(FaserActsKalman::isPositiveDefiniteCovariance(c1Pred) &&
++                FaserActsKalman::isPositiveDefiniteCovariance(c1Filt),
++            "Test inputs C1_p and C1_f must themselves be strictly SPD");
++
++    const auto s0Idx = tracks.trackStateContainer().addTrackState(mask);
++    populateState(tracks.trackStateContainer().getTrackState(s0Idx),
++                  surf, v0, v0, 4.0 * spd, spd, jac);
++    const auto s1Idx = tracks.trackStateContainer().addTrackState(mask, s0Idx);
++    populateState(tracks.trackStateContainer().getTrackState(s1Idx),
++                  surf, v0, v0, c1Pred, c1Filt, jac);
++    auto trk = tracks.getTrack(tracks.addTrack());
++    trk.tipIndex() = s1Idx;
++
++    for (auto st : trk.trackStatesReversed()) {
++      st.smoothed() = v0 + Acts::BoundVector::Constant(-0.35);
++      st.smoothedCovariance() = 1.75 * spd;
++    }
++    const auto before = snapshotTrack(trk);
++
++    const auto res = FaserActsKalman::isolateCandidateSmoothing(
++        gctx, trk, tracks.trackStateContainer(), *logger);
++    require(!res.ok && res.errorMessage.find("non-SPD") != std::string::npos,
++            "D2-1: RTS positive-diagonal indefinite (negative eigenvalue) covariance must roll back");
++    const auto after = snapshotTrack(trk);
++    for (std::size_t i = 0; i < before.size(); ++i) {
++      require(after[i].smoothed == before[i].smoothed &&
++                  after[i].smoothedCovariance == before[i].smoothedCovariance,
++              "D2-1: atomic rollback must restore pre-smoothing states bit-for-bit (negative eigenvalue)");
++    }
++  }
++}
++
 +void testPreconditionGuards() {
 +  const Acts::GeometryContext gctx;
 +  const auto logger = Acts::getDefaultLogger("CandidateSmoothingTest", Acts::Logging::WARNING);
@@ -658,24 +875,26 @@ index 00000000..ce7ac5f2
 +int main() {
 +  testSharedAncestorRecovery();
 +  testAtomicRollbackOnFailureAndNaN();
++  testAtomicRollbackOnNonSpdSmoothedCovarianceD21();
 +  testPreconditionGuards();
 +  std::cout << "CandidateIsolatedSmoothing_test: all tests passed.\n";
 +  return 0;
 +}
 diff --git a/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
-index 9f72248d..c8410a2b 100644
+index 9fa02b8e..e21bd369 100644
 --- a/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
 +++ b/Tracking/Acts/FaserActsKalmanFilter/test/CircleFitTrackSeedFixes_test.cxx
-@@ -253,6 +253,93 @@ void testCovarianceValidation() {
+@@ -575,6 +575,112 @@ void testCovarianceValidation() {
            "Zero std_cluster must fail");
  }
  
-+void testLocalTangentAndEffectiveBField() {
++void testLocalTangentAndSeedBField() {
 +  using namespace FaserActsKalman;
 +
-+  // 30 GeV positive track in effective dipole field (strong curvature to separate tangent vs chord).
++  // 30 GeV positive track in a custom 0.48 T dipole field (strong curvature to separate tangent vs chord).
++  constexpr double kTestBFieldTesla = 0.48;
 +  const double trueP = 30.0;
-+  const double trueR = trueP / (0.3 * kEffectiveSeedBFieldTesla * 1e-3);
++  const double trueR = trueP / (0.3 * kTestBFieldTesla * 1e-3);
 +  const double cxTrue = 1200.0;
 +  const double cyTrue = -trueR;
 +  std::vector<Acts::Vector3> pos;
@@ -695,15 +914,15 @@ index 9f72248d..c8410a2b 100644
 +  const Acts::Vector3 bwdChord = pos[2] - pos[1];
 +
 +  const SeedKinematics chordFwd = fitSeedKinematics(
-+      pos, fake, fwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, false, false);
++      pos, fake, fwdChord, 3, kTestBFieldTesla, 0.8, 0.016, false, false);
 +  const SeedKinematics tangFwd = fitSeedKinematics(
-+      pos, fake, fwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, false, true);
++      pos, fake, fwdChord, 3, kTestBFieldTesla, 0.8, 0.016, false, true);
 +  const SeedKinematics tangBwd = fitSeedKinematics(
-+      pos, fake, bwdChord, 3, true, kEffectiveSeedBFieldTesla, 0.8, 0.016, true, true);
++      pos, fake, bwdChord, 3, kTestBFieldTesla, 0.8, 0.016, true, true);
 +
 +  require(chordFwd.isValid && tangFwd.isValid && tangBwd.isValid,
 +          "Local-tangent and chord curved seeds must be valid");
-+  requireNear(tangFwd.momentum, trueP, 0.2, "Effective B-field momentum mismatch");
++  requireNear(tangFwd.momentum, trueP, 0.2, "Custom SeedBFieldTesla momentum mismatch");
 +  requireNear(chordFwd.direction.y() / chordFwd.direction.z(),
 +              fwdChord.y() / fwdChord.z(), 1e-12,
 +              "useLocalTangent=false must preserve chord slope");
@@ -718,7 +937,7 @@ index 9f72248d..c8410a2b 100644
 +  requireNear(tangFwd.direction.x() / tangFwd.direction.z(), 0.002, 1e-6,
 +              "Forward local tangent dx/dz mismatch");
 +
-+  // Out-of-range / degenerate fallback to initial chord direction.
++  // Out-of-range / NaN fallback to initial chord direction.
 +  const Acts::Vector3 fallback(0.1, 0.2, 1.0);
 +  const Acts::Vector3 outOfCircle = circleLocalTangentAtZ(cxTrue + trueR + 10.0, 0.0,
 +                                                          cxTrue, cyTrue, trueR, 0.002, fallback);
@@ -728,6 +947,24 @@ index 9f72248d..c8410a2b 100644
 +      std::numeric_limits<double>::quiet_NaN(), 0.0, cxTrue, cyTrue, trueR, 0.002, fallback);
 +  require(nanFallback.isApprox(fallback, 1e-12),
 +          "circleLocalTangentAtZ must return fallback on NaN");
++
++  // D1-1 regression: near-singularity / extreme-slope turnaround where |dyCenter| > 1e-9
++  // yet |dy/dz| > 1 / kMinDirectionZ (~1e6) must fall back cleanly instead of producing
++  // a direction that fails hasSafeDirectionZ() and invalidates a valid seed.
++  {
++    const double rTurn = 1000.0;
++    const double dySmall = 1.0e-5;  // > 1e-9, gives |dz/dy| ~ 1e8 >> 1e6
++    const double zNearTurn = cxTrue + std::sqrt(rTurn * rTurn - dySmall * dySmall);
++    const Acts::Vector3 extremeSlope = circleLocalTangentAtZ(
++        zNearTurn, cyTrue + dySmall, cxTrue, cyTrue, rTurn, 0.002, fallback);
++    require(extremeSlope.isApprox(fallback, 1e-12) && hasSafeDirectionZ(extremeSlope),
++            "D1-1: extreme turnaround slope must fall back to fallbackDir");
++
++    const Acts::Vector3 extremeC1 = circleLocalTangentAtZ(
++        0.0, pos.front().y(), cxTrue, cyTrue, trueR, 1.0e8, fallback);
++    require(extremeC1.isApprox(fallback, 1e-12) && hasSafeDirectionZ(extremeC1),
++            "D1-1: extreme c1 slope must fall back to fallbackDir");
++  }
 +
 +  // Negative-charge (cy > 0) track exercises the y1 = cy - sqt branch with flipped dy/dz sign.
 +  std::vector<Acts::Vector3> negPos;
@@ -743,8 +980,8 @@ index 9f72248d..c8410a2b 100644
 +    }
 +  }
 +  const SeedKinematics negTang = fitSeedKinematics(
-+      negPos, negFake, negPos[1] - negPos[0], 3, true,
-+      kEffectiveSeedBFieldTesla, 0.8, 0.016, false, true);
++      negPos, negFake, negPos[1] - negPos[0], 3,
++      kTestBFieldTesla, 0.8, 0.016, false, true);
 +  const double exactNegFwdSlope = -(negPos.front().z() - cxTrue) / (negPos.front().y() - trueR);
 +  require(negTang.isValid && negTang.charge == -1.0,
 +          "Negative-charge local-tangent seed must be valid with charge -1");
@@ -753,18 +990,18 @@ index 9f72248d..c8410a2b 100644
 +
 +  // Non-positive dipole field must be rejected by fitSeedKinematics.
 +  const SeedKinematics badField = fitSeedKinematics(
-+      pos, fake, fwdChord, 3, true, 0.0, 0.8, 0.016, false, true);
++      pos, fake, fwdChord, 3, 0.0, 0.8, 0.016, false, true);
 +  require(!badField.isValid, "Zero bFieldTesla must be rejected");
 +}
 +
  }  // namespace
  
  int main() {
-@@ -260,6 +347,7 @@ int main() {
-   testCircleFitAndStraightLineFallback();
-   testDenseIndexAndGreedyTermination();
+@@ -586,6 +692,7 @@ int main() {
+   testSecondaryTrackPruningB21();
+   testConcurrentMultiThreadedSeeding();
    testCovarianceValidation();
-+  testLocalTangentAndEffectiveBField();
++  testLocalTangentAndSeedBField();
    std::cout << "CircleFitTrackSeedFixes_test: all tests passed.\n";
    return 0;
  }

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# HTCondor worker for Phase F validation (1 job = 1 (arm, shard) pair).
-# - Runs ALL Athena steps inside a SINGLE pristine Athena 24.0.41 subshell
-#   (1 asetup per job instead of 4-5, cutting startup overhead by ~4x!).
-# - Stages input to local worker scratch; deletes xAOD/PHYS immediately after
-#   vectorized NPZ/JSON extraction so EOS keeps only compact outputs.
-# - Records raw upstream regression RCs (args.config in faser_reco.py,
-#   DoOverflowFilter in faser_ntuple_maker.py, B1 !529 missing flag) before
-#   in-memory compat shims (NEVER modifies installed binaries).
+# HTCondor worker for Phase F / F-v2 validation (1 job = 1 (arm, shard) pair).
+# - Runs ALL Athena steps inside a SINGLE pristine Athena 24.0.41 subshell.
+# - Runs forward, backward (all MC), 4-station `merge` (`--useIFT --CKFTrackType merge`),
+#   and full bidirectional OFF<->ON cross-frame roundtrip on P3 (110038_f00) & P5 real data.
+# - Extracts & saves a compact `log_summary.json` (ALL ERROR/WARNING/FATAL/overlap/refit/
+#   CKF2 mutually exclusive counts + raw native CLI vs compat-shim status) BEFORE deleting
+#   verbose logs in worker scratch.
 
 set -euo pipefail
 
@@ -14,7 +13,8 @@ TASKS_JSON="$1"
 TASK_INDEX="$2"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-source "/eos/home-x/xcheng/FASER/geoRotation_test/scripts/mr523_round2/common_env.sh"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/common_env.sh"
 
 WORK_ROOT="${_CONDOR_SCRATCH_DIR:-${TMPDIR:-/tmp}}/mr523_phase_f_${TASK_INDEX}_$$"
 mkdir -p "${WORK_ROOT}/input" "${WORK_ROOT}/run"
@@ -46,13 +46,36 @@ for key, envk in (
     ("setup_sh", "ARM_SETUP"),
     ("out_dir", "OUT_DIR"),
     ("overlay_rot_arg", "OVERLAY_ROT_ARG"),
+    ("flag_style", "FLAG_STYLE"),
 ):
     lines.append(f"{envk}={shlex.quote(str(t.get(key, '')))}")
-lines.append(f"IS_MC={1 if t.get('is_mc', True) else 0}")
-lines.append(f"USE_IFT={1 if t.get('use_ift', False) else 0}")
-lines.append(f"B1_COMPAT_NTUP={1 if t.get('b1_compat_ntup', False) else 0}")
+for key, envk, default in (
+    ("is_mc", "IS_MC", True),
+    ("use_ift", "USE_IFT", False),
+    ("rotated", "ROTATED", False),
+    ("b1_compat_ntup", "B1_COMPAT_NTUP", False),
+    ("expect_merge_native", "EXPECT_MERGE_NATIVE", False),
+    ("mrd_enabled", "MRD_ENABLED", False),
+    ("run_bwd", "RUN_BWD", t.get("mode") in ("mc_3st", "mc_4st")),
+    ("run_merge", "RUN_MERGE", t.get("mode") == "mc_4st"),
+    ("run_roundtrip", "RUN_ROUNDTRIP", False),
+    ("expect_poca_roundtrip", "EXPECT_POCA_ROUNDTRIP", False),
+    ("expect_pixelps_roundtrip", "EXPECT_PIXELPS_ROUNDTRIP", False),
+):
+    lines.append(f"{envk}={1 if t.get(key, default) else 0}")
 lines.append("RECO_EXTRA=(" + " ".join(shlex.quote(x) for x in t.get("reco_extra", [])) + ")")
 lines.append("NTUP_EXTRA=(" + " ".join(shlex.quote(x) for x in t.get("ntup_extra", [])) + ")")
+abl = t.get("ablation_switches") or {}
+lines.append(f"ABLATION_SWITCHES_JSON={shlex.quote(json.dumps(abl))}")
+if abl:
+    lines.append(f"export MR523_ABLATION_JSON={shlex.quote(json.dumps(abl))}")
+    lines.append(f"export MR523_B1_F2={1 if abl.get('F2_FullMatrixInflation') else 0}")
+    lines.append(f"export MR523_B1_F3={1 if abl.get('F3_SwapSeedCovLoc01') else 0}")
+    lines.append(f"export MR523_B1_F4={int(abl.get('F4_RefitTransportMode', 0))}")
+    lines.append(f"export MR523_B1_F5={1 if abl.get('F5_IFTStationZeroId', True) else 0}")
+    lines.append(f"export MR523_B1_F6={1 if abl.get('F6_PreUpdateOutlierChi2') else 0}")
+if t.get("mrd_enabled"):
+    lines.append("export MR523_MRD_ENABLED=1")
 open(sys.argv[3], "w").write("\n".join(lines) + "\n")
 PY
 # shellcheck disable=SC1090
@@ -60,8 +83,8 @@ source "$TASK_ENV"
 
 mkdir -p "$OUT_DIR"
 
-# Skip cleanly if already completed
-if [[ -s "${OUT_DIR}/summary.json" && -s "${OUT_DIR}/shard.npz" ]]; then
+# Skip cleanly if already completed (summary.json + shard.npz + log_summary.json)
+if [[ -s "${OUT_DIR}/summary.json" && -s "${OUT_DIR}/shard.npz" && -s "${OUT_DIR}/log_summary.json" ]]; then
     if python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('status')=='ok' else 1)" "${OUT_DIR}/summary.json"; then
         echo "[worker_phase_f] ${TASK_ID} already complete; skipping."
         exit 0
@@ -78,6 +101,7 @@ INNER_SH="${WORK_ROOT}/athena_steps.sh"
 cat > "$INNER_SH" <<'INNER'
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck disable=SC1090
 source "$1"
 SCRIPT_DIR="$2"
 INPUT_LOCAL="$3"
@@ -87,35 +111,110 @@ OUT_DIR="$5"
 B1_RAW_RC=0
 RAW_RECO_COND_BUG_RC=0
 RAW_NTUP_OVERFLOW_BUG_RC=0
+RAW_RECO_RC=0
+RAW_RECO_ERROR_SIG=""
+USED_RECO_COMPAT_SHIM=0
+RAW_NTUP_FWD_RC=0
+RAW_NTUP_FWD_ERROR_SIG=""
+USED_NTUP_FWD_COMPAT_SHIM=0
+RAW_NTUP_BWD_RC=0
+RAW_NTUP_BWD_ERROR_SIG=""
+USED_NTUP_BWD_COMPAT_SHIM=0
+RAW_NTUP_MERGE_RC=0
+RAW_NTUP_MERGE_ERROR_SIG=""
+USED_NTUP_MERGE_COMPAT_SHIM=0
+RAW_NTUP_RT_RC=0
+RAW_NTUP_RT_ERROR_SIG=""
+ROUNDTRIP_DIRECTION=""
+
+extract_err_sig() {
+    local logfile="$1"
+    if [[ ! -f "$logfile" ]]; then
+        printf ''
+        return 0
+    fi
+    grep -E "(AttributeError:|RuntimeError:|ImportError:|ValueError:|TypeError:|FATAL|Segmentation violation)" "$logfile" 2>/dev/null \
+        | head -n 1 \
+        | LC_ALL=C tr '\t\r\n"' '    ' \
+        | LC_ALL=C tr -cd '\040-\176' \
+        | cut -c1-180 || true
+}
 
 write_rcs() {
-    cat > "${RUN_DIR}/compat_rcs.env" <<EOF
-B1_RAW_RC=${B1_RAW_RC}
-RAW_RECO_COND_BUG_RC=${RAW_RECO_COND_BUG_RC}
-RAW_NTUP_OVERFLOW_BUG_RC=${RAW_NTUP_OVERFLOW_BUG_RC}
-EOF
+    local _trap_rc=$?
+    _RC_B1_RAW_RC="${B1_RAW_RC}" \
+    _RC_RAW_RECO_COND_BUG_RC="${RAW_RECO_COND_BUG_RC}" \
+    _RC_RAW_NTUP_OVERFLOW_BUG_RC="${RAW_NTUP_OVERFLOW_BUG_RC}" \
+    _RC_RAW_RECO_RC="${RAW_RECO_RC}" \
+    _RC_RAW_RECO_ERROR_SIG="${RAW_RECO_ERROR_SIG}" \
+    _RC_USED_RECO_COMPAT_SHIM="${USED_RECO_COMPAT_SHIM}" \
+    _RC_RAW_NTUP_FWD_RC="${RAW_NTUP_FWD_RC}" \
+    _RC_RAW_NTUP_FWD_ERROR_SIG="${RAW_NTUP_FWD_ERROR_SIG}" \
+    _RC_USED_NTUP_FWD_COMPAT_SHIM="${USED_NTUP_FWD_COMPAT_SHIM}" \
+    _RC_RAW_NTUP_BWD_RC="${RAW_NTUP_BWD_RC}" \
+    _RC_RAW_NTUP_BWD_ERROR_SIG="${RAW_NTUP_BWD_ERROR_SIG}" \
+    _RC_USED_NTUP_BWD_COMPAT_SHIM="${USED_NTUP_BWD_COMPAT_SHIM}" \
+    _RC_RAW_NTUP_MERGE_RC="${RAW_NTUP_MERGE_RC}" \
+    _RC_RAW_NTUP_MERGE_ERROR_SIG="${RAW_NTUP_MERGE_ERROR_SIG}" \
+    _RC_USED_NTUP_MERGE_COMPAT_SHIM="${USED_NTUP_MERGE_COMPAT_SHIM}" \
+    _RC_RAW_NTUP_RT_RC="${RAW_NTUP_RT_RC}" \
+    _RC_RAW_NTUP_RT_ERROR_SIG="${RAW_NTUP_RT_ERROR_SIG}" \
+    _RC_ROUNDTRIP_DIRECTION="${ROUNDTRIP_DIRECTION}" \
+    python3 - "${RUN_DIR}/compat_rcs.json" <<'PYRC' || true
+import json, os, pathlib, sys
+e = os.environ
+payload = {
+    "B1_RAW_RC": int(e.get("_RC_B1_RAW_RC", "0") or 0),
+    "RAW_RECO_COND_BUG_RC": int(e.get("_RC_RAW_RECO_COND_BUG_RC", "0") or 0),
+    "RAW_NTUP_OVERFLOW_BUG_RC": int(e.get("_RC_RAW_NTUP_OVERFLOW_BUG_RC", "0") or 0),
+    "RAW_RECO_RC": int(e.get("_RC_RAW_RECO_RC", "0") or 0),
+    "RAW_RECO_ERROR_SIG": e.get("_RC_RAW_RECO_ERROR_SIG", ""),
+    "USED_RECO_COMPAT_SHIM": int(e.get("_RC_USED_RECO_COMPAT_SHIM", "0") or 0),
+    "RAW_NTUP_FWD_RC": int(e.get("_RC_RAW_NTUP_FWD_RC", "0") or 0),
+    "RAW_NTUP_FWD_ERROR_SIG": e.get("_RC_RAW_NTUP_FWD_ERROR_SIG", ""),
+    "USED_NTUP_FWD_COMPAT_SHIM": int(e.get("_RC_USED_NTUP_FWD_COMPAT_SHIM", "0") or 0),
+    "RAW_NTUP_BWD_RC": int(e.get("_RC_RAW_NTUP_BWD_RC", "0") or 0),
+    "RAW_NTUP_BWD_ERROR_SIG": e.get("_RC_RAW_NTUP_BWD_ERROR_SIG", ""),
+    "USED_NTUP_BWD_COMPAT_SHIM": int(e.get("_RC_USED_NTUP_BWD_COMPAT_SHIM", "0") or 0),
+    "RAW_NTUP_MERGE_RC": int(e.get("_RC_RAW_NTUP_MERGE_RC", "0") or 0),
+    "RAW_NTUP_MERGE_ERROR_SIG": e.get("_RC_RAW_NTUP_MERGE_ERROR_SIG", ""),
+    "USED_NTUP_MERGE_COMPAT_SHIM": int(e.get("_RC_USED_NTUP_MERGE_COMPAT_SHIM", "0") or 0),
+    "RAW_NTUP_RT_RC": int(e.get("_RC_RAW_NTUP_RT_RC", "0") or 0),
+    "RAW_NTUP_RT_ERROR_SIG": e.get("_RC_RAW_NTUP_RT_ERROR_SIG", ""),
+    "ROUNDTRIP_DIRECTION": e.get("_RC_ROUNDTRIP_DIRECTION", ""),
+}
+p = pathlib.Path(sys.argv[1])
+p.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+PYRC
+    return "$_trap_rc"
 }
 trap write_rcs EXIT
 
 if [[ "$MODE" == "overlay" ]]; then
     MC_ARGS=()
     [[ "$IS_MC" == "1" ]] && MC_ARGS=(--isMC)
+    ABL_ARGS=()
+    [[ -n "${ABLATION_SWITCHES_JSON}" && "${ABLATION_SWITCHES_JSON}" != "{}" ]] && ABL_ARGS=(--ablation-json "${ABLATION_SWITCHES_JSON}")
     set +e
     /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
         python3 "${SCRIPT_DIR}/overlay_phase_f.py" \
         "$INPUT_LOCAL" \
         --outfile "${RUN_DIR}/overlay_nt.root" \
+        --geom "$GEOM" \
         --cond "$COND" \
         --nevents "$NEVENTS" \
         --rot-mode "$OVERLAY_ROT_ARG" \
         "${MC_ARGS[@]}" \
+        "${ABL_ARGS[@]}" \
         > "${RUN_DIR}/reco.log" 2>&1
     RC=$?
     set -e
+    RAW_RECO_RC=$RC
     if [[ $RC -ne 0 || ! -s "${RUN_DIR}/overlay_nt.root" ]]; then
+        RAW_RECO_ERROR_SIG="$(extract_err_sig "${RUN_DIR}/reco.log")"
         cp -f "${RUN_DIR}/reco.log" "${OUT_DIR}/failed_reco.log" 2>/dev/null || true
         tail -n 50 "${RUN_DIR}/reco.log" >&2 || true
-        exit "${RC:-21}"
+        exit $(( RC != 0 ? RC : 21 ))
     fi
 else
     RECO_ARGS=("$INPUT_LOCAL" --geom "$GEOM" --cond "$COND" --skip "$SKIP_EVENTS" --nevents "$NEVENTS")
@@ -123,14 +222,31 @@ else
     [[ "$MODE" == "mc_3st" || ( "$MODE" == "real_data" && "$USE_IFT" == "0" ) ]] && RECO_ARGS+=(--noIFT)
     RECO_ARGS+=("${RECO_EXTRA[@]}")
 
+    # Use explicit in-memory wrapper ONLY when MR D (B8) or Part 1 ablation JSON (F2..F6)
+    # is requested; run completely unmodified native faser_reco.py for B0..B7!
+    RECO_WRAP_ARGS=()
+    [[ "$MRD_ENABLED" == "1" ]] && RECO_WRAP_ARGS+=(--mrd-enabled)
+    [[ -n "${ABLATION_SWITCHES_JSON}" && "${ABLATION_SWITCHES_JSON}" != "{}" ]] && RECO_WRAP_ARGS+=(--ablation-json "${ABLATION_SWITCHES_JSON}")
+
     set +e
-    /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
-        faser_reco.py "${RECO_ARGS[@]}" \
-        > "${RUN_DIR}/reco.log" 2>&1
+    if [[ "${#RECO_WRAP_ARGS[@]}" -gt 0 ]]; then
+        /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
+            python3 "${SCRIPT_DIR}/run_phase_f_reco.py" "${RECO_WRAP_ARGS[@]}" -- "${RECO_ARGS[@]}" \
+            > "${RUN_DIR}/reco.log" 2>&1
+    else
+        /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
+            faser_reco.py "${RECO_ARGS[@]}" \
+            > "${RUN_DIR}/reco.log" 2>&1
+    fi
     RECO_RC=$?
     set -e
+    RAW_RECO_RC=$RECO_RC
+    if [[ $RECO_RC -ne 0 ]]; then
+        RAW_RECO_ERROR_SIG="$(extract_err_sig "${RUN_DIR}/reco.log")"
+    fi
     if [[ $RECO_RC -ne 0 ]] && grep -q "object has no attribute 'config'" "${RUN_DIR}/reco.log" 2>/dev/null; then
         RAW_RECO_COND_BUG_RC=$RECO_RC
+        USED_RECO_COMPAT_SHIM=1
         mv -f "${RUN_DIR}/reco.log" "${RUN_DIR}/reco.raw_cond_bug.log"
         set +e
         /usr/bin/time -v -o "${RUN_DIR}/reco.time" \
@@ -155,11 +271,13 @@ else
     fi
     XAOD_FILE="${XAODS[0]}"
 
+    # run_ntuple <dir_tag> <out_root> <log_file> <allow_legacy_fail> [extra_args...]
     run_ntuple() {
         local dir_tag="$1"
         local out_root="$2"
         local log_file="$3"
-        shift 3
+        local allow_legacy_fail="$4"
+        shift 4
         local extra=("$@")
         rm -f "${RUN_DIR}"/PoolFileCatalog.xml*
 
@@ -168,11 +286,24 @@ else
         [[ "$MODE" == "mc_4st" || ( "$MODE" == "real_data" && "$USE_IFT" == "1" ) ]] && base_args+=(--useIFT)
         base_args+=("${extra[@]}")
 
-        # Always try unmodified faser_ntuple_maker.py first to record raw upstream RCs!
+        # Always try unmodified faser_ntuple_maker.py first to record raw native CLI RCs & signatures!
         set +e
         faser_ntuple_maker.py "${base_args[@]}" > "${log_file}.raw" 2>&1
         local rc=$?
         set -e
+
+        local raw_sig=""
+        if [[ $rc -ne 0 ]]; then
+            raw_sig="$(extract_err_sig "${log_file}.raw")"
+        fi
+
+        case "$log_file" in
+            *ntup_fwd.log)   RAW_NTUP_FWD_RC=$rc;   RAW_NTUP_FWD_ERROR_SIG="$raw_sig" ;;
+            *ntup_bwd.log)   RAW_NTUP_BWD_RC=$rc;   RAW_NTUP_BWD_ERROR_SIG="$raw_sig" ;;
+            *ntup_merge.log) RAW_NTUP_MERGE_RC=$rc; RAW_NTUP_MERGE_ERROR_SIG="$raw_sig" ;;
+            *ntup_rt_*.log)  RAW_NTUP_RT_RC=$rc;    RAW_NTUP_RT_ERROR_SIG="$raw_sig" ;;
+        esac
+
         if [[ $rc -eq 0 && -s "$out_root" ]]; then
             mv -f "${log_file}.raw" "$log_file"
             return 0
@@ -184,38 +315,76 @@ else
             RAW_NTUP_OVERFLOW_BUG_RC=$rc
             need_compat=1
         fi
+        # Also detect DoOverflowFilter presence in B1 script even if B1 crashed earlier on ActsGeometryRotation (N-21)
         if [[ "$B1_COMPAT_NTUP" == "1" ]]; then
             B1_RAW_RC=$rc
             need_compat=1
             compat_flags+=(--inject-b1-rot)
+            local _ntup_bin
+            _ntup_bin="$(command -v faser_ntuple_maker.py || true)"
+            if [[ "$MODE" == "real_data" && -n "$_ntup_bin" ]] && grep -q "DoOverflowFilter" "$_ntup_bin" 2>/dev/null; then
+                RAW_NTUP_OVERFLOW_BUG_RC=$rc
+            fi
         fi
 
         if [[ $need_compat -eq 1 ]]; then
+            case "$log_file" in
+                *ntup_fwd.log)   USED_NTUP_FWD_COMPAT_SHIM=1 ;;
+                *ntup_bwd.log)   USED_NTUP_BWD_COMPAT_SHIM=1 ;;
+                *ntup_merge.log) USED_NTUP_MERGE_COMPAT_SHIM=1 ;;
+            esac
             rm -f "${RUN_DIR}"/PoolFileCatalog.xml*
             set +e
             python3 "${SCRIPT_DIR}/run_upstream_ntuple_compat.py" "${compat_flags[@]}" "${base_args[@]}" > "$log_file" 2>&1
             local crc=$?
             set -e
-            if [[ $crc -ne 0 || ! -s "$out_root" ]]; then
-                cp -f "$log_file" "${OUT_DIR}/failed_ntup_${dir_tag}.log" 2>/dev/null || true
-                tail -n 50 "$log_file" >&2 || true
-                exit "${crc:-22}"
+            if [[ $crc -eq 0 && -s "$out_root" ]]; then
+                return 0
             fi
+            if [[ "$allow_legacy_fail" == "1" ]]; then
+                return 0
+            fi
+            cp -f "$log_file" "${OUT_DIR}/failed_ntup_${dir_tag}.log" 2>/dev/null || true
+            tail -n 50 "$log_file" >&2 || true
+            exit $(( crc != 0 ? crc : 22 ))
         else
-            cp -f "${log_file}.raw" "${OUT_DIR}/failed_ntup_${dir_tag}.log" 2>/dev/null || true
-            tail -n 50 "${log_file}.raw" >&2 || true
-            exit "${rc:-22}"
+            mv -f "${log_file}.raw" "$log_file"
+            if [[ "$allow_legacy_fail" == "1" ]]; then
+                return 0
+            fi
+            cp -f "$log_file" "${OUT_DIR}/failed_ntup_${dir_tag}.log" 2>/dev/null || true
+            tail -n 50 "$log_file" >&2 || true
+            exit $(( rc != 0 ? rc : 22 ))
         fi
     }
 
-    run_ntuple forward "${RUN_DIR}/phys_fwd.root" "${RUN_DIR}/ntup_fwd.log" "${NTUP_EXTRA[@]}"
+    # 1. Forward tracks (all non-overlay shards)
+    run_ntuple forward "${RUN_DIR}/phys_fwd.root" "${RUN_DIR}/ntup_fwd.log" 0 "${NTUP_EXTRA[@]}"
 
-    if [[ "$MODE" == "mc_4st" || "$GROUP" == "P1" ]]; then
-        run_ntuple backward "${RUN_DIR}/phys_bwd.root" "${RUN_DIR}/ntup_bwd.log" "${NTUP_EXTRA[@]}"
+    # 2. Backward tracks (ALL MC shards: mc_3st + mc_4st, P1/P2/P3/P5)
+    if [[ "$RUN_BWD" == "1" ]]; then
+        run_ntuple backward "${RUN_DIR}/phys_bwd.root" "${RUN_DIR}/ntup_bwd.log" 0 "${NTUP_EXTRA[@]}"
     fi
 
-    if [[ "$ARM" == "B5" && "$MODE" == "real_data" ]]; then
-        run_ntuple forward "${RUN_DIR}/phys_rt_off.root" "${RUN_DIR}/ntup_rt_off.log"
+    # 3. 4-station merged tracks (`--useIFT --CKFTrackType merge` on all 4-st shards!)
+    # Fixed arms (EXPECT_MERGE_NATIVE=1) fail closed; legacy arms (B0/B1/B2/B3) record raw RC without losing fwd/bwd.
+    if [[ "$RUN_MERGE" == "1" ]]; then
+        local_allow_merge_fail=1
+        [[ "$EXPECT_MERGE_NATIVE" == "1" ]] && local_allow_merge_fail=0
+        run_ntuple merge "${RUN_DIR}/phys_merge.root" "${RUN_DIR}/ntup_merge.log" "$local_allow_merge_fail" "${NTUP_EXTRA[@]}"
+    fi
+
+    # 4. Full bidirectional cross-frame roundtrip on P3 (110038_f00 valid POCA) & P5 real data
+    #    - Rotated xAOD (B5/B7/B8): read primary with --rotateACTS, opposite WITHOUT --rotateACTS
+    #    - Unrotated xAOD (B4/B6):  read primary WITHOUT --rotateACTS, opposite WITH --rotateACTS
+    if [[ "$RUN_ROUNDTRIP" == "1" && "$FLAG_STYLE" == "rotateACTS" && "$B1_COMPAT_NTUP" == "0" ]]; then
+        if [[ "$ROTATED" == "1" ]]; then
+            ROUNDTRIP_DIRECTION="reco_on__ntup_on_vs_off"
+            run_ntuple forward "${RUN_DIR}/phys_rt_opp.root" "${RUN_DIR}/ntup_rt_opp.log" 0
+        else
+            ROUNDTRIP_DIRECTION="reco_off__ntup_off_vs_on"
+            run_ntuple forward "${RUN_DIR}/phys_rt_opp.root" "${RUN_DIR}/ntup_rt_opp.log" 0 --rotateACTS
+        fi
     fi
 
     rm -f "$XAOD_FILE" "${RUN_DIR}"/PoolFileCatalog.xml*
@@ -225,19 +394,101 @@ chmod +x "$INNER_SH"
 
 run_in_calypso_env "$ARM_SETUP" "$RUN_DIR" bash "$INNER_SH" "$TASK_ENV" "$SCRIPT_DIR" "$INPUT_LOCAL" "$RUN_DIR" "$OUT_DIR"
 
+# Export safe integer RCs & roundtrip direction from compat_rcs.json and build log_summary.json
+RCS_EXPORTS="${WORK_ROOT}/rcs_exports.sh"
+python3 - "$SCRIPT_DIR" "$RUN_DIR" "${OUT_DIR}/log_summary.json" "${RUN_DIR}/compat_rcs.json" "$RCS_EXPORTS" <<'PY'
+import datetime, json, pathlib, shlex, sys
+script_dir = pathlib.Path(sys.argv[1])
+run_dir = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[3])
+rcs_path = pathlib.Path(sys.argv[4])
+exports_path = pathlib.Path(sys.argv[5])
+sys.path.insert(0, str(script_dir))
+from phase_f_config import atomic_write_json, parse_reco_log
+
+rcs = json.loads(rcs_path.read_text()) if rcs_path.is_file() else {}
+exports_path.write_text(
+    f"B1_RAW_RC={int(rcs.get('B1_RAW_RC', 0))}\n"
+    f"RAW_RECO_COND_BUG_RC={int(rcs.get('RAW_RECO_COND_BUG_RC', 0))}\n"
+    f"RAW_NTUP_OVERFLOW_BUG_RC={int(rcs.get('RAW_NTUP_OVERFLOW_BUG_RC', 0))}\n"
+    f"ROUNDTRIP_DIRECTION={shlex.quote(str(rcs.get('ROUNDTRIP_DIRECTION', '')))}\n"
+)
+
+logs: dict[str, object] = {"reco": parse_reco_log(run_dir / "reco.log")}
+for name, fname in (
+    ("ntup_fwd", "ntup_fwd.log"),
+    ("ntup_bwd", "ntup_bwd.log"),
+    ("ntup_merge", "ntup_merge.log"),
+    ("ntup_rt_opp", "ntup_rt_opp.log"),
+):
+    lp = run_dir / fname
+    if lp.is_file():
+        logs[name] = parse_reco_log(lp)
+
+# Aggregate totals across reco + all executed ntuple logs
+tot_err = 0
+tot_fat = 0
+tot_warn = 0
+tot_pyexc = 0
+any_missing = False
+for lg in logs.values():
+    if lg.get("log_missing"):
+        any_missing = True
+    else:
+        tot_err += int(lg.get("n_errors") or 0)
+        tot_fat += int(lg.get("n_fatals") or 0)
+        tot_warn += int(lg.get("n_warnings") or 0)
+        tot_pyexc += int(lg.get("n_python_exc") or 0)
+
+payload = {
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "any_log_missing": any_missing,
+    "totals": {
+        "n_errors": None if any_missing else tot_err,
+        "n_fatals": None if any_missing else tot_fat,
+        "n_warnings": None if any_missing else tot_warn,
+        "n_python_exc": None if any_missing else tot_pyexc,
+    },
+    "cli_status": {
+        "raw_reco_rc": int(rcs.get("RAW_RECO_RC", 0) or 0),
+        "raw_reco_error_sig": str(rcs.get("RAW_RECO_ERROR_SIG", "")),
+        "used_reco_compat_shim": bool(int(rcs.get("USED_RECO_COMPAT_SHIM", 0) or 0)),
+        "raw_ntup_fwd_rc": int(rcs.get("RAW_NTUP_FWD_RC", 0) or 0),
+        "raw_ntup_fwd_error_sig": str(rcs.get("RAW_NTUP_FWD_ERROR_SIG", "")),
+        "used_ntup_fwd_compat_shim": bool(int(rcs.get("USED_NTUP_FWD_COMPAT_SHIM", 0) or 0)),
+        "raw_ntup_bwd_rc": int(rcs.get("RAW_NTUP_BWD_RC", 0) or 0),
+        "raw_ntup_bwd_error_sig": str(rcs.get("RAW_NTUP_BWD_ERROR_SIG", "")),
+        "used_ntup_bwd_compat_shim": bool(int(rcs.get("USED_NTUP_BWD_COMPAT_SHIM", 0) or 0)),
+        "raw_ntup_merge_rc": int(rcs.get("RAW_NTUP_MERGE_RC", 0) or 0),
+        "raw_ntup_merge_error_sig": str(rcs.get("RAW_NTUP_MERGE_ERROR_SIG", "")),
+        "used_ntup_merge_compat_shim": bool(int(rcs.get("USED_NTUP_MERGE_COMPAT_SHIM", 0) or 0)),
+        "raw_ntup_rt_rc": int(rcs.get("RAW_NTUP_RT_RC", 0) or 0),
+        "raw_ntup_rt_error_sig": str(rcs.get("RAW_NTUP_RT_ERROR_SIG", "")),
+        "b1_raw_ntup_rc": int(rcs.get("B1_RAW_RC", 0) or 0),
+        "raw_reco_cond_bug_rc": int(rcs.get("RAW_RECO_COND_BUG_RC", 0) or 0),
+        "raw_ntup_overflow_bug_rc": int(rcs.get("RAW_NTUP_OVERFLOW_BUG_RC", 0) or 0),
+    },
+    "logs": logs,
+}
+atomic_write_json(out_path, payload)
+PY
 # shellcheck disable=SC1090
-source "${RUN_DIR}/compat_rcs.env"
+source "$RCS_EXPORTS"
 
 if [[ "$MODE" == "overlay" ]]; then
     PHYS_FWD="${RUN_DIR}/overlay_nt.root"
-    PHYS_BWD_ARG=()
-    PHYS_RT_ARG=()
+    EXTRA_EXTRACT_ARGS=()
 else
     PHYS_FWD="${RUN_DIR}/phys_fwd.root"
-    PHYS_BWD_ARG=()
-    [[ -s "${RUN_DIR}/phys_bwd.root" ]] && PHYS_BWD_ARG=(--phys-bwd "${RUN_DIR}/phys_bwd.root")
-    PHYS_RT_ARG=()
-    [[ -s "${RUN_DIR}/phys_rt_off.root" ]] && PHYS_RT_ARG=(--phys-roundtrip-off "${RUN_DIR}/phys_rt_off.root")
+    EXTRA_EXTRACT_ARGS=()
+    [[ -s "${RUN_DIR}/phys_bwd.root" ]] && EXTRA_EXTRACT_ARGS+=(--phys-bwd "${RUN_DIR}/phys_bwd.root")
+    [[ -s "${RUN_DIR}/phys_merge.root" ]] && EXTRA_EXTRACT_ARGS+=(--phys-merge "${RUN_DIR}/phys_merge.root")
+    if [[ -s "${RUN_DIR}/phys_rt_opp.root" ]]; then
+        EXTRA_EXTRACT_ARGS+=(--phys-roundtrip-opp "${RUN_DIR}/phys_rt_opp.root")
+        [[ -n "${ROUNDTRIP_DIRECTION}" ]] && EXTRA_EXTRACT_ARGS+=(--roundtrip-direction "${ROUNDTRIP_DIRECTION}")
+        [[ "${EXPECT_POCA_ROUNDTRIP}" == "1" ]] && EXTRA_EXTRACT_ARGS+=(--expect-poca-roundtrip)
+        [[ "${EXPECT_PIXELPS_ROUNDTRIP}" == "1" ]] && EXTRA_EXTRACT_ARGS+=(--expect-pixelps-roundtrip)
+    fi
 fi
 
 run_in_lcg107 "$RUN_DIR" \
@@ -246,12 +497,13 @@ run_in_lcg107 "$RUN_DIR" \
     --arm "$ARM" \
     --dataset-id "$DATASET_ID" \
     --shard-tag "$SHARD_TAG" \
+    --input-file "$INPUT_FILE" \
     --skip "$SKIP_EVENTS" \
     --nevents "$NEVENTS" \
     --phys-fwd "$PHYS_FWD" \
-    "${PHYS_BWD_ARG[@]}" \
-    "${PHYS_RT_ARG[@]}" \
+    "${EXTRA_EXTRACT_ARGS[@]}" \
     --reco-log "${RUN_DIR}/reco.log" \
+    --log-summary "${OUT_DIR}/log_summary.json" \
     --reco-time "${RUN_DIR}/reco.time" \
     --b1-raw-ntup-rc "$B1_RAW_RC" \
     --raw-reco-cond-bug-rc "$RAW_RECO_COND_BUG_RC" \
