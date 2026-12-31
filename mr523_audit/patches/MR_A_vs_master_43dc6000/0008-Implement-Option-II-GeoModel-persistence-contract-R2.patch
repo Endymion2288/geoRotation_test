@@ -1,14 +1,14 @@
-From 47e43513dc0ebdcd4f7d05465684fbfdad15da2e Mon Sep 17 00:00:00 2001
+From f2d32cb348fc737b98eb45a3b6e02f2ca4c08f80 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
-Date: Tue, 29 Dec 2026 19:20:05 +0100
+Date: Thu, 31 Dec 2026 11:02:15 +0100
 Subject: [PATCH 08/10] Implement Option II GeoModel persistence contract, R2
- origin-surface cov/POCA helpers, R5 OFF/ON loop protection, and R1/R3 Layer-1
- safety parity
+ origin-surface cov/POCA helpers, R5 OFF/ON loop protection, and full R1/R3
+ Layer-1 safety parity
 
 ---
  .../NtupleDumper/python/NtupleDumperConfig.py |   8 +
  .../scripts/faser_ntuple_maker.py             |   5 +-
- .../NtupleDumper/src/NtupleDumperAlg.cxx      | 411 +++++----------
+ .../NtupleDumper/src/NtupleDumperAlg.cxx      | 462 ++++++-----------
  .../CurvilinearCovarianceTransforms.h         | 471 ++++++++++++++++++
  .../FaserActsGeometryContext.h                |  39 ++
  .../src/FaserActsExtrapolationAlg.cxx         |  40 +-
@@ -27,7 +27,7 @@ Subject: [PATCH 08/10] Implement Option II GeoModel persistence contract, R2
  .../src/PointOfClosestApproachSearchTool.h    |  47 +-
  .../RootTrajectoryStatesWriterTool.h          |   4 +-
  .../src/RootTrajectoryStatesWriterTool.cxx    |  33 +-
- 21 files changed, 1696 insertions(+), 815 deletions(-)
+ 21 files changed, 1731 insertions(+), 831 deletions(-)
  create mode 100644 Tracking/Acts/ActsInterop/ActsInterop/CurvilinearCovarianceTransforms.h
 
 diff --git a/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py b/PhysicsAnalysis/NtupleDumper/python/NtupleDumperConfig.py
@@ -86,7 +86,7 @@ index dc7af91e..0c1beff7 100755
  configFlags.lock()
  
 diff --git a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
-index 210250dc..694c3576 100644
+index 210250dc..80c8926b 100644
 --- a/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
 +++ b/PhysicsAnalysis/NtupleDumper/src/NtupleDumperAlg.cxx
 @@ -32,7 +32,6 @@
@@ -119,7 +119,74 @@ index 210250dc..694c3576 100644
    // Write out all truth particle barcodes that have a momentum larger than MinMomentum (default is 50 GeV)
    std::map<int, size_t> truthParticleCount {};
    if (isMC) {
-@@ -1783,55 +1774,32 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -1740,42 +1731,54 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+   for (const Trk::Track* track : *trackCollection)
+   {
+     if (track == nullptr) continue;
++    const auto* measurements = track->measurementsOnTrack();
++    if (measurements == nullptr || measurements->empty()) continue;
+ 
+     std::set<std::pair<int, int>> layerMap;
+     std::set<int> stationMap;
+     // Check for hit in the three downstream stations
+     HitSet hitSet {24};
+-    for (auto measurement : *(track->measurementsOnTrack())) {
+-        const Tracker::FaserSCT_ClusterOnTrack* cluster = dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
++    unsigned int nSctMeasurements = 0;
++    const Tracker::FaserSCT_ClusterOnTrack* firstSctCluster = nullptr;
++    for (auto measurement : *measurements) {
++        const Tracker::FaserSCT_ClusterOnTrack* cluster =
++            dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+         if (cluster != nullptr) {
++            if (firstSctCluster == nullptr) {
++                firstSctCluster = cluster;
++            }
++            ++nSctMeasurements;
+             Identifier id = cluster->identify();
+             int station = m_sctHelper->station(id);
+             int layer = m_sctHelper->layer(id);
+             int side = m_sctHelper->side(id);
+             stationMap.emplace(station);
+             layerMap.emplace(station, layer);
+-            hitSet.set(23 - (station * 6 + layer * 2 + side));
++            const int bitIdx = 23 - (station * 6 + layer * 2 + side);
++            if (bitIdx >= 0 && bitIdx < 24) {
++                hitSet.set(bitIdx);
++            }
+         }
+     }
+ 
+-    m_hitSet.push_back(hitSet.to_ulong());
+-    m_nMeasurements.push_back((track->measurementsOnTrack())->size());
+-
++    if (firstSctCluster == nullptr || nSctMeasurements == 0) continue;
+     if (stationMap.count(1) == 0 || stationMap.count(2) == 0 || stationMap.count(3) == 0) continue;
+-    
++    if (track->trackParameters() == nullptr || track->trackParameters()->empty()) continue;
++
+     const Trk::TrackParameters* upstreamParameters = track->trackParameters()->front();
+     const Trk::TrackParameters* downstreamParameters = track->trackParameters()->back();
+ 
+     if ((upstreamParameters == nullptr) || (downstreamParameters == nullptr)) continue;
++    if (track->fitQuality() == nullptr) continue;
+ 
+-	  m_nLayers.push_back(layerMap.size());
++    // Push ALL per-track branches synchronously AFTER every rejection filter:
++    m_hitSet.push_back(hitSet.to_ulong());
++    m_nMeasurements.push_back(nSctMeasurements);
++    m_nLayers.push_back(layerMap.size());
+ 
+     m_Chi2.push_back(track->fitQuality()->chiSquared());
+     m_DoF.push_back(track->fitQuality()->numberDoF());
+-    const Trk::MeasurementBase *measurement = track->measurementsOnTrack()->front();
+-    const Tracker::FaserSCT_ClusterOnTrack* cluster =
+-      dynamic_cast<const Tracker::FaserSCT_ClusterOnTrack*>(measurement);
+-    Identifier id = cluster->identify();
++    Identifier id = firstSctCluster->identify();
+     m_module_eta0.push_back(m_sctHelper->eta_module(id));
+     m_module_phi0.push_back(m_sctHelper->phi_module(id));
+ 
+@@ -1783,55 +1786,32 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
      m_nHit1.push_back(stationMap.count(1));
      m_nHit2.push_back(stationMap.count(2));
      m_nHit3.push_back(stationMap.count(3));
@@ -194,7 +261,49 @@ index 210250dc..694c3576 100644
        }
      }
      m_r_atMaxRadius.push_back(maxRadius);
-@@ -1905,7 +1873,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -1839,9 +1819,10 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+     m_y_atMaxRadius.push_back(positionAtMaxRadius.y());
+     m_z_atMaxRadius.push_back(positionAtMaxRadius.z());
+ 
+-    if ((m_Chi2.back() / m_DoF.back() < m_maxChi2NDOF) &&
++    if ((m_DoF.back() > 0.0) &&
++        (m_Chi2.back() / m_DoF.back() < m_maxChi2NDOF) &&
+         (m_nLayers.back() >= m_minLayers) &&
+-        (m_DoF.back() + 5 >= m_minHits) &&
++        (nSctMeasurements >= m_minHits) &&
+         (m_r_atMaxRadius.back() < 95)) {
+       goodTracks.push_back(track);
+     }
+@@ -1874,11 +1855,13 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+       else
+       {
+         ATH_MSG_INFO("NtupleDumper: track marked with neither forward or backward tracking");
++        m_isForward.push_back(false);
+       }
+     }
+     else
+     {
+       ATH_MSG_INFO("NtupleDumper: Invalid track type given");
++      m_isForward.push_back(false);
+     }
+     
+     if (isMC) { // if simulation, store track truth info as well
+@@ -1896,8 +1879,12 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+           m_t_pdg_parent.push_back(0);
+           m_t_barcode_parent.push_back(-1);
+         }
+-        // the track fit eats up 5 degrees of freedom, thus the number of hits on track is m_DoF + 5
+-        m_t_truthHitRatio.push_back(hitCount / (m_DoF.back() + 5));
++        // Match TrackTruthMatchingTool denominator: count of FaserSCT_ClusterOnTrack measurements
++        const double truthHitRatio =
++            (nSctMeasurements > 0 && hitCount >= 0)
++                ? (static_cast<double>(hitCount) / static_cast<double>(nSctMeasurements))
++                : 0.0;
++        m_t_truthHitRatio.push_back(truthHitRatio);
+         m_isFiducial.push_back(m_fiducialParticleTool->isFiducial(truthParticle->barcode()));
+         auto positions = m_fiducialParticleTool->getTruthPositions(truthParticle->barcode());
+         for (int station = 0; station < 4; ++station) {
+@@ -1905,7 +1892,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
            m_t_st_y[station].push_back(positions[station].y());
            m_t_st_z[station].push_back(positions[station].z());
          }
@@ -203,7 +312,7 @@ index 210250dc..694c3576 100644
          auto momenta = m_fiducialParticleTool->getTruthMomenta(truthParticle->barcode());
          for (int station = 0; station < 4; ++station) {
            m_t_st_px[station].push_back(momenta[station].x());
-@@ -1936,6 +1904,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -1936,6 +1923,7 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
          m_t_pz.push_back(truthParticle->pz());
          m_t_theta.push_back(truthParticle->p4().Theta());
          m_t_phi.push_back(truthParticle->p4().Phi());
@@ -211,7 +320,7 @@ index 210250dc..694c3576 100644
          m_t_p.push_back(truthParticle->p4().P());
          m_t_pT.push_back(truthParticle->p4().Pt());
          m_t_eta.push_back(truthParticle->p4().Eta());
-@@ -1993,117 +1962,67 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -1993,117 +1981,67 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
      m_yCalo.push_back(999999);
      m_thetaxCalo.push_back(999999);
      m_thetayCalo.push_back(999999);
@@ -366,7 +475,7 @@ index 210250dc..694c3576 100644
          const PixelSurfaceGeometry* closestSurface = nullptr;
          double closestDistance2 = std::numeric_limits<double>::max();
          for (const auto& surface : m_pixelSurfaces[i]) {
-@@ -2117,75 +2036,62 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -2117,75 +2055,62 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
          }
          if (!closestSurface) continue;
  
@@ -471,7 +580,7 @@ index 210250dc..694c3576 100644
    // std::cout << "number of reco tracks: " << m_longTracks << std::endl; 
  
    // Clear old vertex values
-@@ -2202,139 +2108,44 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
+@@ -2202,139 +2127,44 @@ StatusCode NtupleDumperAlg::execute(const EventContext &ctx) const
    m_vertex_pz1 = 0.;
    m_vertex_p1 = 0.;
  

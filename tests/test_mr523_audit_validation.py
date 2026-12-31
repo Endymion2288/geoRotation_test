@@ -2442,25 +2442,56 @@ class TestMr523AuditValidation(unittest.TestCase):
         def _make_summary(
             *,
             mc_med_dp: float = 9.5e-8,
+            mc_p95_dp: float = 2.5e-5,
+            mc_gt10: int = 4,
             mc_gained: int = 0,
             mc_lost: int = 1,
+            mc_qflips: int = 0,
+            mc_qchecked: int = 3108,
+            mc_med_dx0: float = 0.0,
+            mc_med_dy0: float = 0.0,
+            mc_max_dx0: float = 0.15,
+            mc_max_dy0: float = 0.005,
+            mc_max_dz0: float = 0.0,
+            mc_ex_checked: int = 43512,
+            mc_ex_diffs: int = 0,
+            mc_poca_gained: int = 0,
+            mc_poca_lost: int = 0,
             mc_poca_drifted: int = 2,
             rd_only_test: int = 0,
             rd_med_dp: float = 2.7e-7,
             rd_max_dp: float = 0.0216,
+            rd_max_dx0: float = 0.0211,
+            rd_max_dy0: float = 0.005,
+            rd_max_dz0: float = 0.0,
+            rd_qflips: int = 0,
+            rd_qchecked: int = 82,
+            rd_ex_diffs: int = 0,
+            rd_ex_checked: int = 1148,
             st3_zdp: bool = True,
         ) -> dict[str, object]:
+            rd_max_dpos = max(rd_max_dx0, rd_max_dy0, rd_max_dz0)
             rd_blk = {
                 "shard_tags_match": True,
                 "presence_mismatch": False,
                 "event_alignment_ok": True,
                 "track_alignment_ok": True,
+                "compared_tracks_any": True,
                 "n_common_events": 69,
+                "n_common_tracks": 82,
                 "n_events_only_test": rd_only_test,
                 "n_events_only_ref": 0,
                 "n_track_count_diffs": 0,
                 "median_abs_rel_dp": rd_med_dp,
                 "max_abs_rel_dp": rd_max_dp,
+                "max_abs_dpos_mm": rd_max_dpos,
+                "max_abs_dx0_mm": rd_max_dx0,
+                "max_abs_dy0_mm": rd_max_dy0,
+                "max_abs_dz0_mm": rd_max_dz0,
+                "n_charge_flips": rd_qflips,
+                "charge_checked_count": rd_qchecked,
+                "n_extrap_mask_diffs": rd_ex_diffs,
+                "extrap_mask_checked": rd_ex_checked,
                 "zero_drift_pass": False,
             }
             return {
@@ -2480,22 +2511,48 @@ class TestMr523AuditValidation(unittest.TestCase):
                             "n_common_matched": 3108,
                             "n_gained": mc_gained,
                             "n_lost": mc_lost,
+                            "n_charge_flips": mc_qflips,
+                            "charge_checked_count": mc_qchecked,
+                            "med_abs_dx0_mm": mc_med_dx0,
+                            "med_abs_dy0_mm": mc_med_dy0,
+                            "max_abs_dx0_mm": mc_max_dx0,
+                            "max_abs_dy0_mm": mc_max_dy0,
+                            "max_abs_dz0_mm": mc_max_dz0,
+                            "extrap_mask_checked": mc_ex_checked,
+                            "n_extrap_mask_diffs": mc_ex_diffs,
                             "common_median_abs_rel_dp": mc_med_dp,
+                            "p95_rel_dp": mc_p95_dp,
+                            "n_rel_dp_gt_10pct": mc_gt10,
                             "common_max_abs_rel_dp": 0.65,
                             "n_nan_mismatches_kin": 0,
                             "n_truth_p_mismatches": 0,
-                            "poca": {"n_drifted": mc_poca_drifted},
+                            "poca": {
+                                "n_gained": mc_poca_gained,
+                                "n_lost": mc_poca_lost,
+                                "n_drifted": mc_poca_drifted,
+                            },
                             "zero_drift_pass": False,
                         },
                         "mc_4st_muons_merge": {
                             "n_common_matched": 3309,
                             "n_gained": 0,
                             "n_lost": 0,
+                            "n_charge_flips": 1,
+                            "charge_checked_count": 3309,
+                            "med_abs_dx0_mm": 0.0,
+                            "med_abs_dy0_mm": 0.0,
+                            "max_abs_dx0_mm": 0.46,
+                            "max_abs_dy0_mm": 0.005,
+                            "max_abs_dz0_mm": 0.0,
+                            "extrap_mask_checked": 46326,
+                            "n_extrap_mask_diffs": 0,
                             "common_median_abs_rel_dp": 9.4e-8,
+                            "p95_rel_dp": 1.8e-5,
+                            "n_rel_dp_gt_10pct": 5,
                             "common_max_abs_rel_dp": 0.87,
                             "n_nan_mismatches_kin": 0,
                             "n_truth_p_mismatches": 0,
-                            "poca": {"n_drifted": 3},
+                            "poca": {"n_gained": 0, "n_lost": 0, "n_drifted": 3},
                             "zero_drift_pass": False,
                         },
                         "real_data_fasernu04_fwd": dict(rd_blk),
@@ -2516,7 +2573,7 @@ class TestMr523AuditValidation(unittest.TestCase):
         v_med = agg.evaluate_strict_gates(_make_summary(mc_med_dp=2.5e-5))
         self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_med), v_med)
 
-        # (3) Exceed |gained - lost| > 2 on MC 4-st -> MUST FAIL!
+        # (3) Exceed lost > 2 on MC 4-st -> MUST FAIL!
         v_net = agg.evaluate_strict_gates(_make_summary(mc_gained=0, mc_lost=3))
         self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_net), v_net)
 
@@ -2524,15 +2581,892 @@ class TestMr523AuditValidation(unittest.TestCase):
         v_poca = agg.evaluate_strict_gates(_make_summary(mc_poca_drifted=6))
         self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons" in v for v in v_poca), v_poca)
 
-        # (5) Real-data event closure failure (n_events_only_test=1) or median_rel_dp > 1e-4 -> MUST FAIL!
-        v_rd1 = agg.evaluate_strict_gates(_make_summary(rd_only_test=1))
-        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04_fwd" in v for v in v_rd1), v_rd1)
-        v_rd2 = agg.evaluate_strict_gates(_make_summary(rd_med_dp=5e-4))
-        self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04_fwd" in v for v in v_rd2), v_rd2)
+        # (5) Real-data event closure, median_rel_dp > 1e-4, max_rel_dp > 0.05, max_dx0 > 5, qflips, ex_diffs -> ALL FAIL!
+        for kw in (
+            {"rd_only_test": 1},
+            {"rd_med_dp": 5e-4},
+            {"rd_max_dp": 0.06},
+            {"rd_max_dx0": 5.5},
+            {"rd_qflips": 1},
+            {"rd_ex_diffs": 1},
+        ):
+            v_rd = agg.evaluate_strict_gates(_make_summary(**kw))
+            self.assertTrue(
+                any("zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04_fwd" in v for v in v_rd),
+                f"Expected failure for {kw}, got {v_rd}",
+            )
 
         # (6) 3-station mc_3st_muons remains 100% strictly 0.0-gated (even 1e-9 drift MUST FAIL!)
         v_3st = agg.evaluate_strict_gates(_make_summary(st3_zdp=False))
         self.assertTrue(any("zero_drift_fail:B4_vs_B0_prereq:mc_3st_muons" in v for v in v_3st), v_3st)
+
+    # ------------------------------------------------------------------
+    # 23. P1-4 ALL 7 exact reviewer fault injections on 4-st OFF gate!
+    # ------------------------------------------------------------------
+    def test_p1_4_all_7_fault_injections_rejected_by_hardened_r4_gate(self) -> None:
+        n = 100
+
+        def _base_4st_arrays(*, p_scale: float = 1.0) -> dict[str, np.ndarray]:
+            p0 = np.full(n, 200000.0 * p_scale, dtype=np.float64)
+            v_chi2 = np.full(n, -1.0, dtype=np.float64)
+            v_chi2[0] = 1.2
+            v_chi2[1] = 2.4
+            vpoca = np.zeros(n, dtype=np.int8)
+            vpoca[0] = 1
+            vpoca[1] = 1
+            d: dict[str, np.ndarray] = {
+                "evt_file_id": np.ones(n, dtype=np.int64),
+                "evt_entry_key": np.arange(n, dtype=np.int64),
+                "evt_vertex_x": np.zeros(n, dtype=np.float64),
+                "evt_vertex_y": np.zeros(n, dtype=np.float64),
+                "evt_vertex_z": np.full(n, -50.0, dtype=np.float64),
+                "evt_vertex_chi2": v_chi2,
+                "evt_valid_poca": vpoca,
+                "trk_file_id": np.ones(n, dtype=np.int64),
+                "trk_entry_key": np.arange(n, dtype=np.int64),
+                "trk_t_barcode": np.full(n, 10001, dtype=np.int64),
+                "trk_t_purity": np.ones(n, dtype=np.float64),
+                "trk_matched": np.ones(n, dtype=np.int8),
+                "trk_chi2": np.full(n, 15.0, dtype=np.float64),
+                "trk_p0": p0,
+                "trk_p_true": np.full(n, 200000.0, dtype=np.float64),
+                "trk_q_true": np.full(n, -1.0, dtype=np.float64),
+                "trk_charge": np.full(n, -1.0, dtype=np.float64),
+                "trk_x0": np.linspace(-20.0, 20.0, n, dtype=np.float64),
+                "trk_y0": np.linspace(-10.0, 10.0, n, dtype=np.float64),
+                "trk_z0": np.full(n, -1890.0, dtype=np.float64),
+                "truth_file_id": np.ones(n, dtype=np.int64),
+                "truth_entry_key": np.arange(n, dtype=np.int64),
+                "truth_barcode": np.full(n, 10001, dtype=np.int64),
+                "truth_fid": np.ones(n, dtype=np.int8),
+                "truth_p": np.full(n, 200000.0, dtype=np.float64),
+                "truth_q": np.full(n, -1.0, dtype=np.float64),
+            }
+            for tgt in ("VetoNu", "VetoStation1", "VetoStation2", "Trig", "Preshower1", "Preshower2", "Calo"):
+                d[f"trk_X_at{tgt}"] = np.full(n, 10.0, dtype=np.float64)
+                d[f"trk_Y_at{tgt}"] = np.full(n, -5.0, dtype=np.float64)
+            return d
+
+        def _wrap_in_summary(cmp_4st: dict[str, object]) -> dict[str, object]:
+            arm_stub = {
+                "n_shards_ok": 1,
+                "n_failed_or_incomplete_shards": 0,
+                "n_missing_log_summary": 0,
+                "n_missing_logs": 0,
+                "n_empty_logs": 0,
+                "n_terminal_failures": 0,
+                "n_refit_closure_failures": 0,
+                "n_refit_closure_missing": 0,
+                "total_branch_length_mismatches": 0,
+            }
+            return {
+                "arms": {"B0_prereq": arm_stub, "B4": arm_stub},
+                "pairwise_comparisons": {
+                    "B4_vs_B0_prereq": {
+                        "description": "Zero-Drift Gate",
+                        "mc_4st_muons": cmp_4st,
+                    }
+                },
+            }
+
+        ref = _base_4st_arrays()
+        # Positive control: tiny RK4 perturbation (1e-7) with zero_drift_pass=False -> MUST PASS!
+        test_ok = _base_4st_arrays(p_scale=1.0 + 1e-7)
+        test_ok["trk_p0"][0] *= 1.0 + 1e-4  # forces zero_drift_pass=False while inside bounded R4 gate
+        cmp_ok = agg.compare_event_by_event(test_ok, ref)
+        self.assertFalse(cmp_ok["zero_drift_pass"])
+        self.assertEqual(agg.evaluate_strict_gates(_wrap_in_summary(cmp_ok)), [])
+
+        # Fault 1: Flip ALL forward reconstructed charges -> MUST FAIL!
+        t1 = {k: v.copy() for k, v in test_ok.items()}
+        t1["trk_charge"] = -t1["trk_charge"]
+        c1 = agg.compare_event_by_event(t1, ref)
+        self.assertEqual(c1["n_charge_flips"], n)
+        v1 = agg.evaluate_strict_gates(_wrap_in_summary(c1))
+        self.assertTrue(any("q_flips=" in v for v in v1), v1)
+
+        # Fault 2: Add +250 mm to all starting x0 -> MUST FAIL!
+        t2 = {k: v.copy() for k, v in test_ok.items()}
+        t2["trk_x0"] = t2["trk_x0"] + 250.0
+        c2 = agg.compare_event_by_event(t2, ref)
+        self.assertGreater(c2["max_abs_dx0_mm"], 249.0)
+        v2 = agg.evaluate_strict_gates(_wrap_in_summary(c2))
+        self.assertTrue(any("max_dx0=" in v or "med_dx0=" in v for v in v2), v2)
+
+        # Fault 3: Clear ALL forward extrap coordinates to sentinel 999999 -> MUST FAIL!
+        t3 = {k: v.copy() for k, v in test_ok.items()}
+        for k in list(t3):
+            if "_at" in k:
+                t3[k] = np.full(n, 999999.0, dtype=np.float64)
+        c3 = agg.compare_event_by_event(t3, ref)
+        self.assertEqual(c3["n_extrap_mask_diffs"], 14 * n)
+        v3 = agg.evaluate_strict_gates(_wrap_in_summary(c3))
+        self.assertTrue(any("ex_diffs=" in v for v in v3), v3)
+
+        # Fault 4: Clear ALL forward POCA valid bits -> MUST FAIL!
+        t4 = {k: v.copy() for k, v in test_ok.items()}
+        t4["evt_valid_poca"] = np.zeros(n, dtype=np.int8)
+        t4["evt_vertex_chi2"] = np.full(n, -1.0, dtype=np.float64)
+        c4 = agg.compare_event_by_event(t4, ref)
+        self.assertEqual(c4["poca"]["n_lost"], 2)
+        v4 = agg.evaluate_strict_gates(_wrap_in_summary(c4))
+        self.assertTrue(any("poca_lost=" in v for v in v4), v4)
+
+        # Fault 5: Multiply 1-in-5 p0 by 20x -> MUST FAIL!
+        t5 = {k: v.copy() for k, v in test_ok.items()}
+        t5["trk_p0"][::5] *= 20.0
+        c5 = agg.compare_event_by_event(t5, ref)
+        self.assertEqual(c5["n_rel_dp_gt_10pct"], n // 5)
+        v5 = agg.evaluate_strict_gates(_wrap_in_summary(c5))
+        self.assertTrue(any("p95_dp=" in v or "n_gt10pct=" in v for v in v5), v5)
+
+        # Fault 6: Delete charge & POCA fields from summary dict -> MUST FAIL CLOSED!
+        c6a = dict(cmp_ok)
+        del c6a["n_charge_flips"]
+        del c6a["charge_checked_count"]
+        v6a = agg.evaluate_strict_gates(_wrap_in_summary(c6a))
+        self.assertTrue(any("bounded_r4_missing_fields" in v for v in v6a), v6a)
+
+        c6b = dict(cmp_ok)
+        del c6b["poca"]
+        v6b = agg.evaluate_strict_gates(_wrap_in_summary(c6b))
+        self.assertTrue(any("bounded_r4_missing_fields" in v for v in v6b), v6b)
+
+        # Fault 7: High churn n_gained=300, n_lost=301 (|net|==1) -> MUST FAIL!
+        c7 = dict(cmp_ok)
+        c7["n_gained"] = 300
+        c7["n_lost"] = 301
+        v7 = agg.evaluate_strict_gates(_wrap_in_summary(c7))
+        self.assertTrue(any("gained=300" in v and "lost=301" in v for v in v7), v7)
+
+    # ------------------------------------------------------------------
+    # 24. P1-3: Frame sanity gate (swapped axis), B1_ift unconditional
+    #     --inject-b1-rot, aligned material JSON & v4_aligned_mat control!
+    # ------------------------------------------------------------------
+    def test_p1_3_frame_sanity_gate_b1ift_readout_and_aligned_material_control(self) -> None:
+        import hashlib
+        from types import SimpleNamespace
+        from unittest import mock
+        import prepare_phase_f as prep
+        import run_phase_f_reco as wrap_reco
+
+        # (a) Swapped (z, y, -x) frame arrays -> compute_frame_sanity + evaluate_strict_gates MUST FAIL!
+        n = 40
+        good_arr = {
+            "trk_p0": np.full(n, 200000.0),
+            "trk_x0": np.linspace(-30.0, 30.0, n),
+            "trk_y0": np.linspace(-20.0, 20.0, n),
+            "trk_z0": np.full(n, -1890.0),
+            "trk_rmax": np.full(n, 45.0),
+            "trk_X_atVetoNu": np.full(n, 12.0),
+            "trk_X_atCalo": np.full(n, 15.0),
+        }
+        swapped_arr = {
+            "trk_p0": np.full(n, 200000.0),
+            "trk_x0": np.full(n, -1890.0),  # z swapped into x!
+            "trk_y0": np.linspace(-20.0, 20.0, n),
+            "trk_z0": np.linspace(-30.0, 30.0, n),
+            "trk_rmax": np.full(n, 2400.0),  # 0% < 95 mm!
+            "trk_X_atVetoNu": np.full(n, 999999.0),
+            "trk_X_atCalo": np.full(n, 999999.0),
+        }
+        fs_good = ext.compute_frame_sanity(good_arr)
+        fs_bad = ext.compute_frame_sanity(swapped_arr)
+        self.assertLess(fs_good["median_abs_x0_mm"], 50.0)
+        self.assertEqual(fs_good["frac_rmax_lt_95"], 1.0)
+        self.assertEqual(fs_good["frac_all_extrap_sentinel"], 0.0)
+        self.assertGreater(fs_bad["median_abs_x0_mm"], 1800.0)
+        self.assertEqual(fs_bad["frac_rmax_lt_95"], 0.0)
+        self.assertEqual(fs_bad["frac_all_extrap_sentinel"], 1.0)
+
+        def _fs_summary(fs_dir: dict[str, object]) -> dict[str, object]:
+            return {
+                "arms": {
+                    "B1_ift": {
+                        "n_shards_ok": 1,
+                        "n_failed_or_incomplete_shards": 0,
+                        "n_missing_log_summary": 0,
+                        "n_missing_logs": 0,
+                        "n_empty_logs": 0,
+                        "n_terminal_failures": 0,
+                        "n_refit_closure_failures": 0,
+                        "n_refit_closure_missing": 0,
+                        "total_branch_length_mismatches": 0,
+                        "shard_specs_observed": {
+                            "p1_4st_100047_s0": {
+                                "arm": "B1_ift",
+                                "shard_tag": "p1_4st_100047_s0",
+                                "mode": "mc_4st",
+                                "frame_sanity": {"fwd": fs_dir},
+                            }
+                        },
+                    }
+                },
+                "pairwise_comparisons": {},
+            }
+
+        self.assertEqual(agg.evaluate_strict_gates(_fs_summary(fs_good)), [])
+        v_swap = agg.evaluate_strict_gates(_fs_summary(fs_bad))
+        self.assertTrue(any("median_abs_x0_mm" in v for v in v_swap), v_swap)
+        self.assertTrue(any("frac_rmax_lt_95" in v for v in v_swap), v_swap)
+        self.assertTrue(any("frac_all_extrap_sentinel" in v for v in v_swap), v_swap)
+
+        # (b) worker_phase_f.sh unconditionally runs --inject-b1-rot for B1_COMPAT_NTUP==1
+        w_src = (SCRIPTS_DIR / "worker_phase_f.sh").read_text()
+        self.assertIn("native_probe.root", w_src)
+        self.assertIn("run_upstream_ntuple_compat.py\" --inject-b1-rot", w_src)
+        self.assertIn("NTUP_READOUT_MODE=\"inject_b1_rot\"", w_src)
+        self.assertIn("--ntup-readout-mode", w_src)
+        self.assertIn("--ntup-readout-acts-rotation", w_src)
+        self.assertIn("--material-map", w_src)
+
+        # (c) Verified aligned-material JSON file SHA256 & exact 4-entry removal
+        mat_p = Path(cfg.ALIGNED_MATERIAL_MAP_NO4PASSIVE)
+        self.assertTrue(mat_p.is_file(), f"Missing aligned material map: {mat_p}")
+        obs_sha = hashlib.sha256(mat_p.read_bytes()).hexdigest()
+        self.assertEqual(obs_sha, cfg.ALIGNED_MATERIAL_MAP_NO4PASSIVE_SHA256)
+        mat_d = json.loads(mat_p.read_text())
+        entries = mat_d["Surfaces"]["entries"]
+        self.assertEqual(len(entries), 18)
+        rem_keys = {(4, 1, 1), (7, 1, 1), (8, 2, 1), (10, 2, 1)}
+        for e in entries:
+            self.assertNotIn((e.get("volume"), e.get("layer"), e.get("sensitive")), rem_keys)
+
+        # (d) run_phase_f_reco.py --material-map patches MaterialSource & verifies svc fail-closed
+        with tempfile.TemporaryDirectory(prefix="test_mr523_mat_") as td:
+            td_p = Path(td)
+            fake_mat = td_p / "aligned.json"
+            fake_mat.write_text("{}\n")
+            fake_reco = td_p / "fake_faser_reco.py"
+            fake_reco.write_text(
+                "from types import SimpleNamespace\n"
+                "configFlags = SimpleNamespace(TrackingGeometry=SimpleNamespace(MaterialSource=''))\n"
+                'configFlags.TrackingGeometry.MaterialSource = "/cvmfs/orig/material-maps-alma9.json"\n'
+                "import sys\n"
+                "acts_mod = sys.modules['_test_acts_geo_mod']\n"
+                "acts_mod.ActsTrackingGeometrySvcCfg(configFlags)\n"
+            )
+
+            class _FakeAcc:
+                def __init__(self, svc: object) -> None:
+                    self._svc = svc
+                def getService(self, name: str) -> object:
+                    return self._svc
+
+            def _fake_svc_cfg(flags: object) -> _FakeAcc:
+                ms = flags.TrackingGeometry.MaterialSource  # type: ignore[attr-defined]
+                return _FakeAcc(SimpleNamespace(UseMaterialMap=ms.endswith(".json"), MaterialMapInputFile=ms))
+
+            fake_acts_mod = SimpleNamespace(ActsTrackingGeometrySvcCfg=_fake_svc_cfg)
+            sys.modules["_test_acts_geo_mod"] = fake_acts_mod
+            try:
+                rc, trk = wrap_reco.run_wrapped_reco(
+                    [],
+                    material_map=fake_mat,
+                    reco_path=fake_reco,
+                    acts_geo_module=fake_acts_mod,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(trk["material_map_calls"]), 1)
+                self.assertEqual(trk["material_map_calls"][0]["MaterialMapInputFile"], str(fake_mat))
+            finally:
+                sys.modules.pop("_test_acts_geo_mod", None)
+
+            # Missing material map file -> MUST fail closed!
+            with self.assertRaises(RuntimeError):
+                wrap_reco.run_wrapped_reco([], material_map=td_p / "nonexistent.json", reco_path=fake_reco)
+
+        # (e) prepare_phase_f.py --suite v4_aligned_mat generates 7 tasks with material_map
+        with tempfile.TemporaryDirectory(prefix="test_mr523_v4am_") as td:
+            td_p = Path(td)
+            with (
+                mock.patch.object(prep, "VAL_RUNS_ROOT", td_p / "runs"),
+                mock.patch.object(prep, "AFS_SUBMIT_ROOT", td_p / "condor"),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["prepare_phase_f.py", "--run-id", "v4_am", "--suite", "v4_aligned_mat", "--dry-run", "--allow-unverified-baseline"],
+                ),
+            ):
+                self.assertEqual(prep.main(), 0)
+            m_am = json.loads((td_p / "runs" / "v4_am" / "manifest.json").read_text())
+            self.assertEqual(m_am["arms"], ["B0_prereq_aligned_mat"])
+            self.assertEqual(m_am["n_total_tasks"], 7)
+            tasks_am = json.loads((td_p / "runs" / "v4_am" / "tasks.json").read_text())
+            self.assertTrue(all(t["material_map"] == cfg.ALIGNED_MATERIAL_MAP_NO4PASSIVE for t in tasks_am))
+
+    # ------------------------------------------------------------------
+    # 25. summarize_phase_f_v3.py fail-closed --strict non-zero exit tests
+    # ------------------------------------------------------------------
+    def test_summarize_phase_f_v3_strict_fail_closed(self) -> None:
+        import summarize_phase_f_v3 as sumv3
+
+        def _passing_result(*, include_aligned_mat: bool = True) -> dict[str, object]:
+            rd_ok = {
+                "zero_drift_pass": True,
+                "n_events_only_test": 0,
+                "n_events_only_ref": 0,
+                "max_abs_rel_dp": 0.0,
+                "max_abs_dx0_mm": 0.0,
+                "n_charge_flips": 0,
+                "n_extrap_mask_diffs": 0,
+            }
+            mc_ok = {
+                "zero_drift_pass": True,
+                "n_common_matched": 3108,
+                "n_gained": 0,
+                "n_lost": 0,
+                "n_charge_flips": 0,
+                "common_max_abs_rel_dp": 0.0,
+                "max_abs_dx0_mm": 0.0,
+                "n_extrap_mask_diffs": 0,
+                "poca": {"n_gained": 0, "n_lost": 0, "n_drifted": 0},
+            }
+            suite_ok = {"strict_gates": {"passed": True, "n_violations": 0}}
+            res: dict[str, object] = {
+                "suite_gate_status": {
+                    "phase_f_v3_core": dict(suite_ok),
+                    "phase_f_v3_mrd": dict(suite_ok),
+                    "phase_f_v3_b1ift": dict(suite_ok),
+                },
+                "r8_provenance": {
+                    "total_shards": 303,
+                    "total_matched": 303,
+                    "total_mismatched": 0,
+                    "total_unverified": 0,
+                    "all_100pct_verified": True,
+                },
+                "b8_def_vs_b7_zero_drift": {
+                    "all_12_shards_zero_drift_pass": True,
+                    "all_groups_zero_drift_pass": True,
+                    "full_npz_field_closure": {
+                        "all_exact_zero": True,
+                        "n_diff_elements": 0,
+                        "rmax_diffs": {},
+                    },
+                },
+                "b1_ift_frame_and_b1_agreement": {
+                    "all_frame_sanity_pass": True,
+                    "frame_failures": [],
+                    "all_b1_common_agree_1e12": True,
+                    "b1_ift_vs_b1_common_agreement": {
+                        "fwd": {"n_common_matched": 3156, "max_abs_dx0_mm": 0.0, "max_abs_rel_dp": 0.0, "agree_1e12": True},
+                        "bwd": {"n_common_matched": 3049, "max_abs_dx0_mm": 0.0, "max_abs_rel_dp": 0.0, "agree_1e12": True},
+                    },
+                },
+                "b4_vs_b0_prereq_aligned_mat": None,
+            }
+            if include_aligned_mat:
+                res["suite_gate_status"]["phase_f_v4_aligned_mat"] = dict(suite_ok)  # type: ignore[index]
+                res["b4_vs_b0_prereq_aligned_mat"] = {
+                    "all_strict_zero_drift_pass": True,
+                    "groups": {
+                        "mc_4st_muons": dict(mc_ok),
+                        "mc_4st_muons_bwd": dict(mc_ok),
+                        "mc_4st_muons_merge": dict(mc_ok),
+                        "real_data_fasernu04": {**rd_ok, "merge": dict(rd_ok)},
+                    },
+                }
+            return res
+
+        # Clean passing summary -> 0 violations
+        self.assertEqual(sumv3.evaluate_cross_suite_strict(_passing_result(include_aligned_mat=True)), [])
+        self.assertEqual(sumv3.evaluate_cross_suite_strict(_passing_result(include_aligned_mat=False)), [])
+
+        # Failure 1: Suite strict gate failed
+        r_bad1 = _passing_result()
+        r_bad1["suite_gate_status"]["phase_f_v3_core"]["strict_gates"] = {"passed": False, "n_violations": 2}  # type: ignore[index]
+        self.assertTrue(any("suite_strict_gates_fail:phase_f_v3_core" in v for v in sumv3.evaluate_cross_suite_strict(r_bad1)))
+
+        # Failure 2: R8 provenance mismatch
+        r_bad2 = _passing_result()
+        r_bad2["r8_provenance"]["total_mismatched"] = 1  # type: ignore[index]
+        r_bad2["r8_provenance"]["all_100pct_verified"] = False  # type: ignore[index]
+        self.assertTrue(any("r8_provenance_fail" in v for v in sumv3.evaluate_cross_suite_strict(r_bad2)))
+
+        # Failure 3: B8_def vs B7 NPZ rmax diff
+        r_bad3 = _passing_result()
+        r_bad3["b8_def_vs_b7_zero_drift"]["full_npz_field_closure"] = {  # type: ignore[index]
+            "all_exact_zero": False,
+            "n_diff_elements": 1,
+            "rmax_diffs": {"bwd_trk_rmax": {"n_diff": 1, "max_abs_diff": 0.5}},
+        }
+        self.assertTrue(any("b8_def_vs_b7_full_npz_fail" in v for v in sumv3.evaluate_cross_suite_strict(r_bad3)))
+
+        # Failure 4: B1_ift swapped frame or B1 disagreement
+        r_bad4 = _passing_result()
+        r_bad4["b1_ift_frame_and_b1_agreement"]["all_frame_sanity_pass"] = False  # type: ignore[index]
+        r_bad4["b1_ift_frame_and_b1_agreement"]["all_b1_common_agree_1e12"] = False  # type: ignore[index]
+        v4 = sumv3.evaluate_cross_suite_strict(r_bad4)
+        self.assertTrue(any("b1_ift_frame_sanity_fail" in v for v in v4), v4)
+        self.assertTrue(any("b1_ift_vs_b1_agreement_fail" in v for v in v4), v4)
+
+        # Failure 5: B4 vs B0_prereq_aligned_mat non-zero drift
+        r_bad5 = _passing_result(include_aligned_mat=True)
+        r_bad5["b4_vs_b0_prereq_aligned_mat"]["groups"]["mc_4st_muons"]["n_lost"] = 1  # type: ignore[index]
+        r_bad5["b4_vs_b0_prereq_aligned_mat"]["groups"]["mc_4st_muons"]["zero_drift_pass"] = False  # type: ignore[index]
+        self.assertTrue(any("aligned_mat_zero_drift_fail:mc_4st_muons" in v for v in sumv3.evaluate_cross_suite_strict(r_bad5)))
+
+        # CLI fail-closed test: main(--strict) exits 1 when evaluate_cross_suite_strict reports violations!
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="test_mr523_sumcli_") as td:
+            td_p = Path(td)
+            for sname in ("core", "mrd", "b1ift"):
+                rp = td_p / sname / "report"
+                rp.mkdir(parents=True)
+                (rp / "phase_f_summary.json").write_text(json.dumps({
+                    "suite": sname, "arms": {}, "strict_gates": {"passed": False, "n_violations": 1}
+                }))
+            with (
+                mock.patch.object(sumv3, "_scan_arm_shards", side_effect=lambda rdir, arm: (
+                    [{"meta": {"shard_tag": f"s{i}", "mode": "mc_3st", "group": "P1"}, "npz_path": td_p / "x.npz"}
+                     for i in range(31 if rdir == td_p / "core" else (12 if rdir == td_p / "mrd" else 7))],
+                    [],
+                    [],
+                )),
+                mock.patch.object(sumv3, "_canonical_file_registry", return_value={}),
+                mock.patch.object(sumv3, "_audit_r1_and_r8_and_r2", return_value=({}, {"all_100pct_verified": False, "total_mismatched": 1, "total_unverified": 0}, {})),
+                mock.patch.object(sumv3, "_build_mrd_12shard_decomposition", return_value=({"all_12_shards_zero_drift_pass": True, "all_groups_zero_drift_pass": True, "full_npz_field_closure": {"all_exact_zero": True}}, {})),
+                mock.patch.object(sumv3, "_build_r9_and_r10", return_value=({}, {}, {}, {"all_frame_sanity_pass": False, "frame_failures": ["swapped"], "all_b1_common_agree_1e12": False})),
+            ):
+                out_j = td_p / "cross.json"
+                rc_strict = sumv3.main([
+                    "--core-run-dir", str(td_p / "core"),
+                    "--mrd-run-dir", str(td_p / "mrd"),
+                    "--b1ift-run-dir", str(td_p / "b1ift"),
+                    "--out-json", str(out_j),
+                    "--plots-dir", str(td_p / "plots"),
+                    "--no-plots",
+                    "--strict",
+                ])
+                self.assertEqual(rc_strict, 1, "summarize_phase_f_v3 --strict must exit 1 on gate failures")
+                d_out = json.loads(out_j.read_text())
+                self.assertFalse(d_out["cross_suite_strict_gates"]["passed"])
+                self.assertGreater(d_out["cross_suite_strict_gates"]["n_violations"], 0)
+
+                # With --no-strict it still writes violations to JSON and returns 0
+                rc_nostrict = sumv3.main([
+                    "--core-run-dir", str(td_p / "core"),
+                    "--mrd-run-dir", str(td_p / "mrd"),
+                    "--b1ift-run-dir", str(td_p / "b1ift"),
+                    "--out-json", str(out_j),
+                    "--plots-dir", str(td_p / "plots"),
+                    "--no-plots",
+                    "--no-strict",
+                ])
+                self.assertEqual(rc_nostrict, 0)
+
+    # ------------------------------------------------------------------
+    # 26. Round-3 review fixes (#493):
+    #     #1 stale unrotated B1_ift provenance rejection,
+    #     #2 rd_4st dy0/dz0 + charge/extrap coverage enforcement,
+    #     #3 check_pairwise_csv_strict fail-closed on blank bounded-R4 cells,
+    #     #4 missing phase_f_v4_aligned_mat suite summary fail-closed,
+    #     #5 run_phase_f_reco patch order & worker_phase_f.sh DoOverflowFilter regex
+    # ------------------------------------------------------------------
+    def test_r3_1_stale_unrotated_b1ift_shard_rejected_by_provenance(self) -> None:
+        from unittest import mock
+        import prepare_phase_f as prep
+
+        b1ift_sha = cfg.ARM_SPECS["B1_ift"]["expected_git_sha"]
+        exp_prov = {
+            "git_sha": b1ift_sha,
+            "arm": "B1_ift",
+            "shard_tag": "p1_4st_100047_s0",
+            "input_file": "/eos/experiment/faser/data0/sim/mc24/particle_gun/100047/rdo/s0013/FaserMC-MC24_PG_mumi_fasernu_5mrad_flukaE-100047-00000-00049-s0013-RDO.root",
+            "skip": 0,
+            "nevents": 500,
+            "mode": "mc_4st",
+            "rotated": True,
+            "mrd_enabled": False,
+            "mrd_switches": {},
+            "ablation_switches": {},
+            "material_map": "",
+            "b1_compat_ntup": True,
+        }
+        # Stale unrotated B1_ift summary (ntup_readout_mode=None, ntup_readout_acts_rotation=None) -> REJECTED!
+        stale_summary = {
+            "status": "ok",
+            "git_sha": b1ift_sha,
+            "arm": "B1_ift",
+            "shard_tag": "p1_4st_100047_s0",
+            "input_file": exp_prov["input_file"],
+            "skip": 0,
+            "nevents_requested": 500,
+            "mode": "mc_4st",
+            "rotated": True,
+            "mrd_enabled": False,
+            "mrd_switches": {},
+            "ablation_switches": {},
+            "material_map": "",
+        }
+        ok_stale, reasons_stale = prep._shard_provenance_matches(stale_summary, exp_prov)
+        self.assertFalse(ok_stale)
+        self.assertTrue(any("ntup_readout_mode" in r for r in reasons_stale), reasons_stale)
+        self.assertTrue(any("ntup_readout_acts_rotation" in r for r in reasons_stale), reasons_stale)
+
+        # Wrong readout mode or acts_rotation=False -> REJECTED!
+        ok_native, _ = prep._shard_provenance_matches(
+            dict(stale_summary, ntup_readout_mode="native", ntup_readout_acts_rotation=True),
+            exp_prov,
+        )
+        self.assertFalse(ok_native)
+        ok_unrot, _ = prep._shard_provenance_matches(
+            dict(stale_summary, ntup_readout_mode="inject_b1_rot", ntup_readout_acts_rotation=False),
+            exp_prov,
+        )
+        self.assertFalse(ok_unrot)
+
+        # Regenerated rotated B1_ift summary -> ACCEPTED!
+        ok_good, reasons_good = prep._shard_provenance_matches(
+            dict(stale_summary, ntup_readout_mode="inject_b1_rot", ntup_readout_acts_rotation=True),
+            exp_prov,
+        )
+        self.assertTrue(ok_good, reasons_good)
+
+        # Non-b1_compat_ntup arm -> backward-compatible without ntup_readout_* keys!
+        ok_non_b1, reasons_non_b1 = prep._shard_provenance_matches(
+            stale_summary,
+            dict(exp_prov, b1_compat_ntup=False),
+        )
+        self.assertTrue(ok_non_b1, reasons_non_b1)
+
+        # Overlay mode on b1_compat_ntup arm -> does not require inject_b1_rot
+        ok_ov, reasons_ov = prep._shard_provenance_matches(
+            dict(stale_summary, mode="overlay"),
+            dict(exp_prov, mode="overlay"),
+        )
+        self.assertTrue(ok_ov, reasons_ov)
+
+        # Verify against real frozen broken EOS shard summary if accessible
+        frozen_broken = Path(
+            "/eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/validation_runs/"
+            "phase_f_v3_b1ift/shards/B1_ift/p1_4st_100047_s0/summary.json"
+        )
+        if frozen_broken.is_file():
+            fb_summary = json.loads(frozen_broken.read_text())
+            ok_fb, reasons_fb = prep._shard_provenance_matches(fb_summary, exp_prov)
+            self.assertFalse(ok_fb, "Frozen broken B1_ift shard must be rejected by _shard_provenance_matches")
+            self.assertTrue(any("ntup_readout_mode" in r for r in reasons_fb), reasons_fb)
+
+        # Verify prepare_phase_f.py --only-missing requeues stale B1_ift shard
+        with tempfile.TemporaryDirectory(prefix="test_mr523_b1ift_prov_") as td:
+            td_p = Path(td)
+            inst_dir = td_p / "b1ift_inst"
+            inst_dir.mkdir(parents=True)
+            setup_sh = inst_dir / "setup.sh"
+            setup_sh.write_text("# fake\n")
+            (inst_dir / "build_manifest.json").write_text(
+                json.dumps({"git_sha": b1ift_sha, "status": "ok", "verify_rc": 0, "ctest_rc": 0})
+            )
+            s_dir = td_p / "runs" / "b1ift_chk" / "shards" / "B1_ift" / "p1_4st_100047_s0"
+            s_dir.mkdir(parents=True)
+            (s_dir / "shard.npz").write_bytes(b"NPZ")
+            (s_dir / "log_summary.json").write_text(
+                json.dumps({"any_log_missing": False, "any_log_empty": False, "any_terminal_failed": False})
+            )
+            (s_dir / "summary.json").write_text(json.dumps(stale_summary))
+            with (
+                mock.patch.object(prep, "VAL_RUNS_ROOT", td_p / "runs"),
+                mock.patch.object(prep, "AFS_SUBMIT_ROOT", td_p / "condor"),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "prepare_phase_f.py", "--run-id", "b1ift_chk", "--suite", "v3_b1ift",
+                        "--arm-setup", f"B1_ift={setup_sh}", "--only-missing", "--dry-run",
+                    ],
+                ),
+            ):
+                self.assertEqual(prep.main(), 0)
+            m_out = json.loads((td_p / "runs" / "b1ift_chk" / "manifest.json").read_text())
+            self.assertEqual(m_out["skipped_ok"], 0)
+            self.assertEqual(m_out["stale_requeued"], 1)
+
+        # Verify worker_phase_f.sh passes b1_compat_ntup into exp_prov & uses tightened DoOverflowFilter regex
+        w_src = (SCRIPTS_DIR / "worker_phase_f.sh").read_text()
+        self.assertIn('"b1_compat_ntup": bool(t.get("b1_compat_ntup", False))', w_src)
+        self.assertIn('grep -qE "DoOverflowFilter[[:space:]]*=" "$_ntup_bin"', w_src)
+
+    def test_r3_2_rd_4st_dy0_dz0_and_coverage_enforced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mr523_rd_xyz_") as td:
+            td_p = Path(td)
+            n = 10
+
+            def _make_rd_npz(
+                path: Path,
+                *,
+                p_scale: float = 1.0,
+                dy0_shift: float = 0.0,
+                dz0_shift: float = 0.0,
+                omit_charge: bool = False,
+                omit_extrap: bool = False,
+            ) -> None:
+                data: dict[str, np.ndarray] = {}
+                for pref in ("fwd_", "merge_"):
+                    data[f"{pref}evt_run_number"] = np.full(n, 15849, dtype=np.int64)
+                    data[f"{pref}evt_event_id"] = np.arange(1, n + 1, dtype=np.int64)
+                    data[f"{pref}evt_event_time"] = np.arange(1000, 1000 + n, dtype=np.int64)
+                    data[f"{pref}evt_event_time_ns"] = np.zeros(n, dtype=np.int64)
+                    data[f"{pref}evt_bcid"] = np.arange(10, 10 + n, dtype=np.int64)
+                    data[f"{pref}evt_n_long"] = np.ones(n, dtype=np.int32)
+                    data[f"{pref}trk_run_number"] = np.full(n, 15849, dtype=np.int64)
+                    data[f"{pref}trk_event_id"] = np.arange(1, n + 1, dtype=np.int64)
+                    data[f"{pref}trk_event_time"] = np.arange(1000, 1000 + n, dtype=np.int64)
+                    data[f"{pref}trk_event_time_ns"] = np.zeros(n, dtype=np.int64)
+                    data[f"{pref}trk_bcid"] = np.arange(10, 10 + n, dtype=np.int64)
+                    data[f"{pref}trk_cand_idx"] = np.zeros(n, dtype=np.int32)
+                    data[f"{pref}trk_p0"] = np.full(n, 150000.0 * p_scale, dtype=np.float64)
+                    data[f"{pref}trk_x0"] = np.linspace(-10.0, 10.0, n, dtype=np.float64)
+                    data[f"{pref}trk_y0"] = np.linspace(-5.0, 5.0, n, dtype=np.float64) + dy0_shift
+                    data[f"{pref}trk_z0"] = np.full(n, -1890.0 + dz0_shift, dtype=np.float64)
+                    if not omit_charge:
+                        data[f"{pref}trk_charge"] = np.full(n, -1.0, dtype=np.float64)
+                    if not omit_extrap:
+                        data[f"{pref}trk_X_atVetoNu"] = np.full(n, 5.0, dtype=np.float64)
+                        data[f"{pref}trk_Y_atVetoNu"] = np.full(n, -2.0, dtype=np.float64)
+                np.savez_compressed(path, **data)
+
+            ref_p = td_p / "ref.npz"
+            ok_p = td_p / "ok.npz"
+            y250_p = td_p / "y250.npz"
+            z250_p = td_p / "z250.npz"
+            noq_p = td_p / "noq.npz"
+            noex_p = td_p / "noex.npz"
+            _make_rd_npz(ref_p)
+            _make_rd_npz(ok_p, p_scale=1.0 + 1e-5)  # inside bounded R4 gate, forces zero_drift_pass=False
+            _make_rd_npz(y250_p, p_scale=1.0 + 1e-5, dy0_shift=250.0)
+            _make_rd_npz(z250_p, p_scale=1.0 + 1e-5, dz0_shift=250.0)
+            _make_rd_npz(noq_p, p_scale=1.0 + 1e-5, omit_charge=True)
+            _make_rd_npz(noex_p, p_scale=1.0 + 1e-5, omit_extrap=True)
+
+            def _rec(p: Path) -> list[dict[str, object]]:
+                return [{"meta": {"shard_tag": "p5_data_015849_4st"}, "npz_path": p}]
+
+            def _wrap_rd(cmp_rd: dict[str, object]) -> dict[str, object]:
+                arm_stub = {
+                    "n_shards_ok": 1,
+                    "n_failed_or_incomplete_shards": 0,
+                    "n_missing_log_summary": 0,
+                    "n_missing_logs": 0,
+                    "n_empty_logs": 0,
+                    "n_terminal_failures": 0,
+                    "n_refit_closure_failures": 0,
+                    "n_refit_closure_missing": 0,
+                    "total_branch_length_mismatches": 0,
+                }
+                return {
+                    "arms": {"B0_prereq": arm_stub, "B4": arm_stub},
+                    "pairwise_comparisons": {
+                        "B4_vs_B0_prereq": {
+                            "description": "Zero-Drift Gate",
+                            "real_data_fasernu04": cmp_rd,
+                        }
+                    },
+                }
+
+            cmp_ok = agg.compare_real_data_arms(_rec(ok_p), _rec(ref_p))
+            self.assertFalse(cmp_ok["zero_drift_pass"])
+            self.assertEqual(cmp_ok["n_common_tracks"], n)
+            self.assertEqual(cmp_ok["charge_checked_count"], n)
+            self.assertEqual(cmp_ok["extrap_mask_checked"], 2 * n)
+            self.assertEqual(agg.evaluate_strict_gates(_wrap_rd(cmp_ok)), [])
+
+            # +250 mm shift in y0 (with dx0==0) -> MUST FAIL!
+            cmp_y = agg.compare_real_data_arms(_rec(y250_p), _rec(ref_p))
+            self.assertAlmostEqual(cmp_y["max_abs_dx0_mm"], 0.0, places=6)
+            self.assertAlmostEqual(cmp_y["max_abs_dy0_mm"], 250.0, places=6)
+            self.assertAlmostEqual(cmp_y["max_abs_dpos_mm"], 250.0, places=6)
+            v_y = agg.evaluate_strict_gates(_wrap_rd(cmp_y))
+            self.assertTrue(any("max_dy0=" in v and "max_dpos=" in v for v in v_y), v_y)
+
+            # +250 mm shift in z0 (with dx0==0) -> MUST FAIL!
+            cmp_z = agg.compare_real_data_arms(_rec(z250_p), _rec(ref_p))
+            self.assertAlmostEqual(cmp_z["max_abs_dx0_mm"], 0.0, places=6)
+            self.assertAlmostEqual(cmp_z["max_abs_dz0_mm"], 250.0, places=6)
+            v_z = agg.evaluate_strict_gates(_wrap_rd(cmp_z))
+            self.assertTrue(any("max_dz0=" in v and "max_dpos=" in v for v in v_z), v_z)
+
+            # Missing charge coverage (charge_checked_count == 0 with n_common_tracks > 0) -> MUST FAIL!
+            cmp_noq = agg.compare_real_data_arms(_rec(noq_p), _rec(ref_p))
+            self.assertEqual(cmp_noq["charge_checked_count"], 0)
+            v_noq = agg.evaluate_strict_gates(_wrap_rd(cmp_noq))
+            self.assertTrue(any("q_checked=0<=0" in v for v in v_noq), v_noq)
+
+            # Missing extrap coverage (extrap_mask_checked == 0 with n_common_tracks > 0) -> MUST FAIL!
+            cmp_noex = agg.compare_real_data_arms(_rec(noex_p), _rec(ref_p))
+            self.assertEqual(cmp_noex["extrap_mask_checked"], 0)
+            v_noex = agg.evaluate_strict_gates(_wrap_rd(cmp_noex))
+            self.assertTrue(any("ex_checked=0<=0" in v for v in v_noex), v_noex)
+
+    def test_r3_3_check_pairwise_csv_strict_fails_closed_on_blank_bounded_r4_cells(self) -> None:
+        import csv
+
+        cols = [
+            "pair", "group", "n_common_matched", "n_gained", "n_lost", "net_delta",
+            "common_median_abs_rel_dp", "common_max_abs_rel_dp", "common_p95_abs_rel_dp",
+            "n_rel_dp_gt_1pct", "n_rel_dp_gt_10pct",
+            "common_max_abs_dx_mm", "n_charge_flips", "n_extrap_mask_diffs", "max_abs_extrap_mm",
+            "poca_common_valid", "poca_gained", "poca_lost", "poca_drifted",
+            "qmis_ge1TeV_mcnemar_p", "zero_drift_pass",
+        ]
+        mc_row = {
+            "pair": "B4_vs_B0_prereq",
+            "group": "mc_4st_muons",
+            "n_common_matched": "3108",
+            "n_gained": "0",
+            "n_lost": "1",
+            "net_delta": "-1",
+            "common_median_abs_rel_dp": "9.5e-8",
+            "common_max_abs_rel_dp": "0.65",
+            "common_p95_abs_rel_dp": "2.5e-5",
+            "n_rel_dp_gt_1pct": "10",
+            "n_rel_dp_gt_10pct": "4",
+            "common_max_abs_dx_mm": "0.15",
+            "n_charge_flips": "0",
+            "n_extrap_mask_diffs": "0",
+            "max_abs_extrap_mm": "0.2",
+            "poca_common_valid": "10",
+            "poca_gained": "0",
+            "poca_lost": "0",
+            "poca_drifted": "2",
+            "qmis_ge1TeV_mcnemar_p": "1.0",
+            "zero_drift_pass": "False",
+        }
+        rd_row = {
+            "pair": "B4_vs_B0_prereq",
+            "group": "real_data_fasernu04",
+            "n_common_matched": "69",
+            "n_gained": "",
+            "n_lost": "",
+            "net_delta": "",
+            "common_median_abs_rel_dp": "2.7e-7",
+            "common_max_abs_rel_dp": "0.0216",
+            "common_p95_abs_rel_dp": "1.0e-5",
+            "n_rel_dp_gt_1pct": "",
+            "n_rel_dp_gt_10pct": "",
+            "common_max_abs_dx_mm": "0.0211",
+            "n_charge_flips": "0",
+            "n_extrap_mask_diffs": "0",
+            "max_abs_extrap_mm": "",
+            "poca_common_valid": "",
+            "poca_gained": "",
+            "poca_lost": "",
+            "poca_drifted": "",
+            "qmis_ge1TeV_mcnemar_p": "",
+            "zero_drift_pass": "False",
+        }
+
+        with tempfile.TemporaryDirectory(prefix="test_mr523_csv_blank_") as td:
+            td_p = Path(td)
+
+            def _write_and_check(rows: list[dict[str, str]]) -> list[str]:
+                cp = td_p / "pairwise_comparisons.csv"
+                with cp.open("w", newline="") as f:
+                    w = csv.DictWriter(f, fieldnames=cols)
+                    w.writeheader()
+                    w.writerows(rows)
+                return agg.check_pairwise_csv_strict(cp)
+
+            # Complete valid bounded-R4 MC & RD rows -> PASS!
+            self.assertEqual(_write_and_check([mc_row, rd_row]), [])
+
+            # Blanking ANY required bounded-R4 cell on MC 4-st -> MUST FAIL CLOSED!
+            for blank_col in (
+                "n_extrap_mask_diffs",
+                "n_rel_dp_gt_10pct",
+                "poca_lost",
+                "poca_gained",
+                "poca_drifted",
+                "n_charge_flips",
+            ):
+                bad_mc = dict(mc_row, **{blank_col: ""})
+                v = _write_and_check([bad_mc])
+                self.assertEqual(len(v), 1, f"Blank {blank_col} on mc_4st must fail closed, got {v}")
+                self.assertIn("csv_zero_drift_fail:B4_vs_B0_prereq:mc_4st_muons", v[0])
+
+            # Blanking n_charge_flips or n_extrap_mask_diffs on rd_4st -> MUST FAIL CLOSED!
+            for blank_col in ("n_charge_flips", "n_extrap_mask_diffs"):
+                bad_rd = dict(rd_row, **{blank_col: ""})
+                v = _write_and_check([bad_rd])
+                self.assertEqual(len(v), 1, f"Blank {blank_col} on rd_4st must fail closed, got {v}")
+                self.assertIn("csv_zero_drift_fail:B4_vs_B0_prereq:real_data_fasernu04", v[0])
+
+    def test_r3_4_missing_aligned_mat_suite_summary_fails_closed(self) -> None:
+        import summarize_phase_f_v3 as sumv3
+
+        rd_ok = {
+            "zero_drift_pass": True,
+            "n_events_only_test": 0,
+            "n_events_only_ref": 0,
+            "max_abs_rel_dp": 0.0,
+            "max_abs_dpos_mm": 0.0,
+            "max_abs_dx0_mm": 0.0,
+            "n_charge_flips": 0,
+            "n_extrap_mask_diffs": 0,
+        }
+        mc_ok = {
+            "zero_drift_pass": True,
+            "n_common_matched": 3108,
+            "n_gained": 0,
+            "n_lost": 0,
+            "n_charge_flips": 0,
+            "common_max_abs_rel_dp": 0.0,
+            "max_abs_dx0_mm": 0.0,
+            "n_extrap_mask_diffs": 0,
+            "poca": {"n_gained": 0, "n_lost": 0, "n_drifted": 0},
+        }
+        suite_ok = {"strict_gates": {"passed": True, "n_violations": 0}}
+        res = {
+            "suite_gate_status": {
+                "phase_f_v3_core": dict(suite_ok),
+                "phase_f_v3_mrd": dict(suite_ok),
+                "phase_f_v3_b1ift": dict(suite_ok),
+                # Intentionally OMIT "phase_f_v4_aligned_mat"!
+            },
+            "r8_provenance": {
+                "total_shards": 310,
+                "total_matched": 310,
+                "total_mismatched": 0,
+                "total_unverified": 0,
+                "all_100pct_verified": True,
+            },
+            "b8_def_vs_b7_zero_drift": {
+                "all_12_shards_zero_drift_pass": True,
+                "all_groups_zero_drift_pass": True,
+                "full_npz_field_closure": {"all_exact_zero": True, "n_diff_elements": 0, "rmax_diffs": {}},
+            },
+            "b1_ift_frame_and_b1_agreement": {
+                "all_frame_sanity_pass": True,
+                "frame_failures": [],
+                "all_b1_common_agree_1e12": True,
+                "b1_ift_vs_b1_common_agreement": {},
+            },
+            "b4_vs_b0_prereq_aligned_mat": {
+                "all_strict_zero_drift_pass": True,
+                "groups": {
+                    "mc_4st_muons": dict(mc_ok),
+                    "mc_4st_muons_bwd": dict(mc_ok),
+                    "mc_4st_muons_merge": dict(mc_ok),
+                    "real_data_fasernu04": {**rd_ok, "merge": dict(rd_ok)},
+                },
+            },
+        }
+        viols = sumv3.evaluate_cross_suite_strict(res)
+        self.assertIn("missing_suite_summary:phase_f_v4_aligned_mat", viols)
+
+    def test_r3_5_run_phase_f_reco_patches_acts_geo_before_ckf2_import(self) -> None:
+        import run_phase_f_reco as wrap_reco
+
+        src = (SCRIPTS_DIR / "run_phase_f_reco.py").read_text()
+        idx_mat = src.index("if mat_str:\n        if acts_geo_module is None:")
+        idx_ckf = src.index("if need_ckf_wrap:\n        if ckf2_module is None:")
+        self.assertLess(
+            idx_mat,
+            idx_ckf,
+            "ActsGeometryConfig.ActsTrackingGeometrySvcCfg must be patched before importing CKF2Config",
+        )
+        self.assertTrue(callable(wrap_reco.run_wrapped_reco))
 
 
 if __name__ == "__main__":

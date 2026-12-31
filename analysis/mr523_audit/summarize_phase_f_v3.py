@@ -29,6 +29,7 @@ produces:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -53,6 +54,7 @@ from phase_f_config import (  # noqa: E402
     PHASE_F_V3_B1IFT_ARMS,
     PHASE_F_V3_CORE_ARMS,
     PHASE_F_V3_MRD_ARMS,
+    PHASE_F_V4_ALIGNED_MAT_ARMS,
     VAL_RUNS_ROOT,
     atomic_write_json,
 )
@@ -60,6 +62,7 @@ from aggregate_and_plot import (  # noqa: E402
     _canonical_file_registry,
     _classify_roundtrip_category,
     _compare_rd_prefix,
+    _compute_npz_frame_sanity,
     _concat_mc_group,
     _dedup_matched_indices,
     _scan_arm_shards,
@@ -257,6 +260,9 @@ def _audit_r1_and_r8_and_r2(
     """Compute exact R1 branch-mismatch & low-hit ledger, R8 SHA provenance, and R2 cov/roundtrip."""
     r1_arms: dict[str, Any] = {}
     r8_arms: dict[str, Any] = {}
+    arms_order = [a for a in ALL_13_ARMS if a in all_arm_recs] + [
+        a for a in all_arm_recs if a not in ALL_13_ARMS
+    ]
 
     r2_total_shards = 0
     r2_not_in_ntuple_shards = 0
@@ -271,7 +277,7 @@ def _audit_r1_and_r8_and_r2(
     tot_sha_mismatch = 0
     tot_sha_unverified = 0
 
-    for arm in ALL_13_ARMS:
+    for arm in arms_order:
         recs = all_arm_recs.get(arm, [])
         spec = ARM_SPECS[arm]
         exp_sha = spec.get("expected_git_sha")
@@ -486,8 +492,8 @@ def _audit_r1_and_r8_and_r2(
             )
         return out
 
-    pre_fix_arms = [a for a in ALL_13_ARMS if not ARM_SPECS[a].get("branch_sync_supported", False)]
-    r1_fixed_arms = [a for a in ALL_13_ARMS if ARM_SPECS[a].get("branch_sync_supported", False)]
+    pre_fix_arms = [a for a in arms_order if not ARM_SPECS[a].get("branch_sync_supported", False)]
+    r1_fixed_arms = [a for a in arms_order if ARM_SPECS[a].get("branch_sync_supported", False)]
 
     r1_ledger = {
         "pre_fix_arms": pre_fix_arms,
@@ -523,6 +529,143 @@ def _audit_r1_and_r8_and_r2(
     }
 
     return r1_ledger, r8_provenance, r2_status
+
+
+def _compare_npz_fields_for_pair(
+    arm_shard_rec: dict[str, dict[str, dict[str, Any]]],
+    test_arm: str,
+    ref_arm: str,
+    allowed_entries_by_tag: dict[str, dict[str, np.ndarray]],
+) -> dict[str, Any]:
+    """Compare EVERY exported NPZ array element-by-element across all 12 aligned shards
+    (tracking exact array/element counts and per-field diffs including `rmax` for P2-1)."""
+    n_arrays = 0
+    n_elements = 0
+    n_diff_elements = 0
+    field_diffs: dict[str, dict[str, Any]] = {}
+    shape_mismatches: list[str] = []
+
+    for mtag in MRD_TO_CORE_SHARD_MAP:
+        rec_t = arm_shard_rec[test_arm][mtag]
+        rec_r = arm_shard_rec[ref_arm][mtag]
+        is_ov = mtag.startswith("p4_ov_")
+        with np.load(rec_t["npz_path"]) as zt, np.load(rec_r["npz_path"]) as zr:
+            common_keys = sorted(set(zt.files) & set(zr.files))
+            if is_ov:
+                for k in common_keys:
+                    at = zt[k]
+                    ar = zr[k]
+                    n_arrays += 1
+                    if at.shape != ar.shape:
+                        shape_mismatches.append(f"{mtag}:{k}({at.shape}!={ar.shape})")
+                        continue
+                    n_elements += int(at.size)
+                    if at.size == 0:
+                        continue
+                    if np.issubdtype(at.dtype, np.floating) or np.issubdtype(ar.dtype, np.floating):
+                        fa = at.astype(np.float64)
+                        fb = ar.astype(np.float64)
+                        eq = (fa == fb) | (np.isnan(fa) & np.isnan(fb))
+                        nd = int(np.sum(~eq))
+                        if nd > 0:
+                            n_diff_elements += nd
+                            fin = np.isfinite(fa) & np.isfinite(fb) & (~eq)
+                            mabs = float(np.max(np.abs(fa[fin] - fb[fin]))) if np.any(fin) else math.nan
+                            fd = field_diffs.setdefault(k, {"n_diff": 0, "max_abs_diff": 0.0, "shards": []})
+                            fd["n_diff"] += nd
+                            if math.isfinite(mabs):
+                                fd["max_abs_diff"] = max(float(fd["max_abs_diff"]), mabs)
+                            if mtag not in fd["shards"]:
+                                fd["shards"].append(mtag)
+                    else:
+                        nd = int(np.sum(at != ar))
+                        if nd > 0:
+                            n_diff_elements += nd
+                            fd = field_diffs.setdefault(k, {"n_diff": 0, "max_abs_diff": 0.0, "shards": []})
+                            fd["n_diff"] += nd
+                            fd["max_abs_diff"] = max(
+                                float(fd["max_abs_diff"]),
+                                float(np.max(np.abs(at.astype(np.int64) - ar.astype(np.int64)))),
+                            )
+                            if mtag not in fd["shards"]:
+                                fd["shards"].append(mtag)
+            else:
+                for pref, allowed_e in allowed_entries_by_tag[mtag].items():
+                    ev_t = zt[f"{pref}evt_source_entry"].astype(np.int64)
+                    ev_r = zr[f"{pref}evt_source_entry"].astype(np.int64)
+                    tr_t = zt[f"{pref}trk_source_entry"].astype(np.int64)
+                    tr_r = zr[f"{pref}trk_source_entry"].astype(np.int64)
+                    th_t = zt[f"{pref}truth_source_entry"].astype(np.int64) if f"{pref}truth_source_entry" in zt else np.empty(0, dtype=np.int64)
+                    th_r = zr[f"{pref}truth_source_entry"].astype(np.int64) if f"{pref}truth_source_entry" in zr else np.empty(0, dtype=np.int64)
+                    em_t = np.isin(ev_t, allowed_e)
+                    em_r = np.isin(ev_r, allowed_e)
+                    tm_t = np.isin(tr_t, allowed_e)
+                    tm_r = np.isin(tr_r, allowed_e)
+                    hm_t = np.isin(th_t, allowed_e)
+                    hm_r = np.isin(th_r, allowed_e)
+
+                    for k in common_keys:
+                        if not k.startswith(pref):
+                            continue
+                        sub = k[len(pref):]
+                        if sub.startswith("evt_"):
+                            at, ar = zt[k][em_t], zr[k][em_r]
+                        elif sub.startswith("trk_"):
+                            at, ar = zt[k][tm_t], zr[k][tm_r]
+                        elif sub.startswith("truth_"):
+                            at, ar = zt[k][hm_t], zr[k][hm_r]
+                        else:
+                            continue
+                        n_arrays += 1
+                        if at.shape != ar.shape:
+                            shape_mismatches.append(f"{mtag}:{k}({at.shape}!={ar.shape})")
+                            continue
+                        n_elements += int(at.size)
+                        if at.size == 0:
+                            continue
+                        if np.issubdtype(at.dtype, np.floating) or np.issubdtype(ar.dtype, np.floating):
+                            fa = at.astype(np.float64)
+                            fb = ar.astype(np.float64)
+                            eq = (fa == fb) | (np.isnan(fa) & np.isnan(fb))
+                            nd = int(np.sum(~eq))
+                            if nd > 0:
+                                n_diff_elements += nd
+                                fin = np.isfinite(fa) & np.isfinite(fb) & (~eq)
+                                mabs = float(np.max(np.abs(fa[fin] - fb[fin]))) if np.any(fin) else math.nan
+                                fd = field_diffs.setdefault(k, {"n_diff": 0, "max_abs_diff": 0.0, "shards": []})
+                                fd["n_diff"] += nd
+                                if math.isfinite(mabs):
+                                    fd["max_abs_diff"] = max(float(fd["max_abs_diff"]), mabs)
+                                if mtag not in fd["shards"]:
+                                    fd["shards"].append(mtag)
+                        else:
+                            nd = int(np.sum(at != ar))
+                            if nd > 0:
+                                n_diff_elements += nd
+                                fd = field_diffs.setdefault(k, {"n_diff": 0, "max_abs_diff": 0.0, "shards": []})
+                                fd["n_diff"] += nd
+                                fd["max_abs_diff"] = max(
+                                    float(fd["max_abs_diff"]),
+                                    float(np.max(np.abs(at.astype(np.int64) - ar.astype(np.int64)))),
+                                )
+                                if mtag not in fd["shards"]:
+                                    fd["shards"].append(mtag)
+
+    rmax_summary = {
+        k: v for k, v in field_diffs.items() if k.endswith("_trk_rmax")
+    }
+    return {
+        "test_arm": test_arm,
+        "ref_arm": ref_arm,
+        "n_arrays_compared": n_arrays,
+        "n_elements_compared": n_elements,
+        "n_diff_elements": n_diff_elements,
+        "n_shape_mismatches": len(shape_mismatches),
+        "shape_mismatches": shape_mismatches[:20],
+        "all_exact_zero": (n_arrays > 0 and n_diff_elements == 0 and len(shape_mismatches) == 0),
+        "rmax_diffs": rmax_summary,
+        "diff_fields": field_diffs,
+    }
 
 
 def _build_mrd_12shard_decomposition(
@@ -692,12 +835,23 @@ def _build_mrd_12shard_decomposition(
                 "wall_s_per_evt_B7": (w_b7 / ne_b7_full) if ne_b7_full else math.nan,
             })
 
+    b8def_vs_b7_npz = _compare_npz_fields_for_pair(
+        arm_shard_rec, "B8_def", "B7", allowed_entries_by_tag
+    )
+    b8smooth_vs_b8def_npz = _compare_npz_fields_for_pair(
+        arm_shard_rec, "B8_smooth", "B8_def", allowed_entries_by_tag
+    )
+    b8_vs_b8tancov_npz = _compare_npz_fields_for_pair(
+        arm_shard_rec, "B8", "B8_tancov", allowed_entries_by_tag
+    )
+
     b8def_vs_b7 = {
         "n_shards": len(per_shard_rows),
         "all_12_shards_zero_drift_pass": all(r["zero_drift_pass"] for r in per_shard_rows),
         "all_groups_zero_drift_pass": all(
             v["comparison"]["zero_drift_pass"] for v in b8def_vs_b7_groups.values()
         ),
+        "full_npz_field_closure": b8def_vs_b7_npz,
         "timing": {
             "B8_def": _timing_summary([arm_shard_rec["B8_def"][t] for t in MRD_TO_CORE_SHARD_MAP]),
             "B7_full_core_shards": _timing_summary([arm_shard_rec["B7"][t] for t in MRD_TO_CORE_SHARD_MAP]),
@@ -745,6 +899,11 @@ def _build_mrd_12shard_decomposition(
         "shard_tags": list(MRD_TO_CORE_SHARD_MAP.keys()),
         "by_arm": decomp_arms,
         "pairwise": decomp_pairs,
+        "full_npz_field_diffs": {
+            "B8_def_vs_B7": b8def_vs_b7_npz,
+            "B8_smooth_vs_B8_def": b8smooth_vs_b8def_npz,
+            "B8_vs_B8_tancov": b8_vs_b8tancov_npz,
+        },
     }
     return b8def_vs_b7, mrd_decomp
 
@@ -989,7 +1148,313 @@ def _build_r9_and_r10(
             "B5_vs_B4": _compare_pair_full("B5", "B4", include_datasets=False),
         },
     }
-    return r9, r10
+    b4_4st_detail = _compute_b4_vs_b0prereq_4st_detail(group_arrays)
+    b1_ift_audit = _audit_b1_ift_frame_and_b1_agreement(b1ift_recs, group_arrays)
+
+    return r9, r10, b4_4st_detail, b1_ift_audit
+
+
+def _compute_b4_vs_b0prereq_4st_detail(
+    group_arrays: dict[str, dict[str, dict[str, np.ndarray]]],
+) -> dict[str, Any]:
+    """Compute full 4-station direction tail stats (`>1%`, `>10%`, charge improved/degraded,
+    and exact `st0 == 0` counts across `fwd`/`bwd`/`merge` for independent review §2)."""
+    out: dict[str, Any] = {}
+    if "B4" not in group_arrays or "B0_prereq" not in group_arrays:
+        return out
+    for dname, gk in (
+        ("fwd", "mc_4st_muons"),
+        ("bwd", "mc_4st_muons_bwd"),
+        ("merge", "mc_4st_muons_merge"),
+    ):
+        at = group_arrays["B4"].get(gk)
+        ar = group_arrays["B0_prereq"].get(gk)
+        if not at or not ar:
+            continue
+        cmp_d = compare_event_by_event(at, ar)
+        kt, it = _dedup_matched_indices(at)
+        kr, ir = _dedup_matched_indices(ar)
+        common, ct, cr = np.intersect1d(kt, kr, assume_unique=True, return_indices=True)
+        ti = it[ct]
+        ri = ir[cr]
+        st0_r = ar["trk_st0"][ri]
+        st0_t = at["trk_st0"][ti]
+        m_st0_zero = (st0_r == 0) & (st0_t == 0)
+        p_t = at["trk_p0"][ti]
+        p_r = ar["trk_p0"][ri]
+        dp_st0 = (
+            np.abs(p_t[m_st0_zero] - p_r[m_st0_zero]) / np.maximum(np.abs(p_r[m_st0_zero]), 1e-9)
+            if np.any(m_st0_zero)
+            else np.empty(0, dtype=np.float64)
+        )
+        n_changed_st0 = int(np.sum(p_t[m_st0_zero] != p_r[m_st0_zero])) if np.any(m_st0_zero) else 0
+        # Also count fiducial subset among st0==0
+        fid_mask_r = (ar["truth_fid"] == 1) & (ar["truth_p"] > 0) & (np.abs(ar["truth_q"]) > 0)
+        fid_idx_r = np.nonzero(fid_mask_r)[0]
+        if fid_idx_r.size > 0 and np.any(m_st0_zero):
+            from aggregate_and_plot import _make_truth_keys
+            fid_keys_r = np.unique(_make_truth_keys(ar, fid_idx_r))
+            n_fid_st0_zero = int(np.sum(np.isin(common[m_st0_zero], fid_keys_r)))
+        else:
+            n_fid_st0_zero = 0
+
+        qm = cmp_d.get("qmis_mcnemar") or {}
+        out[dname] = {
+            "group_key": gk,
+            "n_common_matched": cmp_d["n_common_matched"],
+            "n_gained": cmp_d["n_gained"],
+            "n_lost": cmp_d["n_lost"],
+            "median_rel_dp": cmp_d.get("common_median_abs_rel_dp"),
+            "p95_rel_dp": cmp_d.get("p95_rel_dp"),
+            "max_rel_dp": cmp_d.get("common_max_abs_rel_dp"),
+            "n_rel_dp_gt_1pct": cmp_d.get("n_rel_dp_gt_1pct"),
+            "n_rel_dp_gt_10pct": cmp_d.get("n_rel_dp_gt_10pct"),
+            "n_charge_flips": cmp_d.get("n_charge_flips"),
+            "charge_improved": qm.get("improved", 0),
+            "charge_degraded": qm.get("degraded", 0),
+            "st0_eq_0": {
+                "n_common_st0_eq_0": int(np.sum(m_st0_zero)),
+                "n_fid_st0_eq_0": n_fid_st0_zero,
+                "n_p0_changed": n_changed_st0,
+                "max_abs_rel_dp": float(np.max(dp_st0)) if dp_st0.size > 0 else 0.0,
+            },
+        }
+    return out
+
+
+def _audit_b1_ift_frame_and_b1_agreement(
+    b1ift_recs: list[dict[str, Any]],
+    group_arrays: dict[str, dict[str, dict[str, np.ndarray]]],
+) -> dict[str, Any]:
+    """Audit P1-3 frame sanity across all `B1_ift` shards and exact common `fwd`/`bwd`
+    coordinate & momentum agreement between `B1_ift` and `B1`."""
+    shard_checks: list[dict[str, Any]] = []
+    all_frame_ok = True
+    frame_failures: list[str] = []
+
+    for rec in b1ift_recs:
+        meta = rec["meta"]
+        tag = str(meta.get("shard_tag", ""))
+        fs_map = _compute_npz_frame_sanity(rec["npz_path"], meta)
+        shard_entry: dict[str, Any] = {
+            "shard_tag": tag,
+            "mode": meta.get("mode"),
+            "ntup_readout_mode": meta.get("ntup_readout_mode"),
+            "ntup_readout_acts_rotation": meta.get("ntup_readout_acts_rotation"),
+            "directions": fs_map,
+        }
+        for dname, fs in fs_map.items():
+            n_trk = int(fs.get("n_tracks") or 0)
+            if n_trk < 20:
+                continue
+            med_x0 = _f(fs.get("median_abs_x0_mm"))
+            frac_r95 = _f(fs.get("frac_rmax_lt_95"))
+            frac_sent_raw = fs.get("frac_all_extrap_sentinel")
+            if not math.isfinite(med_x0) or med_x0 >= 200.0:
+                all_frame_ok = False
+                frame_failures.append(f"{tag}:{dname}:median_abs_x0_mm={med_x0}")
+            if not math.isfinite(frac_r95) or frac_r95 <= 0.1:
+                all_frame_ok = False
+                frame_failures.append(f"{tag}:{dname}:frac_rmax_lt_95={frac_r95}")
+            if frac_sent_raw is not None or int(fs.get("n_extrap_x_branches") or 0) > 0:
+                frac_sent = _f(frac_sent_raw)
+                if not math.isfinite(frac_sent) or frac_sent >= 0.25:
+                    all_frame_ok = False
+                    frame_failures.append(f"{tag}:{dname}:frac_all_extrap_sentinel={frac_sent}")
+        shard_checks.append(shard_entry)
+
+    b1_agreement: dict[str, Any] = {}
+    all_b1_agree = True
+    for dname, gk in (("fwd", "mc_4st_muons"), ("bwd", "mc_4st_muons_bwd")):
+        at = group_arrays.get("B1_ift", {}).get(gk)
+        ar = group_arrays.get("B1", {}).get(gk)
+        if not at or not ar:
+            all_b1_agree = False
+            b1_agreement[dname] = {"present": False}
+            continue
+        c = compare_event_by_event(at, ar)
+        dx = _f(c.get("max_abs_dx0_mm", c.get("common_max_abs_dx_mm")))
+        dy = _f(c.get("max_abs_dy0_mm", c.get("common_max_abs_dy_mm")))
+        dz = _f(c.get("max_abs_dz0_mm", c.get("common_max_abs_dz_mm")))
+        dp = _f(c.get("common_max_abs_rel_dp"))
+        n_c = int(c.get("n_common_matched") or 0)
+        ok_d = (
+            n_c > 0
+            and math.isfinite(dx) and dx <= 1e-12
+            and math.isfinite(dy) and dy <= 1e-12
+            and math.isfinite(dz) and dz <= 1e-12
+            and math.isfinite(dp) and dp <= 1e-12
+        )
+        if not ok_d:
+            all_b1_agree = False
+        b1_agreement[dname] = {
+            "present": True,
+            "n_common_matched": n_c,
+            "n_gained": c.get("n_gained"),
+            "n_lost": c.get("n_lost"),
+            "max_abs_dx0_mm": dx,
+            "max_abs_dy0_mm": dy,
+            "max_abs_dz0_mm": dz,
+            "max_abs_rel_dp": dp,
+            "agree_1e12": ok_d,
+        }
+
+    return {
+        "n_shards": len(shard_checks),
+        "all_frame_sanity_pass": all_frame_ok,
+        "frame_failures": frame_failures,
+        "shards": shard_checks,
+        "b1_ift_vs_b1_common_agreement": b1_agreement,
+        "all_b1_common_agree_1e12": all_b1_agree,
+    }
+
+
+def _build_b4_vs_aligned_mat(
+    core_b4_recs: list[dict[str, Any]],
+    aligned_recs: list[dict[str, Any]],
+    file_registry: dict[str, int],
+) -> dict[str, Any]:
+    """Compare `B4` vs `B0_prereq_aligned_mat` across all 4-st MC (4,000 evts: fwd/bwd/merge)
+    and Run 015849 4-st real data (500 evts: fwd/merge) under strict zero-drift."""
+    b4_mu4 = [r for r in core_b4_recs if r["meta"]["mode"] == "mc_4st" and r["meta"]["group"] in ("P1", "P2")]
+    am_mu4 = [r for r in aligned_recs if r["meta"]["mode"] == "mc_4st" and r["meta"]["group"] in ("P1", "P2")]
+    b4_rd = [r for r in core_b4_recs if r["meta"]["shard_tag"] == "p5_data_015849_4st"]
+    am_rd = [r for r in aligned_recs if r["meta"]["shard_tag"] == "p5_data_015849_4st"]
+
+    groups: dict[str, Any] = {}
+    for gk, pref in (
+        ("mc_4st_muons", "fwd_"),
+        ("mc_4st_muons_bwd", "bwd_"),
+        ("mc_4st_muons_merge", "merge_"),
+    ):
+        at = _concat_mc_group(b4_mu4, pref, file_registry=file_registry)
+        ar = _concat_mc_group(am_mu4, pref, file_registry=file_registry)
+        groups[gk] = compare_event_by_event(at, ar)
+
+    rd_cmp = compare_real_data_arms(b4_rd, am_rd) if (b4_rd and am_rd) else {"zero_drift_pass": False}
+    groups["real_data_fasernu04"] = rd_cmp
+
+    all_ok = all(bool(g.get("zero_drift_pass", False)) for g in groups.values())
+    return {
+        "n_shards_aligned_mat": len(aligned_recs),
+        "all_strict_zero_drift_pass": all_ok,
+        "groups": groups,
+    }
+
+
+def evaluate_cross_suite_strict(result: dict[str, Any]) -> list[str]:
+    """Fail-closed cross-suite gate verifier (exits non-zero under `--strict` on ANY failure)."""
+    violations: list[str] = []
+
+    # 1. All required suites must pass strict_gates with 0 violations
+    suite_status = result.get("suite_gate_status") or {}
+    required_suites = ["phase_f_v3_core", "phase_f_v3_mrd", "phase_f_v3_b1ift"]
+    if "b4_vs_b0_prereq_aligned_mat" in result and result["b4_vs_b0_prereq_aligned_mat"] is not None:
+        required_suites.append("phase_f_v4_aligned_mat")
+    for sname in required_suites:
+        st = suite_status.get(sname)
+        if not isinstance(st, dict):
+            violations.append(f"missing_suite_summary:{sname}")
+            continue
+        sg = st.get("strict_gates")
+        if not isinstance(sg, dict) or sg.get("passed") is not True or int(sg.get("n_violations", 1)) != 0:
+            violations.append(
+                f"suite_strict_gates_fail:{sname}(passed={sg.get('passed') if isinstance(sg, dict) else None},"
+                f"n_violations={sg.get('n_violations') if isinstance(sg, dict) else None})"
+            )
+
+    # 2. R8 SHA provenance 100% exact match across all shards
+    r8 = result.get("r8_provenance") or {}
+    if (
+        r8.get("all_100pct_verified") is not True
+        or int(r8.get("total_mismatched", 1)) != 0
+        or int(r8.get("total_unverified", 1)) != 0
+    ):
+        violations.append(
+            f"r8_provenance_fail(matched={r8.get('total_matched')}/{r8.get('total_shards')},"
+            f"mismatched={r8.get('total_mismatched')},unverified={r8.get('total_unverified')})"
+        )
+
+    # 3. B8_def vs B7 exact 0.0 default-OFF closure (incl. full NPZ array / rmax closure!)
+    b8d = result.get("b8_def_vs_b7_zero_drift") or {}
+    if b8d.get("all_12_shards_zero_drift_pass") is not True:
+        violations.append("b8_def_vs_b7_shards_zero_drift_fail")
+    if b8d.get("all_groups_zero_drift_pass") is not True:
+        violations.append("b8_def_vs_b7_groups_zero_drift_fail")
+    npz_cl = b8d.get("full_npz_field_closure")
+    if not isinstance(npz_cl, dict) or npz_cl.get("all_exact_zero") is not True:
+        violations.append(
+            f"b8_def_vs_b7_full_npz_fail(n_diff={npz_cl.get('n_diff_elements') if isinstance(npz_cl, dict) else None},"
+            f"rmax={npz_cl.get('rmax_diffs') if isinstance(npz_cl, dict) else None})"
+        )
+
+    # 4. B1_ift frame sanity AND B1_ift vs B1 common fwd/bwd coordinate agreement
+    b1a = result.get("b1_ift_frame_and_b1_agreement")
+    if not isinstance(b1a, dict):
+        violations.append("missing_b1_ift_frame_and_b1_agreement")
+    else:
+        if b1a.get("all_frame_sanity_pass") is not True:
+            violations.append(f"b1_ift_frame_sanity_fail:{b1a.get('frame_failures')}")
+        if b1a.get("all_b1_common_agree_1e12") is not True:
+            violations.append(f"b1_ift_vs_b1_agreement_fail:{b1a.get('b1_ift_vs_b1_common_agreement')}")
+
+    # 5. Optional aligned_mat control: B4 vs B0_prereq_aligned_mat strict zero-drift!
+    am = result.get("b4_vs_b0_prereq_aligned_mat")
+    if am is not None:
+        if not isinstance(am, dict):
+            violations.append("invalid_b4_vs_b0_prereq_aligned_mat")
+        else:
+            grps = am.get("groups") or {}
+            for gk in ("mc_4st_muons", "mc_4st_muons_bwd", "mc_4st_muons_merge"):
+                g = grps.get(gk)
+                if not isinstance(g, dict):
+                    violations.append(f"aligned_mat_missing:{gk}")
+                    continue
+                poca = g.get("poca") or {}
+                dx = _f(g.get("max_abs_dx0_mm", g.get("common_max_abs_dx_mm")))
+                dp = _f(g.get("common_max_abs_rel_dp"))
+                if (
+                    g.get("zero_drift_pass") is not True
+                    or int(g.get("n_common_matched") or 0) <= 0
+                    or int(g.get("n_gained") or 0) != 0
+                    or int(g.get("n_lost") or 0) != 0
+                    or int(g.get("n_charge_flips") or 0) != 0
+                    or int(g.get("n_extrap_mask_diffs", g.get("n_extrap_mask_mismatches")) or 0) != 0
+                    or int(poca.get("n_lost") or 0) != 0
+                    or int(poca.get("n_gained") or 0) != 0
+                    or not math.isfinite(dp) or dp > 1e-6
+                    or not math.isfinite(dx) or dx > 1e-6
+                ):
+                    violations.append(
+                        f"aligned_mat_zero_drift_fail:{gk}(gained={g.get('n_gained')},"
+                        f"lost={g.get('n_lost')},qflips={g.get('n_charge_flips')},"
+                        f"max_dp={dp},max_dx={dx},zdp={g.get('zero_drift_pass')})"
+                    )
+            rd = grps.get("real_data_fasernu04")
+            if not isinstance(rd, dict) or rd.get("zero_drift_pass") is not True:
+                violations.append(f"aligned_mat_zero_drift_fail:real_data_fasernu04")
+            else:
+                for tag_rd, blk in (("fwd", rd), ("merge", rd.get("merge"))):
+                    if not isinstance(blk, dict):
+                        violations.append(f"aligned_mat_rd_missing:{tag_rd}")
+                        continue
+                    dx_r = _f(blk.get("max_abs_dpos_mm", blk.get("max_abs_dx0_mm")))
+                    dp_r = _f(blk.get("max_abs_rel_dp"))
+                    if (
+                        blk.get("zero_drift_pass") is not True
+                        or int(blk.get("n_events_only_test") or 0) != 0
+                        or int(blk.get("n_events_only_ref") or 0) != 0
+                        or int(blk.get("n_charge_flips") or 0) != 0
+                        or int(blk.get("n_extrap_mask_diffs") or 0) != 0
+                        or not math.isfinite(dp_r) or dp_r > 1e-6
+                        or not math.isfinite(dx_r) or dx_r > 1e-6
+                    ):
+                        violations.append(
+                            f"aligned_mat_rd_fail:{tag_rd}(max_dp={dp_r},max_dx={dx_r},"
+                            f"qflips={blk.get('n_charge_flips')},ex_diffs={blk.get('n_extrap_mask_diffs')})"
+                        )
+
+    return violations
 
 
 def _fmt_p(p: float | None) -> str:
@@ -1354,13 +1819,23 @@ def _plot_r9_4st_and_b5_controls(
                 ax4.text(xi, gv + 2.5, f"+{gv}", ha="center", va="bottom", fontsize=7.0, fontweight="bold")
                 ax4.text(xi, lv - 2.5, f"{lv}", ha="center", va="top", fontsize=7.0)
 
-    b4_m = cmps["B4_vs_B0_prereq"]["groups"]["mc_4st_muons_merge"]["comparison"]
+    b4_groups = cmps["B4_vs_B0_prereq"]["groups"]
+    b4_m = b4_groups["mc_4st_muons_merge"]["comparison"]
     b5_b1ift_m = cmps["B5_vs_B1_ift"]["groups"]["mc_4st_muons_merge"]["comparison"]
     b5_b4_m = cmps["B5_vs_B4"]["groups"]["mc_4st_muons_merge"]["comparison"]
     b4_med = _f(b4_m.get("common_median_abs_rel_dp"))
+    st3_ovl_keys = [
+        k for k in ("mc_3st_muons", "mc_3st_muons_bwd", "mc_3st_dark_photon", "mc_3st_dark_photon_bwd", "mc_3st_hadronic_p5", "mc_3st_hadronic_p5_bwd", "overlay")
+        if k in b4_groups
+    ]
+    st3_ovl_ok = bool(st3_ovl_keys) and all(
+        bool((b4_groups[k].get("comparison") or {}).get("zero_drift_pass", False))
+        for k in st3_ovl_keys
+    )
+    st3_ovl_lbl = "3-st/Ovl=0.0, PASS" if st3_ovl_ok else "3-st/Ovl FAIL"
     closure_txt = (
         f"B4 vs B0_prereq (4-st merge): R4 passive-guard RK4 step delta\n"
-        f"  (med={b4_med:.1e}, {b4_m['n_lost']} lost merge; 3-st/Ovl=0.0, PASS)\n"
+        f"  (med={b4_med:.1e}, {b4_m['n_lost']} lost merge; {st3_ovl_lbl})\n"
         f"B5 vs B1_ift (4-st merge): common={b5_b1ift_m['n_common_matched']:,}, "
         f"+{b5_b1ift_m['n_gained']}/-{b5_b1ift_m['n_lost']}, "
         f"qmis p={_fmt_p((b5_b1ift_m.get('qmis_mcnemar') or {}).get('p_value'))}\n"
@@ -1395,15 +1870,33 @@ def _plot_r9_4st_and_b5_controls(
     return png_path, pdf_path
 
 
-def main() -> int:
-    replot_only = "--replot-only" in sys.argv
-    out_json = VAL_RUNS_ROOT / "phase_f_v3_cross_suite_summary.json"
-    plots_dir = CORE_RUN_DIR / "plots"
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Cross-suite Phase F-v3/v4 synthesizer with fail-closed --strict verification."
+    )
+    parser.add_argument("--core-run-dir", type=Path, default=CORE_RUN_DIR)
+    parser.add_argument("--mrd-run-dir", type=Path, default=MRD_RUN_DIR)
+    parser.add_argument("--b1ift-run-dir", type=Path, default=B1IFT_RUN_DIR)
+    parser.add_argument("--aligned-mat-run-dir", type=Path, default=None, help="Optional v4_aligned_mat run directory (B0_prereq_aligned_mat)")
+    parser.add_argument("--out-json", type=Path, default=VAL_RUNS_ROOT / "phase_f_v3_cross_suite_summary.json")
+    parser.add_argument("--plots-dir", type=Path, default=None)
+    parser.add_argument("--replot-only", action="store_true")
+    parser.add_argument("--no-plots", action="store_true", help="Skip figure generation & pdfunite")
+    parser.add_argument("--strict", dest="strict", action="store_true", default=True, help="Fail closed (exit 1) on any gate/provenance/closure failure (default: True)")
+    parser.add_argument("--no-strict", dest="strict", action="store_false", help="Report violations in JSON without non-zero exit")
+    args = parser.parse_args(argv)
+
+    core_run_dir = args.core_run_dir
+    mrd_run_dir = args.mrd_run_dir
+    b1ift_run_dir = args.b1ift_run_dir
+    aligned_mat_run_dir = args.aligned_mat_run_dir
+    out_json = args.out_json
+    plots_dir = args.plots_dir or (core_run_dir / "plots")
     plots_dir.mkdir(parents=True, exist_ok=True)
-    core_fig_pdf_dir = CORE_RUN_DIR / "report" / "figures" / "pdf"
+    core_fig_pdf_dir = core_run_dir / "report" / "figures" / "pdf"
     bundled_pdf = plots_dir / "phase_f_v3_report.pdf"
 
-    if replot_only:
+    if args.replot_only:
         d = json.loads(out_json.read_text())
         fig_mrd_png, fig_mrd_pdf = _plot_mrd_decomposition(
             d["b8_def_vs_b7_zero_drift"], d["mrd_single_factor_decomposition"], plots_dir
@@ -1418,12 +1911,16 @@ def main() -> int:
         return 0
 
     # 1. Load official strict-gate suite summaries
+    suite_specs: list[tuple[str, Path]] = [
+        ("phase_f_v3_core", core_run_dir),
+        ("phase_f_v3_mrd", mrd_run_dir),
+        ("phase_f_v3_b1ift", b1ift_run_dir),
+    ]
+    if aligned_mat_run_dir is not None:
+        suite_specs.append(("phase_f_v4_aligned_mat", aligned_mat_run_dir))
+
     suite_summaries: dict[str, Any] = {}
-    for run_id, run_dir in (
-        ("phase_f_v3_core", CORE_RUN_DIR),
-        ("phase_f_v3_mrd", MRD_RUN_DIR),
-        ("phase_f_v3_b1ift", B1IFT_RUN_DIR),
-    ):
+    for run_id, run_dir in suite_specs:
         sp = run_dir / "report" / "phase_f_summary.json"
         if not sp.is_file():
             raise FileNotFoundError(f"Missing official suite summary: {sp}")
@@ -1437,20 +1934,20 @@ def main() -> int:
             "generated_figures": s.get("generated_figures", []),
         }
 
-    # 2. Scan all 303 frozen shards across all 13 arms
+    # 2. Scan all frozen shards across all arms
     core_recs: dict[str, list[dict[str, Any]]] = {}
     mrd_recs: dict[str, list[dict[str, Any]]] = {}
     for arm in PHASE_F_V3_CORE_ARMS:
-        recs, bad, _ = _scan_arm_shards(CORE_RUN_DIR, arm)
+        recs, bad, _ = _scan_arm_shards(core_run_dir, arm)
         if bad or len(recs) != 31:
             raise RuntimeError(f"phase_f_v3_core:{arm} unexpected shards: ok={len(recs)}, bad={bad}")
         core_recs[arm] = recs
     for arm in PHASE_F_V3_MRD_ARMS:
-        recs, bad, _ = _scan_arm_shards(MRD_RUN_DIR, arm)
+        recs, bad, _ = _scan_arm_shards(mrd_run_dir, arm)
         if bad or len(recs) != 12:
             raise RuntimeError(f"phase_f_v3_mrd:{arm} unexpected shards: ok={len(recs)}, bad={bad}")
         mrd_recs[arm] = recs
-    b1ift_recs, bad_b1, _ = _scan_arm_shards(B1IFT_RUN_DIR, "B1_ift")
+    b1ift_recs, bad_b1, _ = _scan_arm_shards(b1ift_run_dir, "B1_ift")
     if bad_b1 or len(b1ift_recs) != 7:
         raise RuntimeError(f"phase_f_v3_b1ift:B1_ift unexpected shards: ok={len(b1ift_recs)}, bad={bad_b1}")
 
@@ -1459,30 +1956,46 @@ def main() -> int:
         **mrd_recs,
         "B1_ift": b1ift_recs,
     }
+    aligned_recs: list[dict[str, Any]] | None = None
+    if aligned_mat_run_dir is not None:
+        aligned_recs, bad_am, _ = _scan_arm_shards(aligned_mat_run_dir, "B0_prereq_aligned_mat")
+        if bad_am or len(aligned_recs) != 7:
+            raise RuntimeError(
+                f"phase_f_v4_aligned_mat:B0_prereq_aligned_mat unexpected shards: ok={len(aligned_recs)}, bad={bad_am}"
+            )
+        all_arm_recs["B0_prereq_aligned_mat"] = aligned_recs
+
     file_registry = _canonical_file_registry(list(all_arm_recs.values()))
 
-    # 3. Compute R1, R8, R2, B8_def vs B7, MR D decomposition, R9, R10
+    # 3. Compute R1, R8, R2, B8_def vs B7, MR D decomposition, R9, R10, B4 §2 detail, B1_ift frame audit, & aligned_mat
     r1_ledger, r8_provenance, r2_status = _audit_r1_and_r8_and_r2(all_arm_recs)
     b8def_vs_b7, mrd_decomp = _build_mrd_12shard_decomposition(core_recs, mrd_recs, file_registry)
-    r9, r10 = _build_r9_and_r10(core_recs, b1ift_recs, file_registry)
+    r9, r10, b4_4st_detail, b1_ift_audit = _build_r9_and_r10(core_recs, b1ift_recs, file_registry)
+    b4_vs_aligned_mat = (
+        _build_b4_vs_aligned_mat(core_recs["B4"], aligned_recs, file_registry)
+        if aligned_recs is not None
+        else None
+    )
 
     # 4. Generate 2 Stage 21 companion plots + bundle into phase_f_v3_core/plots/phase_f_v3_report.pdf
-    plots_dir = CORE_RUN_DIR / "plots"
-    plots_dir.mkdir(parents=True, exist_ok=True)
-    fig_mrd_png, fig_mrd_pdf = _plot_mrd_decomposition(b8def_vs_b7, mrd_decomp, plots_dir)
-    fig_r9_png, fig_r9_pdf = _plot_r9_4st_and_b5_controls(r9, plots_dir)
+    companion_figs: list[dict[str, str]] = []
+    pdf_inputs: list[str] = []
+    if not args.no_plots:
+        fig_mrd_png, fig_mrd_pdf = _plot_mrd_decomposition(b8def_vs_b7, mrd_decomp, plots_dir)
+        fig_r9_png, fig_r9_pdf = _plot_r9_4st_and_b5_controls(r9, plots_dir)
+        companion_figs = [
+            {"name": "fig_v3_mrd_decomposition", "png": str(fig_mrd_png), "pdf": str(fig_mrd_pdf)},
+            {"name": "fig_v3_r9_4st_and_b5_controls", "png": str(fig_r9_png), "pdf": str(fig_r9_pdf)},
+        ]
+        core_pdfs = sorted(core_fig_pdf_dir.glob("fig*.pdf"))
+        pdf_inputs = [str(p) for p in core_pdfs] + [str(fig_mrd_pdf), str(fig_r9_pdf)]
+        subprocess.run(["pdfunite", *pdf_inputs, str(bundled_pdf)], check=True)
 
-    core_fig_pdf_dir = CORE_RUN_DIR / "report" / "figures" / "pdf"
-    core_pdfs = sorted(core_fig_pdf_dir.glob("fig*.pdf"))
-    bundled_pdf = plots_dir / "phase_f_v3_report.pdf"
-    pdf_inputs = [str(p) for p in core_pdfs] + [str(fig_mrd_pdf), str(fig_r9_pdf)]
-    subprocess.run(["pdfunite", *pdf_inputs, str(bundled_pdf)], check=True)
-
-    # 5. Write cross-suite summary JSON
-    out_json = VAL_RUNS_ROOT / "phase_f_v3_cross_suite_summary.json"
-    result = {
-        "schema_version": 1,
+    # 5. Assemble & evaluate fail-closed cross-suite strict gates
+    result: dict[str, Any] = {
+        "schema_version": 2,
         "total_shards_verified": sum(len(v) for v in all_arm_recs.values()),
+        "arms_verified": list(all_arm_recs.keys()),
         "arms_13": list(ALL_13_ARMS),
         "suite_gate_status": suite_summaries,
         "r8_provenance": r8_provenance,
@@ -1490,24 +2003,37 @@ def main() -> int:
         "r2_covariance_and_roundtrip_status": r2_status,
         "b8_def_vs_b7_zero_drift": b8def_vs_b7,
         "mrd_single_factor_decomposition": mrd_decomp,
+        "b4_vs_b0_prereq_4st_detail": b4_4st_detail,
+        "b1_ift_frame_and_b1_agreement": b1_ift_audit,
+        "b4_vs_b0_prereq_aligned_mat": b4_vs_aligned_mat,
         "r9_4st_and_b5_controls": r9,
         "r10_core_comparisons": r10,
         "exported_artifacts": {
             "cross_suite_summary_json": str(out_json),
-            "bundled_report_pdf": str(bundled_pdf),
-            "companion_figures": [
-                {"name": "fig_v3_mrd_decomposition", "png": str(fig_mrd_png), "pdf": str(fig_mrd_pdf)},
-                {"name": "fig_v3_r9_4st_and_b5_controls", "png": str(fig_r9_png), "pdf": str(fig_r9_pdf)},
-            ],
-            "core_figures_png": sorted(str(p) for p in (CORE_RUN_DIR / "report" / "figures" / "png").glob("*.png")),
-            "mrd_figures_png": sorted(str(p) for p in (MRD_RUN_DIR / "report" / "figures" / "png").glob("*.png")),
-            "b1ift_figures_png": sorted(str(p) for p in (B1IFT_RUN_DIR / "report" / "figures" / "png").glob("*.png")),
+            "bundled_report_pdf": str(bundled_pdf) if not args.no_plots else None,
+            "companion_figures": companion_figs,
+            "core_figures_png": sorted(str(p) for p in (core_run_dir / "report" / "figures" / "png").glob("*.png")),
+            "mrd_figures_png": sorted(str(p) for p in (mrd_run_dir / "report" / "figures" / "png").glob("*.png")),
+            "b1ift_figures_png": sorted(str(p) for p in (b1ift_run_dir / "report" / "figures" / "png").glob("*.png")),
         },
+    }
+    strict_violations = evaluate_cross_suite_strict(result)
+    result["cross_suite_strict_gates"] = {
+        "strict_mode": bool(args.strict),
+        "passed": len(strict_violations) == 0,
+        "n_violations": len(strict_violations),
+        "violations": strict_violations,
     }
     atomic_write_json(out_json, result)
     print(f"Wrote {out_json}")
-    print(f"Wrote {fig_mrd_png}, {fig_r9_png}")
-    print(f"Bundled {len(pdf_inputs)} PDFs -> {bundled_pdf}")
+    if not args.no_plots:
+        print(f"Bundled {len(pdf_inputs)} PDFs -> {bundled_pdf}")
+    if strict_violations:
+        print(f"CROSS-SUITE STRICT GATE FAIL ({len(strict_violations)} violations):", file=sys.stderr)
+        for v in strict_violations:
+            print(f"  FAIL: {v}", file=sys.stderr)
+        if args.strict:
+            return 1
     return 0
 
 

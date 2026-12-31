@@ -26,6 +26,10 @@ LCG_107_SETUP = "/cvmfs/sft.cern.ch/lcg/views/LCG_107/x86_64-el9-gcc13-opt/setup
 CVMFS_MATERIAL_MAP = (
     "/cvmfs/faser.cern.ch/repo/sw/database/DBRelease/current/acts/material-maps-alma9.json"
 )
+ALIGNED_MATERIAL_MAP_NO4PASSIVE = str(VAL_CODE_DIR / "material-maps-alma9-no4passive.json")
+ALIGNED_MATERIAL_MAP_NO4PASSIVE_SHA256 = (
+    "3134205433eaa415488b4e93d51c8ede317a7fe72b01df92288732a514967e92"
+)
 
 VALID_GROUPS: tuple[str, ...] = ("P1", "P2", "P3", "P4", "P5")
 
@@ -47,6 +51,7 @@ PHASE_F_V2_ARMS: tuple[str, ...] = (
 PHASE_F_V3_CORE_ARMS: tuple[str, ...] = PHASE_F_V2_ARMS
 PHASE_F_V3_MRD_ARMS: tuple[str, ...] = ("B8_def", "B8_tan", "B8_tancov", "B8_smooth")
 PHASE_F_V3_B1IFT_ARMS: tuple[str, ...] = ("B1_ift",)
+PHASE_F_V4_ALIGNED_MAT_ARMS: tuple[str, ...] = ("B0_prereq_aligned_mat",)
 
 # Phase F-v2 Part 1: 16 single-factor MR B1 ablation arms (11 OFF LOI/LOO + 5 ON)
 # running from 1 overlay build (`b1_ablation`) via runtime Gaudi::Property switches.
@@ -111,6 +116,25 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "branch_sync_supported": True,
         "overlay_rot_arg": "none",
         "color": "#393b79",
+    },
+    "B0_prereq_aligned_mat": {
+        "arm_id": "B0_prereq_aligned_mat",
+        "label": "B0_prereq_aligned_mat: MR B0 (432aae34) OFF + No-4-Passive Aligned Material Map [Exact Zero-Drift Control vs B4]",
+        "short_label": "B0_prereq AlignedMat",
+        "git_ref": "review/prereq-cli-safety",
+        "expected_git_sha": "432aae3481524a42a7e37c294d0bd63f048c676e",
+        "setup_sh": str(BUILDS_ROOT / "mrb0_prereq" / "install" / "setup.sh"),
+        "rotated": False,
+        "flag_style": "none",
+        "reco_extra": [],
+        "ntup_extra": [],
+        "material_map": ALIGNED_MATERIAL_MAP_NO4PASSIVE,
+        "b1_compat_ntup": False,
+        "expect_merge_native": True,
+        "refit_counters_supported": True,
+        "branch_sync_supported": True,
+        "overlay_rot_arg": "none",
+        "color": "#637939",
     },
     "B1": {
         "arm_id": "B1",
@@ -189,7 +213,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B4: Final MR B0+A (BASE_A) OFF [Zero-Drift Gate]",
         "short_label": "B4 MR-A OFF",
         "git_ref": "integration/base-a",
-        "expected_git_sha": "3075acae165fe899497d54c7866caabb177d234d",
+        "expected_git_sha": "739978feaeba60314260b2312bed75837b5d022d",
         "setup_sh": str(BUILDS_ROOT / "base_a" / "install" / "setup.sh"),
         "rotated": False,
         "flag_style": "rotateACTS",
@@ -207,7 +231,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B5: Final MR B0+A (BASE_A) ON [Zero-Tuning]",
         "short_label": "B5 MR-A ON",
         "git_ref": "integration/base-a",
-        "expected_git_sha": "3075acae165fe899497d54c7866caabb177d234d",
+        "expected_git_sha": "739978feaeba60314260b2312bed75837b5d022d",
         "setup_sh": str(BUILDS_ROOT / "base_a" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -225,7 +249,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B6: Final MR A+B OFF",
         "short_label": "B6 MR-A+B OFF",
         "git_ref": "validation/mra-plus-mrb",
-        "expected_git_sha": "1dfa6d01a5d3ca625b112b206c9ae41b7d078d30",
+        "expected_git_sha": "9fdbf53c44f085910de0cb3acd255200b4c3098f",
         "setup_sh": str(BUILDS_ROOT / "mra_plus_mrb_v2" / "install" / "setup.sh"),
         "rotated": False,
         "flag_style": "rotateACTS",
@@ -243,7 +267,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B7: Final MR A+B ON [Target]",
         "short_label": "B7 MR-A+B ON",
         "git_ref": "validation/mra-plus-mrb",
-        "expected_git_sha": "1dfa6d01a5d3ca625b112b206c9ae41b7d078d30",
+        "expected_git_sha": "9fdbf53c44f085910de0cb3acd255200b4c3098f",
         "setup_sh": str(BUILDS_ROOT / "mra_plus_mrb_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -261,7 +285,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8: Actual MR D (D1+D2 Optional Features) ON",
         "short_label": "B8 MR-D ON",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "expected_git_sha": "172700e93edea52f39222eed390edf2c25c73556",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -285,7 +309,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8_def: MR D Binary ON, All 3 Optional Switches Default OFF [Zero-Drift vs B7]",
         "short_label": "B8_def MR-D OFF",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "expected_git_sha": "172700e93edea52f39222eed390edf2c25c73556",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -305,7 +329,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8_tan: MR D Decomposition (UseLocalTangent Only) ON",
         "short_label": "B8_tan +Tan",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "expected_git_sha": "172700e93edea52f39222eed390edf2c25c73556",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -329,7 +353,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8_tancov: MR D Decomposition (UseLocalTangent + anisotropicRotatedCovPhi) ON",
         "short_label": "B8_tancov +TanCov",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "expected_git_sha": "172700e93edea52f39222eed390edf2c25c73556",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -353,7 +377,7 @@ ARM_SPECS: dict[str, dict[str, Any]] = {
         "label": "B8_smooth: MR D Decomposition (IsolateCandidateSmoothing Only) ON",
         "short_label": "B8_smooth +Smooth",
         "git_ref": "review/optional-features",
-        "expected_git_sha": "5afc6279bf4466de10473f17f34b6c37c2aad129",
+        "expected_git_sha": "172700e93edea52f39222eed390edf2c25c73556",
         "setup_sh": str(BUILDS_ROOT / "mrd_v2" / "install" / "setup.sh"),
         "rotated": True,
         "flag_style": "rotateACTS",
@@ -744,6 +768,8 @@ def build_suite_shards(suite: str) -> tuple[tuple[str, ...], list[dict[str, Any]
         return PHASE_F_V3_MRD_ARMS, build_ablation_shards()
     if suite == "v3_b1ift":
         return PHASE_F_V3_B1IFT_ARMS, build_b1_ift_shards()
+    if suite == "v4_aligned_mat":
+        return PHASE_F_V4_ALIGNED_MAT_ARMS, build_b1_ift_shards()
     if suite in ("v2_part2", "v3_core"):
         return PHASE_F_V3_CORE_ARMS, build_pilot_shards()
     raise ValueError(f"Unknown suite preset: {suite}")

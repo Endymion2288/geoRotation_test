@@ -1,4 +1,4 @@
-From 4ed8a21f857119ed599811a238ac22e4dca0a4e0 Mon Sep 17 00:00:00 2001
+From 6b463e1cee82f180c3edd4b9f2cbcbd47b60ad4d Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Wed, 30 Dec 2026 01:49:52 +0100
 Subject: [PATCH 1/2] feat(seeding): add optional CircleFit local-tangent

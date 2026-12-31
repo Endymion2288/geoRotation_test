@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import Any
@@ -279,20 +280,97 @@ def make_wrapped_ckf2_cfg(
     return _wrapped_ckf2_cfg
 
 
+_RE_MATERIAL_SOURCE_ASSIGN = re.compile(
+    r'^(?P<indent>[ \t]*)configFlags\.TrackingGeometry\.MaterialSource\s*=\s*(?P<rhs>.+)$',
+    re.MULTILINE,
+)
+
+
+def patch_material_source_in_reco_src(src: str, material_map: Path | str) -> str:
+    """Replace `configFlags.TrackingGeometry.MaterialSource = ...` in `faser_reco.py`
+    source in memory (fail-closed if file does not exist or assignment is absent)."""
+    mat_path = Path(material_map)
+    if not mat_path.is_file():
+        raise RuntimeError(f"Requested material map file does not exist: {mat_path}")
+    mat_str = str(mat_path)
+
+    def _repl(m: re.Match[str]) -> str:
+        return f"{m.group('indent')}configFlags.TrackingGeometry.MaterialSource = {mat_str!r}"
+
+    patched, n_sub = _RE_MATERIAL_SOURCE_ASSIGN.subn(_repl, src)
+    if n_sub == 0:
+        raise RuntimeError(
+            "run_phase_f_reco.py: could not locate configFlags.TrackingGeometry.MaterialSource "
+            "assignment in faser_reco.py"
+        )
+    return patched
+
+
+def make_wrapped_tracking_geometry_svc_cfg(
+    orig_svc_cfg: Any,
+    *,
+    material_map: str,
+    tracker: dict[str, Any] | None = None,
+):
+    """Wrap `ActsTrackingGeometrySvcCfg` to fail-closed verify MaterialMapInputFile."""
+    expected_mat = str(material_map)
+
+    def _wrapped_svc_cfg(configFlags: Any, *args: Any, **kwargs: Any) -> Any:
+        acc = orig_svc_cfg(configFlags, *args, **kwargs)
+        svc = None
+        try:
+            svc = acc.getService("FaserActsTrackingGeometrySvc")
+        except Exception:
+            pass
+        if svc is None and hasattr(acc, "getServices"):
+            for s in acc.getServices():
+                if hasattr(s, "MaterialMapInputFile"):
+                    svc = s
+                    break
+        if svc is None:
+            raise RuntimeError(
+                "run_phase_f_reco.py: could not locate FaserActsTrackingGeometrySvc to verify material map"
+            )
+        obs_use = bool(getattr(svc, "UseMaterialMap", False))
+        obs_file = str(getattr(svc, "MaterialMapInputFile", ""))
+        if not obs_use or obs_file != expected_mat:
+            raise RuntimeError(
+                f"run_phase_f_reco.py: material map override verification failed: "
+                f"UseMaterialMap={obs_use}, MaterialMapInputFile={obs_file!r}, expected={expected_mat!r}"
+            )
+        if tracker is not None:
+            tracker.setdefault("material_map_calls", []).append({
+                "UseMaterialMap": obs_use,
+                "MaterialMapInputFile": obs_file,
+            })
+        print(
+            f"[run_phase_f_reco] Verified FaserActsTrackingGeometrySvc.MaterialMapInputFile = {obs_file}",
+            flush=True,
+        )
+        return acc
+
+    return _wrapped_svc_cfg
+
+
 def run_wrapped_reco(
     reco_argv: list[str],
     *,
     mrd_enabled: bool = False,
     mrd_switches: dict[str, Any] | None = None,
     ablation: dict[str, Any] | None = None,
+    material_map: Path | str | None = None,
     reco_path: Path | str | None = None,
     ckf2_module: Any = None,
+    acts_geo_module: Any = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Execute `faser_reco.py` in memory with wrapped `CKF2Cfg` and fail-closed verification."""
+    """Execute `faser_reco.py` in memory with wrapped `CKF2Cfg` and/or `MaterialSource`
+    override and fail-closed verification."""
     resolved_mrd = normalize_mrd_switches(mrd_enabled=mrd_enabled, mrd_switches=mrd_switches)
-    if not resolved_mrd and not ablation:
+    mat_str = str(material_map).strip() if material_map is not None else ""
+    need_ckf_wrap = bool(resolved_mrd or ablation)
+    if not need_ckf_wrap and not mat_str:
         raise RuntimeError(
-            "run_phase_f_reco.py requires --mrd-enabled, --mrd-switches-json, and/or non-empty --ablation-json"
+            "run_phase_f_reco.py requires --mrd-enabled, --mrd-switches-json, --ablation-json, and/or --material-map"
         )
 
     if reco_path is None:
@@ -303,22 +381,38 @@ def run_wrapped_reco(
     else:
         reco_path = Path(reco_path)
 
-    if ckf2_module is None:
-        from FaserActsKalmanFilter import CKF2Config as ckf2_module  # type: ignore[import-not-found]
+    src = reco_path.read_text()
+    if mat_str:
+        src = patch_material_source_in_reco_src(src, mat_str)
 
-    orig_ckf2_cfg = ckf2_module.CKF2Cfg
-    tracker: dict[str, Any] = {"calls": []}
-    ckf2_module.CKF2Cfg = make_wrapped_ckf2_cfg(
-        orig_ckf2_cfg,
-        mrd_enabled=mrd_enabled,
-        mrd_switches=mrd_switches,
-        ablation=ablation,
-        tracker=tracker,
-    )
+    tracker: dict[str, Any] = {"calls": [], "material_map_calls": []}
+
+    orig_svc_cfg = None
+    if mat_str:
+        if acts_geo_module is None:
+            from FaserActsGeometry import ActsGeometryConfig as acts_geo_module  # type: ignore[import-not-found]
+        orig_svc_cfg = acts_geo_module.ActsTrackingGeometrySvcCfg
+        acts_geo_module.ActsTrackingGeometrySvcCfg = make_wrapped_tracking_geometry_svc_cfg(
+            orig_svc_cfg,
+            material_map=mat_str,
+            tracker=tracker,
+        )
+
+    orig_ckf2_cfg = None
+    if need_ckf_wrap:
+        if ckf2_module is None:
+            from FaserActsKalmanFilter import CKF2Config as ckf2_module  # type: ignore[import-not-found]
+        orig_ckf2_cfg = ckf2_module.CKF2Cfg
+        ckf2_module.CKF2Cfg = make_wrapped_ckf2_cfg(
+            orig_ckf2_cfg,
+            mrd_enabled=mrd_enabled,
+            mrd_switches=mrd_switches,
+            ablation=ablation,
+            tracker=tracker,
+        )
 
     old_argv = list(sys.argv)
     sys.argv = [str(reco_path), *reco_argv]
-    src = reco_path.read_text()
     glb = {"__name__": "__main__", "__file__": str(reco_path)}
 
     rc = 0
@@ -333,24 +427,33 @@ def run_wrapped_reco(
             print(exc.code, file=sys.stderr)
             rc = 1
     finally:
-        ckf2_module.CKF2Cfg = orig_ckf2_cfg
+        if need_ckf_wrap and orig_ckf2_cfg is not None:
+            ckf2_module.CKF2Cfg = orig_ckf2_cfg
+        if mat_str and orig_svc_cfg is not None:
+            acts_geo_module.ActsTrackingGeometrySvcCfg = orig_svc_cfg
         sys.argv = old_argv
 
-    if rc == 0 and len(tracker["calls"]) == 0:
+    if rc == 0 and need_ckf_wrap and len(tracker["calls"]) == 0:
         raise RuntimeError(
             "run_phase_f_reco.py: CKF2Cfg was never invoked during faser_reco.py; "
             "requested MR D / ablation switches were NOT applied!"
+        )
+    if rc == 0 and mat_str and len(tracker["material_map_calls"]) == 0:
+        raise RuntimeError(
+            "run_phase_f_reco.py: ActsTrackingGeometrySvcCfg was never invoked during faser_reco.py; "
+            "requested --material-map override was NOT verified!"
         )
     return rc, tracker
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="In-memory faser_reco.py wrapper for MR D (B8) and Part 1 F2..F6 ablations."
+        description="In-memory faser_reco.py wrapper for MR D (B8), Part 1 F2..F6 ablations, and aligned material map controls."
     )
     parser.add_argument("--mrd-enabled", action="store_true", help="Enable MR D optional features (all 3 D1+D2 ON)")
     parser.add_argument("--mrd-switches-json", default=None, help="JSON dict of individual MR D switches (useLocalTangent, anisotropicRotatedCovPhi, IsolateCandidateSmoothing)")
     parser.add_argument("--ablation-json", default=None, help="JSON dict of Part 1 B1 ablation switches (F2..F6)")
+    parser.add_argument("--material-map", default=None, help="Explicit ACTS material map JSON path overriding TrackingGeometry.MaterialSource")
     parser.add_argument("--reco-script", default=None, help="Optional explicit path to faser_reco.py")
     parser.add_argument("reco_args", nargs=argparse.REMAINDER, help="Arguments forwarded verbatim to faser_reco.py")
     args = parser.parse_args()
@@ -368,12 +471,18 @@ def main() -> int:
     mrd_switches = json.loads(mrd_sw_raw) if mrd_sw_raw and mrd_sw_raw.strip() not in ("", "{}") else {}
     abl_raw = args.ablation_json if args.ablation_json is not None else os.environ.get("MR523_ABLATION_JSON", "")
     ablation = json.loads(abl_raw) if abl_raw and abl_raw.strip() not in ("", "{}") else {}
+    material_map = (
+        args.material_map
+        if args.material_map is not None
+        else (os.environ.get("MR523_MATERIAL_MAP", "").strip() or None)
+    )
 
     rc, _ = run_wrapped_reco(
         reco_argv,
         mrd_enabled=mrd_enabled,
         mrd_switches=mrd_switches,
         ablation=ablation,
+        material_map=material_map,
         reco_path=args.reco_script,
     )
     return rc

@@ -1,4 +1,4 @@
-From 3d562309137d8a9a1977a68e6102609d3d2743c2 Mon Sep 17 00:00:00 2001
+From 2984973136411211af630ec684d7501079f345b9 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Wed, 30 Dec 2026 14:58:33 +0100
 Subject: [PATCH] fix(FaserActsGeometry): eliminate passive overlaps, preserve
@@ -604,7 +604,7 @@ index 244f97a3..4c02763f 100644
  
  
 diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
-index a8cafeef..e2e2f880 100644
+index e54d14b6..2a624540 100644
 --- a/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
 +++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsFrameTransforms_test.cxx
 @@ -3,6 +3,7 @@
@@ -631,7 +631,7 @@ index a8cafeef..e2e2f880 100644
  #include "Acts/Material/HomogeneousVolumeMaterial.hpp"
  #include "Acts/Material/Material.hpp"
  #include "Acts/Material/MaterialSlab.hpp"
-@@ -771,6 +777,133 @@ void testLoopProtection() {
+@@ -864,6 +870,133 @@ void testLoopProtection() {
    }
  }
  
@@ -765,7 +765,7 @@ index a8cafeef..e2e2f880 100644
  }  // namespace
  
  int main() {
-@@ -778,6 +911,7 @@ int main() {
+@@ -871,6 +1004,7 @@ int main() {
    testCurvilinearCovarianceTransforms();
    testTransformingJsonMaterialDecorator();
    testLoopProtection();
@@ -774,7 +774,7 @@ index a8cafeef..e2e2f880 100644
      std::cerr << "FaserActsFrameTransforms_test FAILED with " << g_failures << " error(s).\n";
      return 1;
 diff --git a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
-index d692827c..1163d262 100644
+index 05219ced..1a602e08 100644
 --- a/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
 +++ b/Tracking/Acts/FaserActsGeometry/test/FaserActsGeometryBoundary_test.py
 @@ -7,16 +7,22 @@ DEFAULT_MATERIAL_MAP = (
@@ -805,7 +805,7 @@ index d692827c..1163d262 100644
  
  def FaserActsGeometryBoundaryTestCfg(flags, name="FaserActsGeometryBoundaryTestAlg", **kwargs):
  
-@@ -225,6 +231,14 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+@@ -287,6 +293,14 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
                  print(proc.stdout[-2000:])
                  print(proc.stderr[-2000:])
                  return 1
@@ -820,7 +820,7 @@ index d692827c..1163d262 100644
              found = {}
              for line in proc.stdout.splitlines():
                  m = audit_re.search(line)
-@@ -237,6 +251,19 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
+@@ -299,6 +313,19 @@ def run_multi_geometry_material_audit(material_map: str) -> int:
                      f"(expected {expected_planes})"
                  )
                  return 1

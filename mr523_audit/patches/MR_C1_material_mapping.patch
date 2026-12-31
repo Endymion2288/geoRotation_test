@@ -1,4 +1,4 @@
-From 54bf35622b4eda6749f1fe12d4aec9d0904f9add Mon Sep 17 00:00:00 2001
+From 8c44ff7f56b68eaeca2c7568c8ebfc7f83c65c56 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:57:30 +0100
 Subject: [PATCH] fix(FaserActsGeometry): rotate material mapping/writers, wire

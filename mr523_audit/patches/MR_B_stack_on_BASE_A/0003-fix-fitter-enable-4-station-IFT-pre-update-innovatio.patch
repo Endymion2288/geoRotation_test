@@ -1,4 +1,4 @@
-From 1dfa6d01a5d3ca625b112b206c9ae41b7d078d30 Mon Sep 17 00:00:00 2001
+From 9fdbf53c44f085910de0cb3acd255200b4c3098f Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 22:06:52 +0100
 Subject: [PATCH 3/3] fix(fitter): enable 4-station IFT/pre-update innovation

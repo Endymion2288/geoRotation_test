@@ -1,8 +1,8 @@
-From 5fcf75542490712c42aeb63fee5db4f74eaedc9b Mon Sep 17 00:00:00 2001
+From 1991336ee487e21ef12d89ad6786b89cf82ebba4 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
-Date: Tue, 29 Dec 2026 19:16:59 +0100
+Date: Thu, 31 Dec 2026 11:02:11 +0100
 Subject: [PATCH 1/4] Register ActsGeometryRotation flag, harden Option 2B-Slim
- material coverage/audit (R4), bump TrackingGeometrySvc ABI, and guard
+ material coverage/audit (R4/P1-2), bump TrackingGeometrySvc ABI, and guard
  unadapted tools
 
 ---
@@ -10,11 +10,11 @@ Subject: [PATCH 1/4] Register ActsGeometryRotation flag, harden Option 2B-Slim
  .../Reconstruction/scripts/faser_reco.py      |   7 +-
  .../Acts/FaserActsGeometry/CMakeLists.txt     |   2 +-
  .../FASERMagneticFieldWrapper.h               | 101 +++---
- .../TransformingJsonMaterialDecorator.h       | 296 ++++++++++++++++++
+ .../TransformingJsonMaterialDecorator.h       | 308 ++++++++++++++++++
  .../python/ActsGeometryConfig.py              |  30 +-
  .../python/FaserActsGeometryConfigFlags.py    |  10 +
  .../src/FaserActsAlignmentCondAlg.cxx         |   5 +-
- .../src/FaserActsTrackingGeometrySvc.cxx      | 175 ++++++++++-
+ .../src/FaserActsTrackingGeometrySvc.cxx      | 175 +++++++++-
  .../src/FaserActsTrackingGeometryTool.cxx     |   2 +
  .../src/FaserNominalAlignmentCondAlg.cxx      |   1 -
  .../IFaserActsTrackingGeometrySvc.h           |   4 +-
@@ -29,7 +29,7 @@ Subject: [PATCH 1/4] Register ActsGeometryRotation flag, harden Option 2B-Slim
  .../src/TruthBasedInitialParameterTool.cxx    |   7 -
  .../src/TruthSeededTrackFinderTool.cxx        |   4 +
  .../TrackFinders/src/TruthTrackFinderTool.cxx |   4 +
- 23 files changed, 609 insertions(+), 101 deletions(-)
+ 23 files changed, 621 insertions(+), 101 deletions(-)
  create mode 100644 Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
  create mode 100644 Tracking/Acts/FaserActsGeometry/python/FaserActsGeometryConfigFlags.py
 
@@ -271,10 +271,10 @@ index a134c96b..fc06212e 100644
    }
 diff --git a/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
 new file mode 100644
-index 00000000..804a72d0
+index 00000000..3c42a5bb
 --- /dev/null
 +++ b/Tracking/Acts/FaserActsGeometry/FaserActsGeometry/TransformingJsonMaterialDecorator.h
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,308 @@
 +/*
 +  Copyright (C) 2026 CERN for the benefit of the FASER collaboration
 +*/
@@ -290,6 +290,7 @@ index 00000000..804a72d0
 +#include "Acts/Geometry/GeometryIdentifier.hpp"
 +#include "Acts/Geometry/TrackingVolume.hpp"
 +#include "Acts/Material/BinnedSurfaceMaterial.hpp"
++#include "Acts/Material/HomogeneousSurfaceMaterial.hpp"
 +#include "Acts/Material/IMaterialDecorator.hpp"
 +#include "Acts/Plugins/Json/MaterialMapJsonConverter.hpp"
 +#include "Acts/Surfaces/Surface.hpp"
@@ -419,18 +420,12 @@ index 00000000..804a72d0
 +      const bool validPos = mapPosFaser.allFinite();
 +      const Acts::Vector3 mapPosFaserMm =
 +          validPos ? Acts::Vector3(mapPosFaser / Acts::UnitConstants::mm) : Acts::Vector3::Zero();
-+      m_binnedMetaByGid.emplace(gid, BinnedSurfaceMeta{mapPosFaserMm, hasPolarBinning, validPos});
++      const BinnedSurfaceMeta meta{mapPosFaserMm, hasPolarBinning, validPos};
++      m_binnedMetaByGid.emplace(gid, meta);
 +
 +      // Index centered non-polar approach==1 silicon BinnedSurfaceMaterial entries by unrotated GeoModel z.
-+      if (gid.approach() == 1 && !hasPolarBinning && validPos) {
-+        const double xMm = mapPosFaserMm.x();
-+        const double yMm = mapPosFaserMm.y();
-+        const double zMm = mapPosFaserMm.z();
-+        m_approach1ZByGid.emplace(gid, zMm);
-+        if (std::abs(xMm) <= kMaxTransverseOffsetMm &&
-+            std::abs(yMm) <= kMaxTransverseOffsetMm) {
-+          m_approach1Entries.push_back(Approach1Entry{gid, zMm, matPtr});
-+        }
++      if (gid.approach() == 1 && isValidCenteredSiliconMeta(meta)) {
++        m_approach1Entries.push_back(Approach1Entry{gid, meta.posFaserMm.z(), matPtr});
 +      }
 +    }
 +  }
@@ -447,28 +442,40 @@ index 00000000..804a72d0
 +      return;
 +    }
 +
-+    const bool isApproach1Plane = (gid.approach() == 1);
++    const bool isApproach1 = (gid.approach() == 1);
 +
-+    if (isApproach1Plane) {
++    if (isApproach1) {
 +      const Acts::Vector3 posFaser =
 +          m_invGeomodelToActs * surface.center(Acts::GeometryContext{});
 +      const double xMm = posFaser.x() / Acts::UnitConstants::mm;
 +      const double yMm = posFaser.y() / Acts::UnitConstants::mm;
 +      const double zMm = posFaser.z() / Acts::UnitConstants::mm;
 +      const bool isCenteredSiliconPlane =
++          (surface.type() == Acts::Surface::Plane) &&
 +          posFaser.allFinite() &&
 +          std::abs(xMm) <= kMaxTransverseOffsetMm &&
 +          std::abs(yMm) <= kMaxTransverseOffsetMm;
 +
 +      if (auto it = m_surfaceMaterialMap.find(gid); it != m_surfaceMaterialMap.end()) {
-+        const auto zIt = m_approach1ZByGid.find(gid);
-+        if (zIt == m_approach1ZByGid.end() || !isCenteredSiliconPlane ||
-+            std::abs(zIt->second - zMm) <= kMaxApproach1ZMatchMm) {
++        bool exactValid = false;
++        if (isCenteredSiliconPlane) {
++          if (auto metaIt = m_binnedMetaByGid.find(gid); metaIt != m_binnedMetaByGid.end()) {
++            const BinnedSurfaceMeta& meta = metaIt->second;
++            exactValid = isValidCenteredSiliconMeta(meta) &&
++                         std::abs(meta.posFaserMm.z() - zMm) <= kMaxApproach1ZMatchMm;
++          } else {
++            exactValid =
++                (dynamic_cast<const Acts::HomogeneousSurfaceMaterial*>(it->second.get()) != nullptr);
++          }
++        }
++        if (exactValid) {
 +          surface.assignSurfaceMaterial(it->second);
 +          m_decoratedSurfaceCount.fetch_add(1, std::memory_order_relaxed);
 +          return;
 +        }
-+        // Reject wrong-station exact GID collisions (e.g. FASER-01 vol=25/27 shifted by -1200 mm).
++        // Reject invalid, off-center, non-plane, polar, non-homogeneous/missing-meta,
++        // or wrong-station exact GID collisions (e.g. FASER-01 vol=25/27 shifted by -1200 mm,
++        // or a transversely shifted silicon approach==1 map entry).
 +        m_zRejectedExactCount.fetch_add(1, std::memory_order_relaxed);
 +      }
 +
@@ -551,6 +558,12 @@ index 00000000..804a72d0
 +    bool validPos{false};
 +  };
 +
++  static bool isValidCenteredSiliconMeta(const BinnedSurfaceMeta& meta) {
++    return meta.validPos && !meta.hasPolarBinning &&
++           std::abs(meta.posFaserMm.x()) <= kMaxTransverseOffsetMm &&
++           std::abs(meta.posFaserMm.y()) <= kMaxTransverseOffsetMm;
++  }
++
 +  struct Approach1Entry {
 +    Acts::GeometryIdentifier gid;
 +    double zFaserMm{0.0};
@@ -561,7 +574,6 @@ index 00000000..804a72d0
 +  Acts::MaterialMapJsonConverter::SurfaceMaterialMap m_surfaceMaterialMap;
 +  Acts::MaterialMapJsonConverter::VolumeMaterialMap m_volumeMaterialMap;
 +  std::map<Acts::GeometryIdentifier, BinnedSurfaceMeta> m_binnedMetaByGid;
-+  std::map<Acts::GeometryIdentifier, double> m_approach1ZByGid;
 +  std::vector<Approach1Entry> m_approach1Entries;
 +  mutable std::atomic<std::size_t> m_decoratedSurfaceCount{0};
 +  mutable std::atomic<std::size_t> m_zFallbackDecoratedCount{0};

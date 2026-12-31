@@ -52,6 +52,7 @@ from phase_f_config import (  # noqa: E402
     PHASE_F_V3_B1IFT_ARMS,
     PHASE_F_V3_CORE_ARMS,
     PHASE_F_V3_MRD_ARMS,
+    PHASE_F_V4_ALIGNED_MAT_ARMS,
     VAL_RUNS_ROOT,
     atomic_write_json,
     build_ablation_shards,
@@ -98,6 +99,7 @@ ZERO_DRIFT_PAIRS: frozenset[str] = frozenset({
     "B4_vs_B0",
     "B0_prereq_vs_B0",
     "B4_vs_B0_prereq",
+    "B4_vs_B0_prereq_aligned_mat",
     "B8_def_vs_B7",
 })
 
@@ -130,65 +132,53 @@ _R4_PASSIVE_GUARD_REASON = (
     "vol=10 dz=-1604 mm), removing 4 bogus Navigator stops for st0>0 tracks while all 3-st MC, "
     "overlay, and st0==0 tracks remain bit-exact 0.0"
 )
+_MC_4ST_R4_SPEC: dict[str, Any] = {
+    "kind": "mc_4st",
+    "max_median_rel_dp": 1e-5,
+    "max_p95_rel_dp": 1e-3,
+    "max_n_rel_dp_gt_10pct": 10,
+    "max_gained": 2,
+    "max_lost": 2,
+    "max_abs_net_delta": 2,
+    "max_charge_flips": 2,
+    "max_med_abs_dx0_mm": 1e-4,
+    "max_med_abs_dy0_mm": 1e-4,
+    "max_abs_dx0_mm": 5.0,
+    "max_abs_dy0_mm": 5.0,
+    "max_abs_dz0_mm": 5.0,
+    "max_extrap_mask_diffs": 25,
+    "max_poca_gained": 0,
+    "max_poca_lost": 0,
+    "max_poca_drifted": 5,
+    "reason": _R4_PASSIVE_GUARD_REASON,
+}
+_RD_4ST_R4_SPEC: dict[str, Any] = {
+    "kind": "rd_4st",
+    "max_median_rel_dp": 1e-4,
+    "max_abs_rel_dp": 0.05,
+    "max_abs_dpos_mm": 5.0,
+    "max_abs_dx0_mm": 5.0,
+    "max_abs_dy0_mm": 5.0,
+    "max_abs_dz0_mm": 5.0,
+    "max_charge_flips": 0,
+    "max_extrap_mask_diffs": 0,
+    "reason": _R4_PASSIVE_GUARD_REASON,
+}
 BOUNDED_R4_PASSIVE_GUARD_GATES: dict[tuple[str, str], dict[str, Any]] = {
-    ("B4_vs_B0_prereq", "mc_4st_muons"): {
-        "kind": "mc_4st",
-        "max_median_rel_dp": 1e-5,
-        "max_abs_net_delta": 2,
-        "max_poca_drifted": 5,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0_prereq", "mc_4st_muons_bwd"): {
-        "kind": "mc_4st",
-        "max_median_rel_dp": 1e-5,
-        "max_abs_net_delta": 2,
-        "max_poca_drifted": 5,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0_prereq", "mc_4st_muons_merge"): {
-        "kind": "mc_4st",
-        "max_median_rel_dp": 1e-5,
-        "max_abs_net_delta": 2,
-        "max_poca_drifted": 5,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0_prereq", "real_data_fasernu04"): {
-        "kind": "rd_4st",
-        "max_median_rel_dp": 1e-4,
-        "max_abs_rel_dp": 0.05,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0_prereq", "real_data_fasernu04_fwd"): {
-        "kind": "rd_4st",
-        "max_median_rel_dp": 1e-4,
-        "max_abs_rel_dp": 0.05,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0", "mc_4st_muons"): {
-        "kind": "mc_4st",
-        "max_median_rel_dp": 1e-5,
-        "max_abs_net_delta": 2,
-        "max_poca_drifted": 5,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0", "mc_4st_muons_bwd"): {
-        "kind": "mc_4st",
-        "max_median_rel_dp": 1e-5,
-        "max_abs_net_delta": 2,
-        "max_poca_drifted": 5,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
-    ("B4_vs_B0", "real_data_fasernu04_fwd"): {
-        "kind": "rd_4st",
-        "max_median_rel_dp": 1e-4,
-        "max_abs_rel_dp": 0.05,
-        "reason": _R4_PASSIVE_GUARD_REASON,
-    },
+    ("B4_vs_B0_prereq", "mc_4st_muons"): dict(_MC_4ST_R4_SPEC),
+    ("B4_vs_B0_prereq", "mc_4st_muons_bwd"): dict(_MC_4ST_R4_SPEC),
+    ("B4_vs_B0_prereq", "mc_4st_muons_merge"): dict(_MC_4ST_R4_SPEC),
+    ("B4_vs_B0_prereq", "real_data_fasernu04"): dict(_RD_4ST_R4_SPEC),
+    ("B4_vs_B0_prereq", "real_data_fasernu04_fwd"): dict(_RD_4ST_R4_SPEC),
+    ("B4_vs_B0", "mc_4st_muons"): dict(_MC_4ST_R4_SPEC),
+    ("B4_vs_B0", "mc_4st_muons_bwd"): dict(_MC_4ST_R4_SPEC),
+    ("B4_vs_B0", "real_data_fasernu04_fwd"): dict(_RD_4ST_R4_SPEC),
 }
 
 PART2_COMPARISON_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("B0_prereq", "B0", "Zero-Drift Gate: MR B0 Prereq vs Master"),
     ("B4", "B0_prereq", "Zero-Drift Gate: Pure MR A OFF (BASE_A) vs MR B0 Prereq"),
+    ("B4", "B0_prereq_aligned_mat", "Zero-Drift Gate: MR A OFF (BASE_A) vs MR B0 Prereq (Aligned Material Map, -4 Passive)"),
     ("B4", "B0", "Zero-Drift Gate: MR A OFF (BASE_A) vs Master"),
     ("B5", "B4", "MR A ON vs MR A OFF (Rotation + Equatorial covPhi, Same IFT Merge Rule)"),
     ("B5", "B1", "MR A ON vs Draft !529 ON"),
@@ -455,6 +445,76 @@ def _inspect_shard_npz_directions(npz_path: Path) -> dict[str, bool]:
     except Exception:
         pass
     return flags
+
+
+def _compute_npz_frame_sanity(npz_path: Path, meta: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Return per-direction frame sanity dicts (`fwd`/`bwd`/`merge`), preferring saved
+    `summary.json` metrics and computing directly from `shard.npz` when absent."""
+    if isinstance(meta, dict) and meta.get("mode") == "overlay":
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(meta, dict):
+        for pref in ("fwd", "bwd", "merge"):
+            fs = meta.get(f"frame_sanity_{pref}")
+            if isinstance(fs, dict) and "n_tracks" in fs:
+                out[pref] = dict(fs)
+    missing_prefs = [p for p in ("fwd", "bwd", "merge") if p not in out]
+    if not missing_prefs:
+        return out
+    try:
+        with np.load(npz_path) as z:
+            files = set(z.files)
+            for pref in missing_prefs:
+                if f"{pref}_trk_p0" not in files:
+                    continue
+                n_trk = int(z[f"{pref}_trk_p0"].size)
+                if n_trk == 0:
+                    out[pref] = {
+                        "n_tracks": 0,
+                        "median_abs_x0_mm": math.nan,
+                        "median_abs_y0_mm": math.nan,
+                        "median_abs_z0_mm": math.nan,
+                        "frac_rmax_lt_95": math.nan,
+                        "n_extrap_x_branches": 0,
+                        "frac_all_extrap_sentinel": None,
+                    }
+                    continue
+                def _med(col_name: str) -> float:
+                    if col_name not in files:
+                        return math.nan
+                    v = z[col_name]
+                    fin = v[np.isfinite(v)]
+                    return float(np.median(np.abs(fin))) if fin.size > 0 else math.nan
+
+                if f"{pref}_trk_rmax" in files:
+                    rm = z[f"{pref}_trk_rmax"]
+                    frac_r95 = float(np.mean(np.isfinite(rm) & (rm < 95.0)))
+                else:
+                    frac_r95 = math.nan
+                x_cols = [
+                    z[f"{pref}_trk_X_at{t}"]
+                    for t in EXTRAP_TARGETS
+                    if f"{pref}_trk_X_at{t}" in files and int(z[f"{pref}_trk_X_at{t}"].size) == n_trk
+                ]
+                if x_cols:
+                    all_sent = np.ones(n_trk, dtype=bool)
+                    for col in x_cols:
+                        all_sent &= (~np.isfinite(col)) | (np.abs(col) >= EXTRAP_SENTINEL)
+                    frac_sent: float | None = float(np.mean(all_sent))
+                else:
+                    frac_sent = None
+                out[pref] = {
+                    "n_tracks": n_trk,
+                    "median_abs_x0_mm": _med(f"{pref}_trk_x0"),
+                    "median_abs_y0_mm": _med(f"{pref}_trk_y0"),
+                    "median_abs_z0_mm": _med(f"{pref}_trk_z0"),
+                    "frac_rmax_lt_95": frac_r95,
+                    "n_extrap_x_branches": len(x_cols),
+                    "frac_all_extrap_sentinel": frac_sent,
+                }
+    except Exception:
+        pass
+    return out
 
 
 def _load_arm_shards(run_dir: Path, arm: str) -> list[dict[str, Any]]:
@@ -894,11 +954,26 @@ def compare_event_by_event(
         "n_lost": int(il.size),
         "net_delta": int(ig.size - il.size),
         "n_charge_flips": 0,
+        "charge_checked_count": 0,
         "n_truth_p_mismatches": 0,
         "n_nan_mismatches_kin": 0,
+        "med_abs_dx0_mm": math.nan,
+        "med_abs_dy0_mm": math.nan,
+        "med_abs_dz0_mm": math.nan,
+        "max_abs_dx0_mm": math.nan,
+        "max_abs_dy0_mm": math.nan,
+        "max_abs_dz0_mm": math.nan,
+        "p95_rel_dp": math.nan,
+        "n_rel_dp_gt_1pct": 0,
+        "n_rel_dp_gt_10pct": 0,
         "n_extrap_compared": 0,
+        "extrap_mask_checked": 0,
         "n_extrap_mask_mismatches": 0,
+        "n_extrap_mask_diffs": 0,
         "max_abs_extrap_mm": math.nan,
+        "poca_gained": 0,
+        "poca_lost": 0,
+        "poca_drifted": 0,
     }
 
     if common.size > 0:
@@ -912,15 +987,31 @@ def compare_event_by_event(
             dp_rel = np.abs(p_t[both_p] - p_r[both_p]) / np.maximum(np.abs(p_r[both_p]), 1e-9)
             out["common_max_abs_rel_dp"] = float(np.max(dp_rel))
             out["common_p95_abs_rel_dp"] = float(np.percentile(dp_rel, 95))
+            out["p95_rel_dp"] = out["common_p95_abs_rel_dp"]
             out["common_median_abs_rel_dp"] = float(np.median(dp_rel))
+            out["n_rel_dp_gt_1pct"] = int(np.sum(dp_rel > 0.01))
+            out["n_rel_dp_gt_10pct"] = int(np.sum(dp_rel > 0.10))
         else:
             out["common_max_abs_rel_dp"] = math.nan
             out["common_p95_abs_rel_dp"] = math.nan
+            out["p95_rel_dp"] = math.nan
             out["common_median_abs_rel_dp"] = math.nan
 
-        for coord, out_k in (("trk_x0", "common_max_abs_dx_mm"), ("trk_y0", "common_max_abs_dy_mm"), ("trk_z0", "common_max_abs_dz_mm")):
-            dmax, mmis, _ = _strict_diff_arrays(arr_test[coord][it], arr_ref[coord][ir])
+        for coord, out_k, max0_k, med0_k in (
+            ("trk_x0", "common_max_abs_dx_mm", "max_abs_dx0_mm", "med_abs_dx0_mm"),
+            ("trk_y0", "common_max_abs_dy_mm", "max_abs_dy0_mm", "med_abs_dy0_mm"),
+            ("trk_z0", "common_max_abs_dz_mm", "max_abs_dz0_mm", "med_abs_dz0_mm"),
+        ):
+            va_c = arr_test[coord][it]
+            vb_c = arr_ref[coord][ir]
+            dmax, mmis, ncmp = _strict_diff_arrays(va_c, vb_c)
             out[out_k] = dmax
+            out[max0_k] = dmax
+            if ncmp > 0:
+                both_c = np.isfinite(va_c) & np.isfinite(vb_c)
+                out[med0_k] = float(np.median(np.abs(va_c[both_c] - vb_c[both_c])))
+            else:
+                out[med0_k] = math.nan
             nan_mis += mmis
 
         # Verify truth momentum consistency on paired keys
@@ -931,6 +1022,7 @@ def compare_event_by_event(
         qt = arr_test["trk_charge"][it]
         qr = arr_ref["trk_charge"][ir]
         q_both = np.isfinite(qt) & np.isfinite(qr)
+        out["charge_checked_count"] = int(np.sum(q_both))
         out["n_charge_flips"] = int(np.sum(q_both & (np.sign(qt) != np.sign(qr))))
 
         # Paired McNemar on charge mis-ID (global & >=1 TeV)
@@ -961,10 +1053,12 @@ def compare_event_by_event(
         max_ex = -1.0
         n_ex_cmp = 0
         ex_mis = 0
+        ex_checked = 0
         for tgt in EXTRAP_TARGETS:
             for q in ("X", "Y"):
                 ek = f"trk_{q}_at{tgt}"
                 if ek in arr_test and ek in arr_ref:
+                    ex_checked += int(common.size)
                     dmax, mmis, ncmp = _strict_diff_arrays(
                         arr_test[ek][it], arr_ref[ek][ir], sentinel=EXTRAP_SENTINEL
                     )
@@ -973,7 +1067,9 @@ def compare_event_by_event(
                         max_ex = max(max_ex, dmax)
                         n_ex_cmp += ncmp
         out["n_extrap_compared"] = n_ex_cmp
+        out["extrap_mask_checked"] = ex_checked
         out["n_extrap_mask_mismatches"] = ex_mis
+        out["n_extrap_mask_diffs"] = ex_mis
         out["max_abs_extrap_mm"] = max_ex if n_ex_cmp > 0 else math.nan
 
     # Fiducial efficiency paired McNemar on common fiducial truth particles
@@ -1040,6 +1136,9 @@ def compare_event_by_event(
                 drifted |= (~np.isfinite(va)) | (~np.isfinite(vb)) | (np.abs(va - vb) > 1e-6)
             poca_cmp["n_drifted"] = int(np.sum(drifted))
         out["poca"] = poca_cmp
+        out["poca_gained"] = poca_gained
+        out["poca_lost"] = poca_lost
+        out["poca_drifted"] = poca_cmp["n_drifted"]
 
     # Strict zero-drift gate covering tracks, charge, NaN masks, extraps, AND POCA vertices!
     poca_info = out.get("poca", {})
@@ -1284,12 +1383,20 @@ def _compare_rd_prefix(
     `(run, eventID, eventTime, eventTimeNSOffset, BCID)` when present (falling back cleanly
     to `(run, eventID)` on legacy archived NPZs) and per-event `cand_idx`."""
     n_common_ev = 0
+    n_common_tracks = 0
     n_ev_only_t = 0
     n_ev_only_r = 0
     n_trk_cnt_diff = 0
     max_dp_rel = math.nan
     drel_chunks: list[np.ndarray] = []
     max_dpos = math.nan
+    max_dx0 = math.nan
+    max_dy0 = math.nan
+    max_dz0 = math.nan
+    n_charge_flips = 0
+    charge_checked_count = 0
+    n_extrap_mask_diffs = 0
+    extrap_mask_checked = 0
     max_poca_diff = math.nan
     n_poca_common = 0
     n_poca_mismatch = 0
@@ -1376,6 +1483,7 @@ def _compare_rd_prefix(
                 continue
 
             compared_tracks_any = True
+            n_common_tracks += int(tkt.size)
             pt = zt[f"{prefix}trk_p0"][ord_t]
             pr = zr[f"{prefix}trk_p0"][ord_r]
             fin_t = np.isfinite(pt)
@@ -1389,13 +1497,40 @@ def _compare_rd_prefix(
                 dmax_p = float(np.max(drel))
                 if track_alignment_ok:
                     max_dp_rel = dmax_p if not math.isfinite(max_dp_rel) else max(max_dp_rel, dmax_p)
-            for ck in (f"{prefix}trk_x0", f"{prefix}trk_y0", f"{prefix}trk_z0"):
+            for ck, cslot in ((f"{prefix}trk_x0", "x0"), (f"{prefix}trk_y0", "y0"), (f"{prefix}trk_z0", "z0")):
                 dmax, mmis, ncmp = _strict_diff_arrays(zt[ck][ord_t], zr[ck][ord_r])
                 if mmis > 0 or ncmp != tkt.size or not math.isfinite(dmax):
                     track_alignment_ok = False
                     max_dpos = math.nan
+                    if cslot == "x0":
+                        max_dx0 = math.nan
+                    elif cslot == "y0":
+                        max_dy0 = math.nan
+                    else:
+                        max_dz0 = math.nan
                 elif track_alignment_ok:
                     max_dpos = dmax if not math.isfinite(max_dpos) else max(max_dpos, dmax)
+                    if cslot == "x0":
+                        max_dx0 = dmax if not math.isfinite(max_dx0) else max(max_dx0, dmax)
+                    elif cslot == "y0":
+                        max_dy0 = dmax if not math.isfinite(max_dy0) else max(max_dy0, dmax)
+                    else:
+                        max_dz0 = dmax if not math.isfinite(max_dz0) else max(max_dz0, dmax)
+            if f"{prefix}trk_charge" in zt and f"{prefix}trk_charge" in zr:
+                qt = zt[f"{prefix}trk_charge"][ord_t]
+                qr = zr[f"{prefix}trk_charge"][ord_r]
+                qb = np.isfinite(qt) & np.isfinite(qr)
+                charge_checked_count += int(np.sum(qb))
+                n_charge_flips += int(np.sum(qb & (np.sign(qt) != np.sign(qr))))
+                if not np.all(qb):
+                    n_charge_flips += int(np.sum(~qb))
+            for tgt in EXTRAP_TARGETS:
+                for q in ("X", "Y"):
+                    ek = f"{prefix}trk_{q}_at{tgt}"
+                    if ek in zt and ek in zr:
+                        extrap_mask_checked += int(tkt.size)
+                        _, mmis_e, _ = _strict_diff_arrays(zt[ek][ord_t], zr[ek][ord_r], sentinel=EXTRAP_SENTINEL)
+                        n_extrap_mask_diffs += mmis_e
 
     poca_ok = n_poca_mismatch == 0 and (
         n_poca_common == 0 or (math.isfinite(max_poca_diff) and max_poca_diff < 1e-5)
@@ -1410,6 +1545,8 @@ def _compare_rd_prefix(
         and n_ev_only_t == 0
         and n_ev_only_r == 0
         and n_trk_cnt_diff == 0
+        and n_charge_flips == 0
+        and n_extrap_mask_diffs == 0
         and poca_ok
         and math.isfinite(max_dp_rel)
         and max_dp_rel < 1e-6
@@ -1429,6 +1566,7 @@ def _compare_rd_prefix(
         median_dp_rel = math.nan
         p95_dp_rel = math.nan
     return {
+        "shard_tags_match": shard_tags_match,
         "n_shards_compared": n_shards_with_prefix,
         "event_key_fields": event_key_fields,
         "presence_mismatch": presence_mismatch,
@@ -1436,6 +1574,7 @@ def _compare_rd_prefix(
         "track_alignment_ok": track_alignment_ok,
         "compared_tracks_any": compared_tracks_any,
         "n_common_events": n_common_ev,
+        "n_common_tracks": n_common_tracks,
         "n_events_only_test": n_ev_only_t,
         "n_events_only_ref": n_ev_only_r,
         "n_track_count_diffs": n_trk_cnt_diff,
@@ -1443,6 +1582,13 @@ def _compare_rd_prefix(
         "median_abs_rel_dp": median_dp_rel,
         "p95_abs_rel_dp": p95_dp_rel,
         "max_abs_dpos_mm": max_dpos,
+        "max_abs_dx0_mm": max_dx0,
+        "max_abs_dy0_mm": max_dy0,
+        "max_abs_dz0_mm": max_dz0,
+        "n_charge_flips": n_charge_flips,
+        "charge_checked_count": charge_checked_count,
+        "n_extrap_mask_diffs": n_extrap_mask_diffs,
+        "extrap_mask_checked": extrap_mask_checked,
         "n_poca_common": n_poca_common,
         "n_poca_mismatches": n_poca_mismatch,
         "max_abs_poca_diff": max_poca_diff,
@@ -1572,7 +1718,7 @@ def _resolve_expected_shards_for_gates(
     if isinstance(summary.get("expected_shards"), list) and summary["expected_shards"]:
         return list(summary["expected_shards"])
     suite = summary.get("suite")
-    if isinstance(suite, str) and suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+    if isinstance(suite, str) and suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"):
         _, suite_shards = build_suite_shards(suite)
         exp_n = expected_shards_per_arm if expected_shards_per_arm is not None else summary.get("expected_shards_per_arm")
         if exp_n is None or int(exp_n) == len(suite_shards):
@@ -1706,7 +1852,7 @@ def evaluate_strict_gates(
                 f"branch_length_mismatches:{arm}({a_data['total_branch_length_mismatches']})"
             )
 
-        # Always verify shard identity on shard_specs_observed when present (even without frozen suite)
+        # Always verify shard identity AND frame sanity on shard_specs_observed when present
         obs_specs = a_data.get("shard_specs_observed")
         if isinstance(obs_specs, dict):
             for ob_tag, ob in sorted(obs_specs.items()):
@@ -1720,6 +1866,32 @@ def evaluate_strict_gates(
                     violations.append(
                         f"shard_identity_mismatch:{arm}:{ob_tag}:shard_tag(meta={ob['shard_tag']},dir={ob_tag})"
                     )
+                # Frame sanity gate (P1-3): catches (z, y, -x) axis swap & propagator sentinel blowup!
+                if ob.get("mode") != "overlay" and isinstance(ob.get("frame_sanity"), dict):
+                    for dname in ("fwd", "bwd", "merge"):
+                        fs = ob["frame_sanity"].get(dname)
+                        if not isinstance(fs, dict):
+                            continue
+                        n_trk_fs = int(fs.get("n_tracks") or 0)
+                        if n_trk_fs < 20:
+                            continue
+                        med_x0 = _to_float(fs.get("median_abs_x0_mm"))
+                        if not math.isfinite(med_x0) or med_x0 > 200.0:
+                            violations.append(
+                                f"frame_sanity_fail:{arm}:{ob_tag}:{dname}:median_abs_x0_mm={med_x0}"
+                            )
+                        frac_r95 = _to_float(fs.get("frac_rmax_lt_95"))
+                        if not math.isfinite(frac_r95) or frac_r95 <= 0.0:
+                            violations.append(
+                                f"frame_sanity_fail:{arm}:{ob_tag}:{dname}:frac_rmax_lt_95={frac_r95}"
+                            )
+                        frac_sent_raw = fs.get("frac_all_extrap_sentinel")
+                        if frac_sent_raw is not None or int(fs.get("n_extrap_x_branches") or 0) > 0:
+                            frac_sent = _to_float(frac_sent_raw)
+                            if not math.isfinite(frac_sent) or frac_sent > 0.25:
+                                violations.append(
+                                    f"frame_sanity_fail:{arm}:{ob_tag}:{dname}:frac_all_extrap_sentinel={frac_sent}"
+                                )
 
         # Exact expected shard tags, input_file, skip, nevents, and per-shard directions when suite/manifest frozen
         if exp_shard_by_tag:
@@ -2001,35 +2173,152 @@ def evaluate_strict_gates(
     return violations
 
 
+def _req_int(d: dict[str, Any] | None, *keys: str) -> int | None:
+    if not isinstance(d, dict):
+        return None
+    for k in keys:
+        if k in d and d[k] is not None and not isinstance(d[k], bool):
+            try:
+                fv = float(d[k])
+                if math.isfinite(fv):
+                    return int(fv)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _req_finite_float(d: dict[str, Any] | None, *keys: str) -> float | None:
+    if not isinstance(d, dict):
+        return None
+    for k in keys:
+        if k in d and d[k] is not None and not isinstance(d[k], bool):
+            try:
+                fv = float(d[k])
+                if math.isfinite(fv):
+                    return fv
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def _evaluate_bounded_r4_gate(
     pair_key: str, grp_key: str, g_val: dict[str, Any]
 ) -> tuple[bool, str]:
-    """Evaluate a quantitative bounded gate for FASERNU-04 4-station entries affected by
-    MR A C7 R4's passive-surface mismatch guard. Never blindly exempts: fails closed if
-    median |dp/p|, net track delta, POCA drift, or real-data event/track closure exceeds bounds."""
+    """Evaluate a hardened, fail-closed quantitative bounded gate for FASERNU-04 4-station
+    entries affected by MR A C7 R4's passive-surface mismatch guard.
+
+    FAIL-CLOSED: Rejects if ANY required field is missing/None/NaN, or if ANY bound fails
+    (individual gained & lost, charge flips & charge coverage, median/max position shifts,
+    extrapolation validity mask diffs & coverage, POCA gain/loss/drift, momentum median/p95/tail,
+    and real-data event/track/position/charge/extrap closure).
+    """
     spec = BOUNDED_R4_PASSIVE_GUARD_GATES[(pair_key, grp_key)]
     if g_val.get("zero_drift_pass", False):
         return True, "zero_drift_exact"
 
     kind = spec["kind"]
     if kind == "mc_4st":
-        med_dp = _to_float(g_val.get("common_median_abs_rel_dp"))
-        gained = g_val.get("n_gained")
-        lost = g_val.get("n_lost")
-        poca_dr = (g_val.get("poca") or {}).get("n_drifted", 0)
-        nan_mis = int(g_val.get("n_nan_mismatches_kin") or 0)
-        tp_mis = int(g_val.get("n_truth_p_mismatches") or 0)
-        if gained is None or lost is None:
-            return False, "bounded_r4_missing_gained_lost"
-        net_abs = abs(int(gained) - int(lost))
-        poca_dr_i = int(poca_dr) if poca_dr is not None else 0
         reasons: list[str] = []
-        if not math.isfinite(med_dp) or med_dp > float(spec["max_median_rel_dp"]):
+        n_common = _req_int(g_val, "n_common_matched")
+        gained = _req_int(g_val, "n_gained")
+        lost = _req_int(g_val, "n_lost")
+        q_flips = _req_int(g_val, "n_charge_flips")
+        q_checked = _req_int(g_val, "charge_checked_count")
+        med_dx0 = _req_finite_float(g_val, "med_abs_dx0_mm")
+        med_dy0 = _req_finite_float(g_val, "med_abs_dy0_mm")
+        max_dx0 = _req_finite_float(g_val, "max_abs_dx0_mm", "common_max_abs_dx_mm")
+        max_dy0 = _req_finite_float(g_val, "max_abs_dy0_mm", "common_max_abs_dy_mm")
+        max_dz0 = _req_finite_float(g_val, "max_abs_dz0_mm", "common_max_abs_dz_mm")
+        ex_checked = _req_int(g_val, "extrap_mask_checked")
+        ex_diffs = _req_int(g_val, "n_extrap_mask_diffs", "n_extrap_mask_mismatches")
+        med_dp = _req_finite_float(g_val, "common_median_abs_rel_dp")
+        p95_dp = _req_finite_float(g_val, "p95_rel_dp", "common_p95_abs_rel_dp")
+        n_gt10 = _req_int(g_val, "n_rel_dp_gt_10pct")
+        nan_mis = _req_int(g_val, "n_nan_mismatches_kin")
+        tp_mis = _req_int(g_val, "n_truth_p_mismatches")
+        poca = g_val.get("poca")
+        poca_lost = _req_int(poca, "n_lost") if isinstance(poca, dict) else None
+        poca_gained = _req_int(poca, "n_gained") if isinstance(poca, dict) else None
+        poca_dr = _req_int(poca, "n_drifted") if isinstance(poca, dict) else None
+
+        # Fail closed on ANY missing/None/NaN required field
+        for fname, fval in (
+            ("n_common_matched", n_common),
+            ("n_gained", gained),
+            ("n_lost", lost),
+            ("n_charge_flips", q_flips),
+            ("charge_checked_count", q_checked),
+            ("med_abs_dx0_mm", med_dx0),
+            ("med_abs_dy0_mm", med_dy0),
+            ("max_abs_dx0_mm", max_dx0),
+            ("max_abs_dy0_mm", max_dy0),
+            ("max_abs_dz0_mm", max_dz0),
+            ("extrap_mask_checked", ex_checked),
+            ("n_extrap_mask_diffs", ex_diffs),
+            ("common_median_abs_rel_dp", med_dp),
+            ("p95_rel_dp", p95_dp),
+            ("n_rel_dp_gt_10pct", n_gt10),
+            ("n_nan_mismatches_kin", nan_mis),
+            ("n_truth_p_mismatches", tp_mis),
+            ("poca.n_lost", poca_lost),
+            ("poca.n_gained", poca_gained),
+            ("poca.n_drifted", poca_dr),
+        ):
+            if fval is None:
+                reasons.append(f"missing:{fname}")
+
+        if reasons:
+            return False, "bounded_r4_missing_fields:" + ";".join(reasons)
+
+        assert (
+            n_common is not None and gained is not None and lost is not None
+            and q_flips is not None and q_checked is not None
+            and med_dx0 is not None and med_dy0 is not None
+            and max_dx0 is not None and max_dy0 is not None and max_dz0 is not None
+            and ex_checked is not None and ex_diffs is not None
+            and med_dp is not None and p95_dp is not None and n_gt10 is not None
+            and nan_mis is not None and tp_mis is not None
+            and poca_lost is not None and poca_gained is not None and poca_dr is not None
+        )
+
+        if n_common <= 0:
+            reasons.append(f"n_common={n_common}<=0")
+        if gained > int(spec["max_gained"]):
+            reasons.append(f"gained={gained}>{spec['max_gained']}")
+        if lost > int(spec["max_lost"]):
+            reasons.append(f"lost={lost}>{spec['max_lost']}")
+        if abs(gained - lost) > int(spec["max_abs_net_delta"]):
+            reasons.append(f"abs_net={abs(gained - lost)}>{spec['max_abs_net_delta']}")
+        if q_checked != n_common:
+            reasons.append(f"q_checked={q_checked}!=n_common={n_common}")
+        if q_flips > int(spec["max_charge_flips"]):
+            reasons.append(f"q_flips={q_flips}>{spec['max_charge_flips']}")
+        if med_dx0 > float(spec["max_med_abs_dx0_mm"]):
+            reasons.append(f"med_dx0={med_dx0}>{spec['max_med_abs_dx0_mm']}")
+        if med_dy0 > float(spec["max_med_abs_dy0_mm"]):
+            reasons.append(f"med_dy0={med_dy0}>{spec['max_med_abs_dy0_mm']}")
+        if max_dx0 > float(spec["max_abs_dx0_mm"]):
+            reasons.append(f"max_dx0={max_dx0}>{spec['max_abs_dx0_mm']}")
+        if max_dy0 > float(spec["max_abs_dy0_mm"]):
+            reasons.append(f"max_dy0={max_dy0}>{spec['max_abs_dy0_mm']}")
+        if max_dz0 > float(spec["max_abs_dz0_mm"]):
+            reasons.append(f"max_dz0={max_dz0}>{spec['max_abs_dz0_mm']}")
+        if ex_checked <= 0:
+            reasons.append(f"ex_checked={ex_checked}<=0")
+        if ex_diffs > int(spec["max_extrap_mask_diffs"]):
+            reasons.append(f"ex_diffs={ex_diffs}>{spec['max_extrap_mask_diffs']}")
+        if poca_lost > int(spec["max_poca_lost"]):
+            reasons.append(f"poca_lost={poca_lost}>{spec['max_poca_lost']}")
+        if poca_gained > int(spec["max_poca_gained"]):
+            reasons.append(f"poca_gained={poca_gained}>{spec['max_poca_gained']}")
+        if poca_dr > int(spec["max_poca_drifted"]):
+            reasons.append(f"poca_dr={poca_dr}>{spec['max_poca_drifted']}")
+        if med_dp > float(spec["max_median_rel_dp"]):
             reasons.append(f"med_dp={med_dp}>{spec['max_median_rel_dp']}")
-        if net_abs > int(spec["max_abs_net_delta"]):
-            reasons.append(f"abs_net={net_abs}>{spec['max_abs_net_delta']}")
-        if poca_dr_i > int(spec["max_poca_drifted"]):
-            reasons.append(f"poca_dr={poca_dr_i}>{spec['max_poca_drifted']}")
+        if p95_dp > float(spec["max_p95_rel_dp"]):
+            reasons.append(f"p95_dp={p95_dp}>{spec['max_p95_rel_dp']}")
+        if n_gt10 > int(spec["max_n_rel_dp_gt_10pct"]):
+            reasons.append(f"n_gt10pct={n_gt10}>{spec['max_n_rel_dp_gt_10pct']}")
         if nan_mis > 0:
             reasons.append(f"nan_mis={nan_mis}")
         if tp_mis > 0:
@@ -2045,24 +2334,60 @@ def _evaluate_bounded_r4_gate(
                 errs.append(f"{tag}:shard_tags_mismatch")
             if blk.get("presence_mismatch") is True:
                 errs.append(f"{tag}:presence_mismatch")
-            if blk.get("event_alignment_ok") is False:
+            if blk.get("event_alignment_ok") is not True:
                 errs.append(f"{tag}:event_align_fail")
-            if blk.get("track_alignment_ok") is False:
+            if blk.get("track_alignment_ok") is not True:
                 errs.append(f"{tag}:track_align_fail")
-            if int(blk.get("n_common_events") or 0) <= 0:
+            n_ev_c = _req_int(blk, "n_common_events")
+            n_trk_c = _req_int(blk, "n_common_tracks")
+            n_only_t = _req_int(blk, "n_events_only_test")
+            n_only_r = _req_int(blk, "n_events_only_ref")
+            n_cnt_d = _req_int(blk, "n_track_count_diffs")
+            med_dp = _req_finite_float(blk, "median_abs_rel_dp")
+            max_dp = _req_finite_float(blk, "max_abs_rel_dp")
+            max_dpos = _req_finite_float(blk, "max_abs_dpos_mm")
+            max_dx0 = _req_finite_float(blk, "max_abs_dx0_mm")
+            max_dy0 = _req_finite_float(blk, "max_abs_dy0_mm")
+            max_dz0 = _req_finite_float(blk, "max_abs_dz0_mm")
+            q_flips = _req_int(blk, "n_charge_flips")
+            q_checked = _req_int(blk, "charge_checked_count")
+            ex_diffs = _req_int(blk, "n_extrap_mask_diffs")
+            ex_checked = _req_int(blk, "extrap_mask_checked")
+            if n_ev_c is None or n_ev_c <= 0:
                 errs.append(f"{tag}:no_common_events")
-            if int(blk.get("n_events_only_test") or 0) != 0:
-                errs.append(f"{tag}:n_only_test={blk.get('n_events_only_test')}")
-            if int(blk.get("n_events_only_ref") or 0) != 0:
-                errs.append(f"{tag}:n_only_ref={blk.get('n_events_only_ref')}")
-            if int(blk.get("n_track_count_diffs") or 0) != 0:
-                errs.append(f"{tag}:trk_cnt_diff={blk.get('n_track_count_diffs')}")
-            med_dp = _to_float(blk.get("median_abs_rel_dp"))
-            max_dp = _to_float(blk.get("max_abs_rel_dp"))
-            if not math.isfinite(med_dp) or med_dp > float(spec["max_median_rel_dp"]):
+            if n_only_t is None or n_only_t != 0:
+                errs.append(f"{tag}:n_only_test={n_only_t}")
+            if n_only_r is None or n_only_r != 0:
+                errs.append(f"{tag}:n_only_ref={n_only_r}")
+            if n_cnt_d is None or n_cnt_d != 0:
+                errs.append(f"{tag}:trk_cnt_diff={n_cnt_d}")
+            if med_dp is None or med_dp > float(spec["max_median_rel_dp"]):
                 errs.append(f"{tag}:med_dp={med_dp}>{spec['max_median_rel_dp']}")
-            if not math.isfinite(max_dp) or max_dp > float(spec["max_abs_rel_dp"]):
+            if max_dp is None or max_dp > float(spec["max_abs_rel_dp"]):
                 errs.append(f"{tag}:max_dp={max_dp}>{spec['max_abs_rel_dp']}")
+            pos_lim = float(spec.get("max_abs_dpos_mm", spec["max_abs_dx0_mm"]))
+            if max_dpos is None or max_dpos > pos_lim:
+                errs.append(f"{tag}:max_dpos={max_dpos}>{pos_lim}")
+            if max_dx0 is None or max_dx0 > float(spec["max_abs_dx0_mm"]):
+                errs.append(f"{tag}:max_dx0={max_dx0}>{spec['max_abs_dx0_mm']}")
+            if max_dy0 is None or max_dy0 > float(spec.get("max_abs_dy0_mm", pos_lim)):
+                errs.append(f"{tag}:max_dy0={max_dy0}>{spec.get('max_abs_dy0_mm', pos_lim)}")
+            if max_dz0 is None or max_dz0 > float(spec.get("max_abs_dz0_mm", pos_lim)):
+                errs.append(f"{tag}:max_dz0={max_dz0}>{spec.get('max_abs_dz0_mm', pos_lim)}")
+            has_tracks = (
+                (n_trk_c > 0)
+                if n_trk_c is not None
+                else (bool(blk.get("compared_tracks_any")) or (n_ev_c is not None and n_ev_c > 0))
+            )
+            if has_tracks:
+                if q_checked is None or q_checked <= 0:
+                    errs.append(f"{tag}:q_checked={q_checked}<=0")
+                if ex_checked is None or ex_checked <= 0:
+                    errs.append(f"{tag}:ex_checked={ex_checked}<=0")
+            if q_flips is None or q_flips > int(spec["max_charge_flips"]):
+                errs.append(f"{tag}:q_flips={q_flips}>{spec['max_charge_flips']}")
+            if ex_diffs is None or ex_diffs > int(spec["max_extrap_mask_diffs"]):
+                errs.append(f"{tag}:ex_diffs={ex_diffs}>{spec['max_extrap_mask_diffs']}")
             return errs
 
         errs = _check_rd_block(g_val, "fwd")
@@ -2159,25 +2484,66 @@ def check_pairwise_csv_strict(csv_path: Path) -> list[str]:
                 spec = BOUNDED_R4_PASSIVE_GUARD_GATES[(pair, grp)]
                 med_dp = _to_float(row.get("common_median_abs_rel_dp"))
                 max_dp = _to_float(row.get("common_max_abs_rel_dp"))
+                p95_dp = _to_float(row.get("common_p95_abs_rel_dp"))
+                max_dx = _to_float(row.get("common_max_abs_dx_mm"))
+                def _req_csv_int(key: str) -> int | None:
+                    raw = row.get(key)
+                    if raw is None or str(raw).strip() in ("", "None", "nan", "NaN"):
+                        return None
+                    try:
+                        fv = float(raw)
+                        return int(fv) if math.isfinite(fv) else None
+                    except (TypeError, ValueError):
+                        return None
+
+                q_flips = _req_csv_int("n_charge_flips")
                 if spec["kind"] == "mc_4st":
-                    g_i = int(float(row["n_gained"])) if row.get("n_gained") not in (None, "", "None") else None
-                    l_i = int(float(row["n_lost"])) if row.get("n_lost") not in (None, "", "None") else None
-                    p_dr = int(float(row["poca_drifted"])) if row.get("poca_drifted") not in (None, "", "None") else 0
+                    g_i = _req_csv_int("n_gained")
+                    l_i = _req_csv_int("n_lost")
+                    p_dr = _req_csv_int("poca_drifted")
+                    ex_d = _req_csv_int("n_extrap_mask_diffs")
+                    gt10 = _req_csv_int("n_rel_dp_gt_10pct")
+                    p_lost = _req_csv_int("poca_lost")
+                    p_gain = _req_csv_int("poca_gained")
                     if (
                         math.isfinite(med_dp)
                         and med_dp <= float(spec["max_median_rel_dp"])
+                        and math.isfinite(p95_dp)
+                        and p95_dp <= float(spec["max_p95_rel_dp"])
+                        and math.isfinite(max_dx)
+                        and max_dx <= float(spec["max_abs_dx0_mm"])
                         and g_i is not None
                         and l_i is not None
+                        and g_i <= int(spec["max_gained"])
+                        and l_i <= int(spec["max_lost"])
                         and abs(g_i - l_i) <= int(spec["max_abs_net_delta"])
+                        and q_flips is not None
+                        and q_flips <= int(spec["max_charge_flips"])
+                        and p_dr is not None
                         and p_dr <= int(spec["max_poca_drifted"])
+                        and p_lost is not None
+                        and p_lost <= int(spec["max_poca_lost"])
+                        and p_gain is not None
+                        and p_gain <= int(spec["max_poca_gained"])
+                        and ex_d is not None
+                        and ex_d <= int(spec["max_extrap_mask_diffs"])
+                        and gt10 is not None
+                        and gt10 <= int(spec["max_n_rel_dp_gt_10pct"])
                     ):
                         continue
                 elif spec["kind"] == "rd_4st":
+                    ex_d = _req_csv_int("n_extrap_mask_diffs")
                     if (
                         math.isfinite(med_dp)
                         and med_dp <= float(spec["max_median_rel_dp"])
                         and math.isfinite(max_dp)
                         and max_dp <= float(spec["max_abs_rel_dp"])
+                        and math.isfinite(max_dx)
+                        and max_dx <= float(spec.get("max_abs_dpos_mm", spec["max_abs_dx0_mm"]))
+                        and q_flips is not None
+                        and q_flips <= int(spec["max_charge_flips"])
+                        and ex_d is not None
+                        and ex_d <= int(spec["max_extrap_mask_diffs"])
                     ):
                         continue
             violations.append(
@@ -2827,7 +3193,7 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         default=None,
-        choices=("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"),
+        choices=("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"),
         help="Validation suite preset (auto-detected from run_dir/manifest.json when omitted)",
     )
     parser.add_argument("--arms", nargs="+", default=None, help="Arms to aggregate (defaults to manifest.json, --suite, or all arms found)")
@@ -2875,7 +3241,7 @@ def main() -> int:
         expected_arms = list(manifest_data["arms"])
         extra_found = [a for a in found_dirs if a not in expected_arms]
         arms_to_scan = expected_arms + extra_found
-    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"):
         suite_def_arms, _ = build_suite_shards(effective_suite)
         expected_arms = list(suite_def_arms)
         arms_to_scan = list(suite_def_arms)
@@ -2888,7 +3254,7 @@ def main() -> int:
         expected_shards_per_arm: int | None = int(args.expected_shards)
     elif manifest_data.get("n_shards_per_arm") is not None:
         expected_shards_per_arm = int(manifest_data["n_shards_per_arm"])
-    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"):
         expected_shards_per_arm = len(build_suite_shards(effective_suite)[1])
     else:
         expected_shards_per_arm = None
@@ -2896,7 +3262,7 @@ def main() -> int:
     expected_shards_list: list[dict[str, Any]] | None = None
     if isinstance(manifest_data.get("shards"), list) and manifest_data["shards"]:
         expected_shards_list = list(manifest_data["shards"])
-    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"):
+    elif effective_suite in ("v2_part1", "v2_part2", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"):
         _, suite_shards = build_suite_shards(effective_suite)
         if expected_shards_per_arm is None or expected_shards_per_arm == len(suite_shards):
             expected_shards_list = suite_shards
@@ -2951,6 +3317,7 @@ def main() -> int:
         for r in recs:
             tag = str(r["meta"].get("shard_tag", ""))
             dflags = _inspect_shard_npz_directions(r["npz_path"])
+            fs_map = _compute_npz_frame_sanity(r["npz_path"], r["meta"])
             shard_specs_obs[tag] = {
                 "arm": r["meta"].get("arm"),
                 "shard_tag": r["meta"].get("shard_tag"),
@@ -2959,9 +3326,12 @@ def main() -> int:
                 "nevents_requested": r["meta"].get("nevents_requested", r["meta"].get("nevents")),
                 "mode": r["meta"].get("mode"),
                 "group": r["meta"].get("group"),
+                "ntup_readout_mode": r["meta"].get("ntup_readout_mode"),
+                "ntup_readout_acts_rotation": r["meta"].get("ntup_readout_acts_rotation"),
                 "has_fwd": dflags["fwd"],
                 "has_bwd": dflags["bwd"],
                 "has_merge": dflags["merge"],
+                "frame_sanity": fs_map,
             }
         arm_out: dict[str, Any] = {
             "n_shards_ok": len(recs),
@@ -3148,8 +3518,10 @@ def main() -> int:
         w.writerow([
             "pair", "group", "n_common_matched", "n_gained", "n_lost", "net_delta",
             "common_median_abs_rel_dp", "common_max_abs_rel_dp", "common_p95_abs_rel_dp",
-            "common_max_abs_dx_mm", "n_charge_flips", "max_abs_extrap_mm",
-            "poca_common_valid", "poca_drifted", "qmis_ge1TeV_mcnemar_p", "zero_drift_pass",
+            "n_rel_dp_gt_1pct", "n_rel_dp_gt_10pct",
+            "common_max_abs_dx_mm", "n_charge_flips", "n_extrap_mask_diffs", "max_abs_extrap_mm",
+            "poca_common_valid", "poca_gained", "poca_lost", "poca_drifted",
+            "qmis_ge1TeV_mcnemar_p", "zero_drift_pass",
         ])
         for pair_key, pv in summary["pairwise_comparisons"].items():
             for grp, g in pv.items():
@@ -3164,9 +3536,11 @@ def main() -> int:
                     g.get("common_median_abs_rel_dp", g.get("median_abs_rel_dp")),
                     g.get("common_max_abs_rel_dp", g.get("max_abs_rel_dp")),
                     g.get("common_p95_abs_rel_dp", g.get("p95_abs_rel_dp")),
-                    g.get("common_max_abs_dx_mm", g.get("max_abs_dpos_mm")),
-                    g.get("n_charge_flips"), g.get("max_abs_extrap_mm"),
-                    poca.get("n_common_valid"), poca.get("n_drifted"),
+                    g.get("n_rel_dp_gt_1pct"), g.get("n_rel_dp_gt_10pct"),
+                    g.get("common_max_abs_dx_mm", g.get("max_abs_dpos_mm", g.get("max_abs_dx0_mm"))),
+                    g.get("n_charge_flips"), g.get("n_extrap_mask_diffs", g.get("n_extrap_mask_mismatches")),
+                    g.get("max_abs_extrap_mm"),
+                    poca.get("n_common_valid"), poca.get("n_gained"), poca.get("n_lost"), poca.get("n_drifted"),
                     qm_hi.get("p_value", g.get("mcnemar_p_value")),
                     g.get("zero_drift_pass"),
                 ])

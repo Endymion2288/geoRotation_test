@@ -1,4 +1,4 @@
-From 9665b21411965669a63025b07c9f3cc6654c9016 Mon Sep 17 00:00:00 2001
+From d2f268ae3adfa93be6bea002e34bb304207e3ff5 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:49:13 +0100
 Subject: [PATCH] fix(seeding): harden CircleFit/CircleFitTrackSeedTool MT

@@ -948,6 +948,57 @@ def verify_roundtrip(
     return rt
 
 
+def compute_frame_sanity(arr: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Compute per-direction coordinate-frame sanity metrics (catches (z,y,-x) swaps & sentinel blowups)."""
+    n_trk = int(arr["trk_p0"].size) if "trk_p0" in arr else 0
+    if n_trk == 0:
+        return {
+            "n_tracks": 0,
+            "median_abs_x0_mm": math.nan,
+            "median_abs_y0_mm": math.nan,
+            "median_abs_z0_mm": math.nan,
+            "frac_rmax_lt_95": math.nan,
+            "n_extrap_x_branches": 0,
+            "frac_all_extrap_sentinel": None,
+        }
+
+    def _med_abs(key: str) -> float:
+        if key not in arr:
+            return math.nan
+        v = arr[key]
+        fin = v[np.isfinite(v)]
+        return float(np.median(np.abs(fin))) if fin.size > 0 else math.nan
+
+    if "trk_rmax" in arr and arr["trk_rmax"].size == n_trk:
+        rm = arr["trk_rmax"]
+        frac_r95 = float(np.mean(np.isfinite(rm) & (rm < 95.0)))
+    else:
+        frac_r95 = math.nan
+
+    x_cols = [
+        arr[f"trk_X_at{tgt}"]
+        for tgt in EXTRAP_TARGETS + PIXELPS_TARGETS
+        if f"trk_X_at{tgt}" in arr and arr[f"trk_X_at{tgt}"].size == n_trk
+    ]
+    if x_cols:
+        all_sent = np.ones(n_trk, dtype=bool)
+        for col in x_cols:
+            all_sent &= (~np.isfinite(col)) | (np.abs(col) >= EXTRAP_SENTINEL)
+        frac_sent: float | None = float(np.mean(all_sent))
+    else:
+        frac_sent = None
+
+    return {
+        "n_tracks": n_trk,
+        "median_abs_x0_mm": _med_abs("trk_x0"),
+        "median_abs_y0_mm": _med_abs("trk_y0"),
+        "median_abs_z0_mm": _med_abs("trk_z0"),
+        "frac_rmax_lt_95": frac_r95,
+        "n_extrap_x_branches": len(x_cols),
+        "frac_all_extrap_sentinel": frac_sent,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", required=True, choices=("mc_3st", "mc_4st", "overlay", "real_data"))
@@ -978,6 +1029,9 @@ def main() -> int:
     parser.add_argument("--ablation-switches-json", default="", help="JSON dict of Part 1 B1 ablation switches")
     parser.add_argument("--reco-extra-json", default="", help="JSON list of reco_extra CLI flags")
     parser.add_argument("--ntup-extra-json", default="", help="JSON list of ntup_extra CLI flags")
+    parser.add_argument("--material-map", default="", help="Optional explicit material map JSON override path")
+    parser.add_argument("--ntup-readout-mode", default="", help="Ntuple readout mode (native, inject_b1_rot, compat_shim, overlay)")
+    parser.add_argument("--ntup-readout-acts-rotation", default="", help="Whether ActsGeometryRotation was active during ntuple readout (true/false)")
     parser.add_argument("--out-npz", type=Path, required=True)
     parser.add_argument("--out-summary", type=Path, required=True)
     args = parser.parse_args()
@@ -1020,6 +1074,15 @@ def main() -> int:
     )
     reco_extra = json.loads(args.reco_extra_json) if args.reco_extra_json and args.reco_extra_json.strip() else []
     ntup_extra = json.loads(args.ntup_extra_json) if args.ntup_extra_json and args.ntup_extra_json.strip() else []
+    material_map = args.material_map.strip() or None
+    ntup_readout_mode = args.ntup_readout_mode.strip() or None
+    ntup_rot_raw = args.ntup_readout_acts_rotation.strip().lower()
+    if ntup_rot_raw in ("true", "1", "yes"):
+        ntup_readout_acts_rotation: bool | None = True
+    elif ntup_rot_raw in ("false", "0", "no"):
+        ntup_readout_acts_rotation = False
+    else:
+        ntup_readout_acts_rotation = None
 
     timing = parse_time_v(args.reco_time)
     if args.log_summary is not None and args.log_summary.is_file():
@@ -1060,6 +1123,13 @@ def main() -> int:
         "ablation_switches": ablation_switches,
         "reco_extra": reco_extra,
         "ntup_extra": ntup_extra,
+        "material_map": material_map,
+        "ntup_readout_mode": ntup_readout_mode or cli_status.get("ntup_readout_mode"),
+        "ntup_readout_acts_rotation": (
+            ntup_readout_acts_rotation
+            if ntup_readout_acts_rotation is not None
+            else cli_status.get("ntup_readout_acts_rotation")
+        ),
         "b1_raw_ntup_rc": args.b1_raw_ntup_rc,
         "raw_reco_cond_bug_rc": args.raw_reco_cond_bug_rc,
         "raw_ntup_overflow_bug_rc": args.raw_ntup_overflow_bug_rc,
@@ -1091,6 +1161,9 @@ def main() -> int:
         summary["n_valid_poca_fwd"] = fwd_diag["n_valid_poca"]
         summary["branch_length_mismatches_fwd"] = fwd_diag["branch_length_mismatches"]
         summary["present_pixelps_targets"] = fwd_diag["present_pixelps_targets"]
+        fs_fwd = compute_frame_sanity(fwd)
+        summary["frame_sanity_fwd"] = fs_fwd
+        frame_sanity_all: dict[str, Any] = {"fwd": fs_fwd}
 
         if args.phys_bwd is not None and args.phys_bwd.is_file():
             bwd, bwd_diag = _extract_mc_tree(args.phys_bwd, args.skip, args.nevents, args.mode)
@@ -1100,6 +1173,9 @@ def main() -> int:
             summary["n_matched_bwd"] = int(np.sum(bwd["trk_matched"] == 1))
             summary["n_valid_poca_bwd"] = bwd_diag["n_valid_poca"]
             summary["branch_length_mismatches_bwd"] = bwd_diag["branch_length_mismatches"]
+            fs_bwd = compute_frame_sanity(bwd)
+            summary["frame_sanity_bwd"] = fs_bwd
+            frame_sanity_all["bwd"] = fs_bwd
 
         if args.phys_merge is not None and args.phys_merge.is_file():
             mrg, mrg_diag = _extract_mc_tree(args.phys_merge, args.skip, args.nevents, args.mode)
@@ -1109,6 +1185,11 @@ def main() -> int:
             summary["n_matched_merge"] = int(np.sum(mrg["trk_matched"] == 1))
             summary["n_valid_poca_merge"] = mrg_diag["n_valid_poca"]
             summary["branch_length_mismatches_merge"] = mrg_diag["branch_length_mismatches"]
+            fs_mrg = compute_frame_sanity(mrg)
+            summary["frame_sanity_merge"] = fs_mrg
+            frame_sanity_all["merge"] = fs_mrg
+
+        summary["frame_sanity"] = frame_sanity_all
 
         if args.phys_roundtrip_opp is not None and args.phys_roundtrip_opp.is_file():
             opp, _ = _extract_mc_tree(args.phys_roundtrip_opp, args.skip, args.nevents, args.mode)

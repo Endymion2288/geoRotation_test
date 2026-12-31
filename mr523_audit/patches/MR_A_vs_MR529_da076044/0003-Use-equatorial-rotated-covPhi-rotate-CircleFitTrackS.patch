@@ -1,4 +1,4 @@
-From 1b627b1b186a340ca60bf6547cf4b5d2d5fb9e72 Mon Sep 17 00:00:00 2001
+From 79fa5866fe450f36edf5fc7ead8473ba0aeadbb0 Mon Sep 17 00:00:00 2001
 From: Endymion in lxplus <chengx22@mails.tsinghua.edu.cn>
 Date: Tue, 29 Dec 2026 19:20:33 +0100
 Subject: [PATCH 3/4] Use equatorial rotated covPhi, rotate

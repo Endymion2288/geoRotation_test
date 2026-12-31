@@ -1,5 +1,8 @@
 # Stage 21：Calypso MR !523 第二轮独立审核闭环整改、全栈联编与 Phase F-v3 复验报告
 
+> [!NOTE]
+> **后续更新与口径更正（详见 [Stage 22 报告](file:///eos/home-x/xcheng/FASER/geoRotation_test/workbook/2026-12-31_stage22_mr523_round3_independent_mra_and_closure.md)）**：第三轮独立复审（`9578be9`）在保留本阶段历史记录不变的前提下，定位并闭环了 4 项范围与验证更正：（1）**`P1-1`** 本阶段独立 `MR A_v2` (`e6134c62`) 未含 `NtupleDumperAlg` R1 修复及低命中测试，Stage 22 的独立 `MR A_v3` (`3407af97`) 已完整纳入并与 `MR B0_v2` 双向零冲突；（2）**`P1-3`** 本阶段 `phase_f_v3_b1ift` 因原生 CLI 退出 0 跳过 `--inject-b1-rot` 导致按未旋转系读出，Stage 22 已在 `phase_f_v4_b1ift` 修正为旋转 GeoModel 读出并通过 `7/7` frame sanity 与 `B1_ift == B1`（`3,149` fwd / `3,040` bwd `0.0`）闭合；（3）**`P2-1` / `P2-2`** `MR D` 默认关闭 `B8_def == B7` 为 `3,250,073` 元素逐字节一致，但开启 `IsolateCandidateSmoothing` 会改变 `1–3` 条未跨 `95 mm` 的 `rmax` 元数据，且 `TrkTrackCovarianceStoreGate_test` Part B 仅校验 `5×5`/`2×2` 协方差缩放相对差（不涵盖位置/动量绝对差）；（4）**`P3`** `b1_ift` 与 `MR A` 零冲突合并指纯 2-parent 合并父提交 `ef44023d`，而实际验证构建 tip 为 `5d9e2b4d`（+1 内部诊断守卫）。
+
 - **日期**：2026-12-30
 - **触发依据**：第二轮独立审核报告 [independent_review.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/stage20_mr523_review/20261230_7118741/independent_review.md)（审查基线 Stage 20 提交 `7118741710363a81d2890779a41df00f5bbc07f6`，提出 `R1`–`R10` 及 `§4` 工程复核项）及前置只读取证报告 [stage21_forensics.md](file:///eos/home-x/xcheng/FASER/geoRotation_test_results/mr523_audit/reviews/stage21_forensics.md)
 - **上游权威基线与历史只读备份（全部原样保留，零修改）**：

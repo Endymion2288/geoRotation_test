@@ -38,17 +38,27 @@ def main() -> int:
         if needle in src:
             src = src.replace(needle, "", 1)
 
-    # Patch 2: for B1 (!529), register TrackingGeometry.ActsGeometryRotation = True before lock()
-    if inject_b1_rot and "ActsGeometryRotation" not in src:
-        lock_needle = "configFlags.lock()"
-        if lock_needle not in src:
-            print(f"ERROR: expected {lock_needle} in {ntup_path}", file=sys.stderr)
+    # Patch 2: for B1 / B1_ift (!529), register TrackingGeometry.ActsGeometryRotation = True before lock()
+    if inject_b1_rot:
+        if "ActsGeometryRotation" not in src:
+            lock_needle = "configFlags.lock()"
+            if lock_needle not in src:
+                print(f"ERROR: expected {lock_needle} in {ntup_path}", file=sys.stderr)
+                return 2
+            src = src.replace(
+                lock_needle,
+                'configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)\n'
+                'print("[run_upstream_ntuple_compat] Injected TrackingGeometry.ActsGeometryRotation = True", flush=True)\n'
+                'configFlags.lock()',
+                1,
+            )
+        elif "--rotateACTS" not in argv:
+            print(
+                f"ERROR: --inject-b1-rot requested on {ntup_path} which already references ActsGeometryRotation "
+                "without --rotateACTS in argv",
+                file=sys.stderr,
+            )
             return 2
-        src = src.replace(
-            lock_needle,
-            'configFlags.addFlag("TrackingGeometry.ActsGeometryRotation", True)\nconfigFlags.lock()',
-            1,
-        )
 
     sys.argv = [ntup_path, *argv]
     glb = {"__name__": "__main__", "__file__": ntup_path}

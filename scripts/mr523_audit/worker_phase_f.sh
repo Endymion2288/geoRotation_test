@@ -47,6 +47,7 @@ for key, envk in (
     ("out_dir", "OUT_DIR"),
     ("overlay_rot_arg", "OVERLAY_ROT_ARG"),
     ("flag_style", "FLAG_STYLE"),
+    ("material_map", "MATERIAL_MAP"),
 ):
     lines.append(f"{envk}={shlex.quote(str(t.get(key, '')))}")
 for key, envk, default in (
@@ -83,6 +84,8 @@ if mrd_sw:
     lines.append(f"export MR523_MRD_SWITCHES_JSON={shlex.quote(json.dumps(mrd_sw))}")
 if t.get("mrd_enabled"):
     lines.append("export MR523_MRD_ENABLED=1")
+if t.get("material_map"):
+    lines.append(f"export MR523_MATERIAL_MAP={shlex.quote(str(t['material_map']))}")
 open(sys.argv[3], "w").write("\n".join(lines) + "\n")
 PY
 # shellcheck disable=SC1090
@@ -124,6 +127,8 @@ exp_prov = {
     "mrd_enabled": bool(t.get("mrd_enabled", False)),
     "mrd_switches": dict(t.get("mrd_switches", {})),
     "ablation_switches": dict(t.get("ablation_switches", {})),
+    "material_map": str(t.get("material_map") or ""),
+    "b1_compat_ntup": bool(t.get("b1_compat_ntup", False)),
 }
 ok, _ = _shard_provenance_matches(s, exp_prov, allow_unverified_baseline=(exp_sha is None))
 sys.exit(0 if ok else 1)
@@ -200,6 +205,14 @@ USED_NTUP_MERGE_COMPAT_SHIM=0
 RAW_NTUP_RT_RC=0
 RAW_NTUP_RT_ERROR_SIG=""
 ROUNDTRIP_DIRECTION=""
+NTUP_READOUT_MODE="native"
+NTUP_READOUT_ACTS_ROTATION="${ROTATED}"
+if [[ "$MODE" == "overlay" ]]; then
+    NTUP_READOUT_MODE="overlay"
+elif [[ "$B1_COMPAT_NTUP" == "1" ]]; then
+    NTUP_READOUT_MODE="inject_b1_rot"
+    NTUP_READOUT_ACTS_ROTATION=1
+fi
 
 extract_err_sig() {
     local logfile="$1"
@@ -234,6 +247,8 @@ write_rcs() {
     _RC_RAW_NTUP_RT_RC="${RAW_NTUP_RT_RC}" \
     _RC_RAW_NTUP_RT_ERROR_SIG="${RAW_NTUP_RT_ERROR_SIG}" \
     _RC_ROUNDTRIP_DIRECTION="${ROUNDTRIP_DIRECTION}" \
+    _RC_NTUP_READOUT_MODE="${NTUP_READOUT_MODE}" \
+    _RC_NTUP_READOUT_ACTS_ROTATION="${NTUP_READOUT_ACTS_ROTATION}" \
     python3 - "${RUN_DIR}/compat_rcs.json" <<'PYRC' || true
 import json, os, pathlib, sys
 e = os.environ
@@ -256,6 +271,8 @@ payload = {
     "RAW_NTUP_RT_RC": int(e.get("_RC_RAW_NTUP_RT_RC", "0") or 0),
     "RAW_NTUP_RT_ERROR_SIG": e.get("_RC_RAW_NTUP_RT_ERROR_SIG", ""),
     "ROUNDTRIP_DIRECTION": e.get("_RC_ROUNDTRIP_DIRECTION", ""),
+    "NTUP_READOUT_MODE": e.get("_RC_NTUP_READOUT_MODE", "native"),
+    "NTUP_READOUT_ACTS_ROTATION": int(e.get("_RC_NTUP_READOUT_ACTS_ROTATION", "0") or 0),
 }
 p = pathlib.Path(sys.argv[1])
 p.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
@@ -299,12 +316,14 @@ else
     [[ "$MODE" == "mc_3st" || ( "$MODE" == "real_data" && "$USE_IFT" == "0" ) ]] && RECO_ARGS+=(--noIFT)
     RECO_ARGS+=("${RECO_EXTRA[@]}")
 
-    # Use explicit in-memory wrapper ONLY when MR D (B8/B8_tan/B8_tancov/B8_smooth) or Part 1
-    # ablation JSON (F2..F6) is requested; run completely unmodified native faser_reco.py for B0..B7 & B8_def!
+    # Use explicit in-memory wrapper ONLY when MR D (B8/B8_tan/B8_tancov/B8_smooth),
+    # Part 1 ablation JSON (F2..F6), or an explicit aligned material map is requested;
+    # run completely unmodified native faser_reco.py for B0..B7 & B8_def!
     RECO_WRAP_ARGS=()
     [[ "$MRD_ENABLED" == "1" ]] && RECO_WRAP_ARGS+=(--mrd-enabled)
     [[ -n "${MRD_SWITCHES_JSON}" && "${MRD_SWITCHES_JSON}" != "{}" ]] && RECO_WRAP_ARGS+=(--mrd-switches-json "${MRD_SWITCHES_JSON}")
     [[ -n "${ABLATION_SWITCHES_JSON}" && "${ABLATION_SWITCHES_JSON}" != "{}" ]] && RECO_WRAP_ARGS+=(--ablation-json "${ABLATION_SWITCHES_JSON}")
+    [[ -n "${MATERIAL_MAP}" ]] && RECO_WRAP_ARGS+=(--material-map "${MATERIAL_MAP}")
 
     set +e
     if [[ "${#RECO_WRAP_ARGS[@]}" -gt 0 ]]; then
@@ -364,7 +383,60 @@ else
         [[ "$MODE" == "mc_4st" || ( "$MODE" == "real_data" && "$USE_IFT" == "1" ) ]] && base_args+=(--useIFT)
         base_args+=("${extra[@]}")
 
-        # Always try unmodified faser_ntuple_maker.py first to record raw native CLI RCs & signatures!
+        # For b1_compat_ntup (B1 / B1_ift): ALWAYS run a quick native CLI probe to a throwaway
+        # file (recording native CLI diagnostic status without using its unrotated output!),
+        # and then UNCONDITIONALLY run run_upstream_ntuple_compat.py --inject-b1-rot so
+        # TrackingGeometry.ActsGeometryRotation=True is ALWAYS active for analysis PHYS files!
+        if [[ "$B1_COMPAT_NTUP" == "1" ]]; then
+            local probe_root="${out_root}.native_probe.root"
+            local probe_args=("$XAOD_FILE" --geom "$GEOM" --cond "$COND" --CKFTrackType "$dir_tag" --outfile "$probe_root" --nevents 1)
+            [[ "$MODE" == "mc_3st" || "$MODE" == "mc_4st" ]] && probe_args+=(--isMC)
+            [[ "$MODE" == "mc_4st" || ( "$MODE" == "real_data" && "$USE_IFT" == "1" ) ]] && probe_args+=(--useIFT)
+            probe_args+=("${extra[@]}")
+
+            set +e
+            faser_ntuple_maker.py "${probe_args[@]}" > "${log_file}.raw" 2>&1
+            local rc=$?
+            set -e
+            rm -f "$probe_root" "${RUN_DIR}"/PoolFileCatalog.xml*
+
+            local raw_sig=""
+            if [[ $rc -ne 0 ]]; then
+                raw_sig="$(extract_err_sig "${log_file}.raw")"
+            fi
+            case "$log_file" in
+                *ntup_fwd.log)   RAW_NTUP_FWD_RC=$rc;   RAW_NTUP_FWD_ERROR_SIG="$raw_sig";   USED_NTUP_FWD_COMPAT_SHIM=1 ;;
+                *ntup_bwd.log)   RAW_NTUP_BWD_RC=$rc;   RAW_NTUP_BWD_ERROR_SIG="$raw_sig";   USED_NTUP_BWD_COMPAT_SHIM=1 ;;
+                *ntup_merge.log) RAW_NTUP_MERGE_RC=$rc; RAW_NTUP_MERGE_ERROR_SIG="$raw_sig"; USED_NTUP_MERGE_COMPAT_SHIM=1 ;;
+                *ntup_rt_*.log)  RAW_NTUP_RT_RC=$rc;    RAW_NTUP_RT_ERROR_SIG="$raw_sig" ;;
+            esac
+            B1_RAW_RC=$rc
+            local _ntup_bin
+            _ntup_bin="$(command -v faser_ntuple_maker.py || true)"
+            if grep -q "has no attribute 'DoOverflowFilter'" "${log_file}.raw" 2>/dev/null; then
+                RAW_NTUP_OVERFLOW_BUG_RC=$rc
+            elif [[ "$MODE" == "real_data" && -n "$_ntup_bin" ]] && grep -qE "DoOverflowFilter[[:space:]]*=" "$_ntup_bin" 2>/dev/null; then
+                RAW_NTUP_OVERFLOW_BUG_RC=$rc
+            fi
+
+            NTUP_READOUT_MODE="inject_b1_rot"
+            NTUP_READOUT_ACTS_ROTATION=1
+            set +e
+            python3 "${SCRIPT_DIR}/run_upstream_ntuple_compat.py" --inject-b1-rot "${base_args[@]}" > "$log_file" 2>&1
+            local crc=$?
+            set -e
+            if [[ $crc -eq 0 && -s "$out_root" ]]; then
+                return 0
+            fi
+            if [[ "$allow_legacy_fail" == "1" ]]; then
+                return 0
+            fi
+            cp -f "$log_file" "${OUT_DIR}/failed_ntup_${dir_tag}.log" 2>/dev/null || true
+            tail -n 50 "$log_file" >&2 || true
+            exit $(( crc != 0 ? crc : 22 ))
+        fi
+
+        # Standard arms (non-B1_COMPAT_NTUP): run unmodified native faser_ntuple_maker.py first
         set +e
         faser_ntuple_maker.py "${base_args[@]}" > "${log_file}.raw" 2>&1
         local rc=$?
@@ -393,19 +465,9 @@ else
             RAW_NTUP_OVERFLOW_BUG_RC=$rc
             need_compat=1
         fi
-        # Also detect DoOverflowFilter presence in B1 script even if B1 crashed earlier on ActsGeometryRotation (N-21)
-        if [[ "$B1_COMPAT_NTUP" == "1" ]]; then
-            B1_RAW_RC=$rc
-            need_compat=1
-            compat_flags+=(--inject-b1-rot)
-            local _ntup_bin
-            _ntup_bin="$(command -v faser_ntuple_maker.py || true)"
-            if [[ "$MODE" == "real_data" && -n "$_ntup_bin" ]] && grep -q "DoOverflowFilter" "$_ntup_bin" 2>/dev/null; then
-                RAW_NTUP_OVERFLOW_BUG_RC=$rc
-            fi
-        fi
 
         if [[ $need_compat -eq 1 ]]; then
+            NTUP_READOUT_MODE="compat_shim"
             case "$log_file" in
                 *ntup_fwd.log)   USED_NTUP_FWD_COMPAT_SHIM=1 ;;
                 *ntup_bwd.log)   USED_NTUP_BWD_COMPAT_SHIM=1 ;;
@@ -490,6 +552,8 @@ exports_path.write_text(
     f"RAW_RECO_COND_BUG_RC={int(rcs.get('RAW_RECO_COND_BUG_RC', 0))}\n"
     f"RAW_NTUP_OVERFLOW_BUG_RC={int(rcs.get('RAW_NTUP_OVERFLOW_BUG_RC', 0))}\n"
     f"ROUNDTRIP_DIRECTION={shlex.quote(str(rcs.get('ROUNDTRIP_DIRECTION', '')))}\n"
+    f"NTUP_READOUT_MODE={shlex.quote(str(rcs.get('NTUP_READOUT_MODE', 'native')))}\n"
+    f"NTUP_READOUT_ACTS_ROTATION={int(rcs.get('NTUP_READOUT_ACTS_ROTATION', 0) or 0)}\n"
 )
 
 logs: dict[str, object] = {"reco": parse_reco_log(run_dir / "reco.log")}
@@ -555,6 +619,18 @@ payload = {
         "b1_raw_ntup_rc": int(rcs.get("B1_RAW_RC", 0) or 0),
         "raw_reco_cond_bug_rc": int(rcs.get("RAW_RECO_COND_BUG_RC", 0) or 0),
         "raw_ntup_overflow_bug_rc": int(rcs.get("RAW_NTUP_OVERFLOW_BUG_RC", 0) or 0),
+        "ntup_readout_mode": str(rcs.get("NTUP_READOUT_MODE", "native")),
+        "ntup_readout_acts_rotation": bool(int(rcs.get("NTUP_READOUT_ACTS_ROTATION", 0) or 0)),
+        "native_ntup_cli_status": {
+            "fwd_rc": int(rcs.get("RAW_NTUP_FWD_RC", 0) or 0),
+            "fwd_error_sig": str(rcs.get("RAW_NTUP_FWD_ERROR_SIG", "")),
+            "bwd_rc": int(rcs.get("RAW_NTUP_BWD_RC", 0) or 0),
+            "bwd_error_sig": str(rcs.get("RAW_NTUP_BWD_ERROR_SIG", "")),
+            "merge_rc": int(rcs.get("RAW_NTUP_MERGE_RC", 0) or 0),
+            "merge_error_sig": str(rcs.get("RAW_NTUP_MERGE_ERROR_SIG", "")),
+            "rt_rc": int(rcs.get("RAW_NTUP_RT_RC", 0) or 0),
+            "rt_error_sig": str(rcs.get("RAW_NTUP_RT_ERROR_SIG", "")),
+        },
     },
     "logs": logs,
 }
@@ -585,8 +661,11 @@ PROV_EXTRACT_ARGS=(
     --ablation-switches-json "${ABLATION_SWITCHES_JSON}"
     --reco-extra-json "${RECO_EXTRA_JSON}"
     --ntup-extra-json "${NTUP_EXTRA_JSON}"
+    --ntup-readout-mode "${NTUP_READOUT_MODE}"
+    --ntup-readout-acts-rotation "$([[ "${NTUP_READOUT_ACTS_ROTATION}" == "1" ]] && echo true || echo false)"
 )
 [[ -n "${EXPECTED_GIT_SHA}" ]] && PROV_EXTRACT_ARGS+=(--git-sha "${EXPECTED_GIT_SHA}")
+[[ -n "${MATERIAL_MAP}" ]] && PROV_EXTRACT_ARGS+=(--material-map "${MATERIAL_MAP}")
 [[ "${ROTATED}" == "1" ]] && PROV_EXTRACT_ARGS+=(--rotated)
 [[ "${MRD_ENABLED}" == "1" ]] && PROV_EXTRACT_ARGS+=(--mrd-enabled)
 

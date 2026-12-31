@@ -159,6 +159,19 @@ def _shard_provenance_matches(
     if obs_abl != exp_abl:
         reasons.append(f"ablation_switches(obs={obs_abl},exp={exp_abl})")
 
+    obs_mat = str(summary.get("material_map") or "")
+    exp_mat = str(expected_prov.get("material_map") or "")
+    if obs_mat != exp_mat:
+        reasons.append(f"material_map(obs={obs_mat},exp={exp_mat})")
+
+    if expected_prov.get("b1_compat_ntup") and expected_prov.get("mode") != "overlay":
+        obs_rm = summary.get("ntup_readout_mode")
+        obs_rot = summary.get("ntup_readout_acts_rotation")
+        if obs_rm != "inject_b1_rot":
+            reasons.append(f"ntup_readout_mode(obs={obs_rm},exp=inject_b1_rot)")
+        if obs_rot is not True:
+            reasons.append(f"ntup_readout_acts_rotation(obs={obs_rot},exp=True)")
+
     return (len(reasons) == 0), reasons
 
 
@@ -168,8 +181,8 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         default="v2_part2",
-        choices=("v2_part2", "v2_part1", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift"),
-        help="Validation suite preset: v2_part2/v3_core (8 arms, 31 shards), v2_part1 (16 B1 ablation arms, 12 shards), v3_mrd (4 MR D arms, 12 shards), v3_b1ift (B1_ift, 7 4-st shards), v1_pilot (legacy)",
+        choices=("v2_part2", "v2_part1", "v1_pilot", "v3_core", "v3_mrd", "v3_b1ift", "v4_aligned_mat"),
+        help="Validation suite preset: v2_part2/v3_core (8 arms, 31 shards), v2_part1 (16 B1 ablation arms, 12 shards), v3_mrd (4 MR D arms, 12 shards), v3_b1ift (B1_ift, 7 4-st shards), v4_aligned_mat (B0_prereq_aligned_mat, 7 4-st shards), v1_pilot (legacy)",
     )
     parser.add_argument(
         "--wave",
@@ -304,6 +317,10 @@ def main() -> int:
             and int(manifest_obj.get("verify_rc", 0)) == 0
             and int(manifest_obj.get("ctest_rc", 0)) == 0
         )
+        arm_mat = str(spec.get("material_map") or "")
+        if arm_mat and not os.path.isfile(arm_mat):
+            print(f"ERROR: Arm {arm_id} material_map missing: {arm_mat}", file=sys.stderr)
+            return 2
         arm_setup_status[arm_id] = {
             "setup_sh": spec["setup_sh"],
             "exists": exists,
@@ -311,6 +328,7 @@ def main() -> int:
             "manifest_git_sha": manifest_sha,
             "sha_match": sha_match,
             "manifest_status_ok": manifest_status_ok,
+            "material_map": arm_mat or None,
         }
         if not args.allow_unverified_baseline:
             if not exists:
@@ -372,6 +390,8 @@ def main() -> int:
                 "mrd_enabled": bool(spec.get("mrd_enabled", False)),
                 "mrd_switches": dict(spec.get("mrd_switches", {})),
                 "ablation_switches": dict(spec.get("ablation_switches", {})),
+                "material_map": str(spec.get("material_map") or ""),
+                "b1_compat_ntup": bool(spec.get("b1_compat_ntup", False)),
             }
             if args.only_missing:
                 sj = out_dir / "summary.json"
@@ -427,6 +447,7 @@ def main() -> int:
                 "flag_style": spec.get("flag_style", "none"),
                 "reco_extra": list(spec.get("reco_extra", [])),
                 "ntup_extra": list(spec.get("ntup_extra", [])),
+                "material_map": str(spec.get("material_map") or ""),
                 "b1_compat_ntup": bool(spec.get("b1_compat_ntup", False)),
                 "expect_merge_native": bool(spec.get("expect_merge_native", False)),
                 "overlay_rot_arg": spec.get("overlay_rot_arg", "none"),
